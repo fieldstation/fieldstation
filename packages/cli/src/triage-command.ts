@@ -11,11 +11,13 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { gradeEvidenceBundle } from "@fieldstation/core";
-import { readLocalRun, utcNow } from "@fieldstation/github";
+import { ledgerFile, openTenant, readLedgerFile, readLocalRun, utcNow } from "@fieldstation/github";
 import {
+  readOptionalRunNotes,
   startTriageServer,
   validateReplayManifest,
   type ReplayManifest,
+  type RunNotesManifest,
   type TriageServerHandle,
 } from "@fieldstation/verifier";
 
@@ -122,6 +124,46 @@ function readOptionalReplay(runDirReal: string): ReplayManifest | null {
   });
 }
 
+function readIngestedBundleSha(
+  tenantRoot: string,
+  bundle: ReturnType<typeof readLocalRun>["bundle"],
+): string | null {
+  if (bundle.change.host === "local") return null;
+  const repoParts = bundle.change.repo.split("/");
+  if (repoParts.length !== 2 || !existsSync(join(tenantRoot, "tenant.json"))) return null;
+  try {
+    const tenant = openTenant(tenantRoot, undefined);
+    const lPath = ledgerFile(tenant, {
+      host: bundle.change.host,
+      owner: repoParts[0]!,
+      repo: repoParts[1]!,
+      number: bundle.change.pr,
+    });
+    if (!existsSync(lPath)) return null;
+    const read = readLedgerFile(lPath);
+    if (read.errors.length > 0) return null;
+    const entry = read.entries.find(
+      (e) => e.kind === "evidence" && (e as { id?: string }).id === `bundle-${bundle.run.id}`,
+    ) as { contentHash?: string } | undefined;
+    return typeof entry?.contentHash === "string" ? entry.contentHash : null;
+  } catch {
+    return null;
+  }
+}
+
+function displayBundlePath(cwd: string, bundlePath: string): string {
+  try {
+    const cwdReal = realpathSync(cwd);
+    const rel = relative(cwdReal, bundlePath);
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+      return rel;
+    }
+  } catch {
+    // Fall back to absolute path
+  }
+  return bundlePath;
+}
+
 export async function runTriageCommand(
   args: TriageCommandArgs,
   runtime: CliRuntime = {},
@@ -136,23 +178,31 @@ export async function runTriageCommand(
 
   let localRun: ReturnType<typeof readLocalRun>;
   let replay: ReplayManifest | null;
+  let notesResult: { readonly notes: RunNotesManifest | null; readonly warning: string | null };
   try {
     localRun = readLocalRun(tenantRoot, args.runId);
     replay = readOptionalReplay(localRun.runDir);
+    notesResult = readOptionalRunNotes(localRun.runDir);
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
 
   const actorSeed = env.USER ?? env.LOGNAME ?? "local-operator";
   const actorId = `act-${createHash("sha256").update(actorSeed).digest("hex").slice(0, 12)}`;
+  const ingestedBundleSha256 = readIngestedBundleSha(tenantRoot, localRun.bundle);
+  const bundleDisplayPath = displayBundlePath(cwd, localRun.bundlePath);
 
   let handle: TriageServerHandle;
   try {
     handle = await startTriageServer({
       runDir: localRun.runDir,
       bundlePath: localRun.bundlePath,
+      bundleDisplayPath,
+      ingestedBundleSha256,
       bundle: localRun.bundle,
       replay,
+      notes: notesResult.notes,
+      notesWarning: notesResult.warning,
       captures: localRun.captures.map((c) => ({
         sha256: c.sha256,
         filePath: c.filePath,
@@ -205,15 +255,25 @@ export async function runTriageCommand(
       result.bundle.change.host === "local"
         ? null
         : `${result.bundle.change.repo}#${result.bundle.change.pr}`;
+    const alreadyIngested =
+      ingestedBundleSha256 !== null &&
+      ingestedBundleSha256 === result.bundle.integrity.bundle_sha256;
+    const quotedBundlePath = /^[A-Za-z0-9._/@:-]+$/.test(bundleDisplayPath)
+      ? bundleDisplayPath
+      : `'${bundleDisplayPath.replaceAll("'", "'\\''")}'`;
+    const nextCmd =
+      prRef === null
+        ? null
+        : alreadyIngested
+          ? `fst publish ${prRef} --run-by person --confirm --run ${args.runId}`
+          : `fst collect ${prRef} --bundle ${quotedBundlePath} && fst publish ${prRef} --run-by person --confirm --run ${args.runId}`;
     return {
       code: 0,
       stdout: [
         `Triage finished for \`${args.runId}\` (${result.decisionsUpdated} decision(s) recorded).`,
         `- **Claim:** \`${grade.claim}\` · **Provenance:** \`${grade.provenance}\` · **Sufficiency:** \`${grade.sufficiency}\``,
         `- **Bundle SHA-256:** \`${result.bundle.integrity.bundle_sha256.slice(0, 12)}\``,
-        ...(prRef !== null
-          ? [`- **Next (human-gated):** \`fst publish ${prRef} --run-by person --confirm --run ${args.runId}\``]
-          : []),
+        ...(nextCmd !== null ? [`- **Next (human-gated):** \`${nextCmd}\``] : []),
       ].join("\n") + "\n",
       stderr: "",
     };

@@ -15,6 +15,7 @@ import {
   MemorySecretStore,
   REPLAY_MANIFEST_SCHEMA,
   SHOWN_IN_FRAME_EXPR,
+  buildRunNotes,
   saveAccessToKeyring,
   type CdpEventListener,
   type CdpTransport,
@@ -140,13 +141,43 @@ describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
           },
         ],
         limits: [],
-        findings: [],
+        findings: [
+          {
+            id: "fnd-1",
+            title_hash: sha256Hex("Coupon allowed negative cart total"),
+            check_id: "chk-1",
+            basis: "seen",
+            withdrawn_by_agent: false,
+            evidence_hashes: [oldPngHash],
+            retests: [],
+            human_decision: null,
+          },
+        ],
         human_post: null,
       },
       sha256Hex,
       true,
     );
     writeFileSync(join(priorDir, "bundle.json"), JSON.stringify(priorBundle));
+    writeFileSync(
+      join(priorDir, "notes.json"),
+      JSON.stringify(
+        buildRunNotes({
+          runId: "verify-c1",
+          checks: [{ id: "chk-1", text: "Check", reason: "Failed on C1" }],
+          limits: [],
+          findings: [
+            {
+              id: "fnd-1",
+              title: "Coupon allowed negative cart total",
+              summary: "Applying SAVE50 twice dropped total below zero.",
+              check_id: "chk-1",
+              evidence_hashes: [oldPngHash],
+            },
+          ],
+        }),
+      ),
+    );
     writeFileSync(
       join(priorDir, "replay.json"),
       JSON.stringify({
@@ -190,6 +221,11 @@ describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
     assert.equal(existsSync(outC2.bundlePath), true);
     const saved = JSON.parse(readFileSync(outC2.bundlePath, "utf8")) as VerificationEvidenceBundle;
     assert.deepEqual(validateEvidenceBundle(saved, sha256Hex), []);
+    const retestNotesPath = join(tenantDir, "runs", "retest-c2", "notes.json");
+    assert.equal(existsSync(retestNotesPath), true);
+    const retestNotesRaw = readFileSync(retestNotesPath, "utf8");
+    assert.match(retestNotesRaw, /Coupon allowed negative cart total/);
+    assert.match(retestNotesRaw, /Deterministic 0-token replay of verify-c1/);
 
     // 2. Retest on same build C1 -> demoted to inconclusive (human tier)
     const c1Transport = new FakeRetestTransport();

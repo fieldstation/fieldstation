@@ -249,7 +249,7 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
               outcome: "passed",
               basis: "seen",
               evidence_hashes: [shot.sha256],
-              reason: "Saw $0.00 total in browser",
+              reason: "Saw $0.00 total in browser (local-only-note-sentinel-9942)",
             },
           },
         });
@@ -294,16 +294,27 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     assert.equal(humanRes.stdout.includes("keyring-header-secret"), false, "secret must never appear in stdout");
     assert.ok(visibleLinesOutsideDetails(humanRes.stdout).length <= 24);
 
-    // Check persisted run folder
+    // Check persisted run folder (including local-only redacted notes.json)
     const bundlePath = join(tenantDir, "runs", "verify-run-01", "bundle.json");
     const replayPath = join(tenantDir, "runs", "verify-run-01", "replay.json");
+    const notesPath = join(tenantDir, "runs", "verify-run-01", "notes.json");
     assert.equal(existsSync(bundlePath), true);
     assert.equal(existsSync(replayPath), true);
+    assert.equal(existsSync(notesPath), true);
+    const savedNotesRaw = readFileSync(notesPath, "utf8");
+    assert.match(savedNotesRaw, /"schema":\s*"fieldstation-notes\/1"/);
+    assert.match(savedNotesRaw, /Checkout discount clamps at zero/);
+    assert.equal(savedNotesRaw.includes("KeyringPassword!"), false, "secret must never appear in notes.json");
     const savedBundle = JSON.parse(readFileSync(bundlePath, "utf8")) as VerificationEvidenceBundle;
     assert.equal(savedBundle.schema, EVIDENCE_BUNDLE_SCHEMA);
     assert.deepEqual(validateEvidenceBundle(savedBundle, sha256Hex), []);
     assert.equal(savedBundle.human_post, null);
     assert.equal(readFileSync(bundlePath, "utf8").includes("KeyringPassword!"), false);
+    assert.equal(
+      readFileSync(bundlePath, "utf8").includes("local-only-note-sentinel-9942"),
+      false,
+      "local notes.json free text must never appear in bundle.json",
+    );
 
     // 2. Agent JSON tier (`--json`)
     const jsonRes = await runCli(
@@ -351,15 +362,23 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     assert.equal(fullOut.bundle.schema, EVIDENCE_BUNDLE_SCHEMA);
     assert.equal(fullOut.replay.schema, "fieldstation-replay/1");
 
-    // 4. Two-stage handoff: `fst brief` sees the ingested local bundle, and human-gated `fst publish --run` attaches capture!
+    // 4. Two-stage handoff: `fst brief` sees the ingested local bundle, and human-gated `fst publish --run` attaches capture
+    //    WITHOUT ever leaking local-only `notes.json` text into ledger or GitHub payloads!
     const briefRes = await runCli(["brief", "acme/shop#9", "--tenant", tenantDir, "--json"]);
     assert.equal(briefRes.code, 0, briefRes.stderr);
     assert.match(briefRes.stdout, /fieldstation\/verify/);
+    assert.equal(briefRes.stdout.includes("local-only-note-sentinel-9942"), false);
+
+    const briefFullRes = await runCli(["brief", "acme/shop#9", "--tenant", tenantDir, "--full"]);
+    assert.equal(briefFullRes.code, 0, briefFullRes.stderr);
+    assert.equal(briefFullRes.stdout.includes("local-only-note-sentinel-9942"), false);
 
     let ghArgs: readonly string[] = [];
+    let publishedCommentBody = "";
     const publishFetch: PublishFetch = async (url, init) => {
       if (init.method === "GET" && url.includes("/comments")) return { status: 200, text: async () => "[]" };
       if (init.method === "POST" && url.endsWith("/comments")) {
+        publishedCommentBody = init.body ?? "";
         return { status: 201, text: async () => JSON.stringify({ id: 500, html_url: "https://github.com/acme/shop/pull/9#issuecomment-500" }) };
       }
       if (init.method === "POST" && url.includes("/statuses/")) return { status: 201, text: async () => "{}" };
@@ -381,6 +400,8 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     );
     assert.equal(pubRes.code, 0, pubRes.stderr);
     assert.ok(ghArgs.some((a) => a.includes("01-checkout-")));
+    assert.equal(publishedCommentBody.includes("local-only-note-sentinel-9942"), false);
+    assert.equal(ghArgs.some((a) => a.includes("notes.json")), false);
   });
 
   test("exercises live loopback MCP bridge via processLauncher, --agent-arg --* values, and non-zero exit on failed executor", async () => {

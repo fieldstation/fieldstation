@@ -68,6 +68,7 @@ import {
   runExecutorAdapter,
   runMcpStdioProxy,
   startMcpLoopbackBridge,
+  writeRunNotesAtomic,
   type AccessSettings,
   type AgentOutcome,
   type CdpTransport,
@@ -732,13 +733,15 @@ export async function runVerifyCommand(
       };
     }
 
-    // Write `replay.json` BEFORE `bundle.json` so `bundle.json` only exists after the complete run is persisted.
+    // Write `replay.json` and local-only redacted `notes.json` BEFORE `bundle.json`
+    // so `bundle.json` only exists after the complete run is persisted.
     const replayPath = join(runDir, "replay.json");
     const bundlePath = join(runDir, "bundle.json");
     writeFileSync(replayPath, `${JSON.stringify(harness.replayManifest(), null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
+    writeRunNotesAtomic(runDir, mcp.buildNotes());
     writeFileSync(bundlePath, `${JSON.stringify(bundle, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
