@@ -23,6 +23,7 @@ import {
   sealEvidenceBundle,
   unverifiedOf,
   unverifiedWords,
+  validateCollectedInput,
   validateEvidenceBundle,
   type CollectedInput,
   type RiskPolicy,
@@ -258,6 +259,14 @@ describe('risk & depth classifier (risk.ts)', () => {
     assert.equal(override.overridden, true);
     assert.equal(depthRunOverrides('break-glass').minutes, 8);
     assert.equal(riskPolicyWords(policy), '2 areas (1 high, 1 low) · default standard');
+
+    // Prose / title matching when no file paths are provided
+    const prosePlan = resolveReviewDepth(policy, {
+      title: 'Fix payment cart rounding in checkout',
+    });
+    assert.equal(prosePlan.tier, 'high');
+    assert.equal(prosePlan.depth, 'deep');
+    assert.equal(prosePlan.matched[0]?.name, 'Checkout');
   });
 });
 
@@ -485,5 +494,200 @@ describe('fieldstation-evidence/1 validation, 6-dimension grading, and ledger in
     assert.equal(brief2.head, C2);
     assert.equal(report2.answers.unresolved.status, 'stated');
     assert.equal(report2.answers.unresolved.facts.obligations[0]!.dimensions.revision, 'mismatch-established');
+  });
+
+  test('enforces strict bundle validation invariants and human-confirmed fix precedence', () => {
+    // 1. redaction_enforced: false is rejected
+    const unredacted = sealEvidenceBundle(sampleBody(), sha256, false);
+    assert.ok(validateEvidenceBundle(unredacted, sha256).some((e) => e.includes('redaction_enforced')));
+
+    // 2. pr_head_served=true requires build_state='known' and checked_sha === head_sha
+    const badServed = sealEvidenceBundle(
+      sampleBody({
+        change: { ...sampleBody().change, build_state: 'unverified', pr_head_served: true },
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(badServed, sha256).some((e) => e.includes('pr_head_served')));
+
+    // 3. change_verified=true requires build_state='known' and pr_head_served=true
+    const unservedVerified = sealEvidenceBundle(
+      sampleBody({
+        change: { ...sampleBody().change, build_state: 'unverified', pr_head_served: false },
+        run: { ...sampleBody().run, change_verified: true },
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(unservedVerified, sha256).some((e) => e.includes('change_verified')));
+
+    // 4. own-agent executor requires guarantees.own_agent === true; container cannot also be fenced
+    const dishonestOwn = sealEvidenceBundle(
+      sampleBody({
+        execution: {
+          ...sampleBody().execution,
+          executor_kind: 'own-agent',
+          confinement: 'none',
+          guarantees: {
+            confined: false,
+            fenced: false,
+            captures_by_fieldstation: 1,
+            passwords_hidden_count: 0,
+            own_agent: false,
+          },
+        },
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(dishonestOwn, sha256).some((e) => e.includes('own_agent')));
+
+    const dishonestContainer = sealEvidenceBundle(
+      sampleBody({
+        execution: {
+          ...sampleBody().execution,
+          confinement: 'container',
+          guarantees: {
+            confined: true,
+            fenced: true,
+            captures_by_fieldstation: 1,
+            passwords_hidden_count: 1,
+            own_agent: false,
+          },
+        },
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(dishonestContainer, sha256).some((e) => e.includes('fenced')));
+
+    // 5. @-mentions in check IDs and malformed github_login_hash are rejected
+    const mentionId = sealEvidenceBundle(
+      sampleBody({
+        checks: [{ ...sampleBody().checks[0]!, id: 'chk-@alice' }],
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(mentionId, sha256).some((e) => e.includes('@-mentions')));
+
+    const badLoginHash = sealEvidenceBundle(
+      sampleBody({
+        execution: {
+          ...sampleBody().execution,
+          initiated_by: { actor_id: 'act-1', github_login_hash: 'not-a-64-hex', is_pr_author: false },
+        },
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(badLoginHash, sha256).some((e) => e.includes('github_login_hash')));
+
+    // 6. Human-confirmed fix overrides withdrawn_by_agent=true in gradeEvidenceBundle
+    const withdrawnButConfirmed = sealEvidenceBundle(
+      sampleBody({
+        findings: [
+          {
+            id: 'fnd-confirmed',
+            title_hash: sha256('Bug persists'),
+            check_id: 'chk-1',
+            basis: 'seen',
+            withdrawn_by_agent: true,
+            evidence_hashes: [sha256('png-bytes')],
+            retests: [],
+            human_decision: {
+              validity: 'confirmed',
+              dismissal_reason: null,
+              severity: 'high',
+              plan: 'fix',
+              decided_by_actor: 'act-reviewer',
+              decided_at: '2026-12-18T10:05:00Z',
+            },
+          },
+        ],
+      }),
+      sha256,
+      true,
+    );
+    assert.equal(gradeEvidenceBundle(withdrawnButConfirmed, C1).claim, 'reported-failure');
+
+    // 7. basis distinguishes assertion-only and none
+    const assertionOnly = sealEvidenceBundle(
+      sampleBody({
+        checks: [{ ...sampleBody().checks[0]!, basis: 'inferred', evidence_hashes: [] }],
+        run: { ...sampleBody().run, change_verified: false },
+      }),
+      sha256,
+      true,
+    );
+    assert.equal(gradeEvidenceBundle(assertionOnly, C1).basis, 'assertion-only');
+
+    const noChecks = sealEvidenceBundle(
+      sampleBody({
+        checks: [],
+        run: { ...sampleBody().run, change_verified: false },
+      }),
+      sha256,
+      true,
+    );
+    assert.equal(gradeEvidenceBundle(noChecks, C1).basis, 'none');
+
+    // 8. build_state='changed' maps to mismatch-stated and validateCollectedInput refuses forged success
+    const changedBundle = sealEvidenceBundle(
+      sampleBody({
+        change: { ...sampleBody().change, build_state: 'changed', pr_head_served: false },
+        run: { ...sampleBody().run, change_verified: false },
+      }),
+      sha256,
+      true,
+    );
+    const changedEv = evidenceBundleToCollectedItem(changedBundle);
+    assert.equal(changedEv.outcome, 'other');
+    assert.equal(changedEv.run.source, 'evidence-bundle');
+    if (changedEv.run.source === 'evidence-bundle') {
+      assert.equal(changedEv.run.buildState, 'changed');
+    }
+
+    const forgedInput: CollectedInput = {
+      change: { host: 'github.com', owner: 'acme', repo: 'shop', number: 42 },
+      tenant: {
+        id: 'acme',
+        governed: {
+          version: 'v1',
+          approval: 'operator-supplied',
+          roster: [],
+          aiApps: [],
+          automationApps: [],
+          prompterSources: [],
+          authorizationRules: [],
+          sufficiencyRules: [],
+          policies: [],
+          trustRules: [],
+          ciConfig: [],
+        },
+      },
+      steps: [
+        {
+          kind: 'collection',
+          id: 'run-forged',
+          start: '2026-12-18T10:00:00Z',
+          end: '2026-12-18T10:01:00Z',
+          head: C1,
+          found: [
+            {
+              ...changedEv,
+              outcome: 'success',
+            },
+          ],
+          unreached: [],
+        },
+      ],
+    };
+    const res = validateCollectedInput(forgedInput);
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.ok(res.problems.some((e) => e.includes('cannot report success')));
+    }
   });
 });

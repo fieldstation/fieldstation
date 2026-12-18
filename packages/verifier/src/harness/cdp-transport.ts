@@ -68,6 +68,7 @@ export interface ChromeLaunchOptions {
   readonly executablePath?: string;
   readonly headless?: boolean;
   readonly startupTimeoutMs?: number;
+  readonly sendTimeoutMs?: number;
 }
 
 /** Raw CDP transport connected to a sandboxed local Chromium instance over Node's WebSocket. */
@@ -75,21 +76,30 @@ export class ChromeCdpTransport implements CdpTransport {
   readonly #ws: WebSocket;
   readonly #proc: ChildProcess;
   readonly #userDataDir: string;
+  readonly #sendTimeoutMs: number;
   #nextId = 1;
   readonly #pending = new Map<
     number,
     {
       readonly resolve: (value: Record<string, unknown>) => void;
       readonly reject: (err: Error) => void;
+      readonly timer: NodeJS.Timeout;
     }
   >();
   readonly #listeners = new Map<string, CdpEventListener[]>();
-  #closed = false;
+  #wsClosed = false;
+  #disposed = false;
 
-  private constructor(ws: WebSocket, proc: ChildProcess, userDataDir: string) {
+  private constructor(
+    ws: WebSocket,
+    proc: ChildProcess,
+    userDataDir: string,
+    sendTimeoutMs: number,
+  ) {
     this.#ws = ws;
     this.#proc = proc;
     this.#userDataDir = userDataDir;
+    this.#sendTimeoutMs = sendTimeoutMs;
 
     this.#ws.addEventListener("message", (ev) => {
       let msg: {
@@ -109,6 +119,7 @@ export class ChromeCdpTransport implements CdpTransport {
         const entry = this.#pending.get(msg.id);
         if (entry === undefined) return;
         this.#pending.delete(msg.id);
+        clearTimeout(entry.timer);
         if (msg.error !== undefined) {
           entry.reject(new Error(msg.error.message ?? "CDP command failed"));
         } else {
@@ -128,7 +139,9 @@ export class ChromeCdpTransport implements CdpTransport {
     });
 
     this.#ws.addEventListener("close", () => {
+      this.#wsClosed = true;
       for (const entry of this.#pending.values()) {
+        clearTimeout(entry.timer);
         entry.reject(new Error("CDP WebSocket closed"));
       }
       this.#pending.clear();
@@ -156,36 +169,53 @@ export class ChromeCdpTransport implements CdpTransport {
       "about:blank",
     ];
     // Never pass `--no-sandbox`: browser opens untrusted pages with Chromium's sandbox enabled.
-    const proc = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
+    // Ignore stdout so an undrained pipe buffer can never deadlock Chromium.
+    const proc = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe"] });
     const timeoutMs = options.startupTimeoutMs ?? 15_000;
+    const sendTimeoutMs = options.sendTimeoutMs ?? 30_000;
 
     let wsUrl: string;
     try {
       wsUrl = await new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
+          cleanupListeners();
           reject(new Error(`Timed out waiting ${timeoutMs}ms for Chromium DevTools endpoint`));
         }, timeoutMs);
         let stderrBuf = "";
-        proc.stderr?.on("data", (chunk: Buffer) => {
+        const onStderr = (chunk: Buffer) => {
           stderrBuf += chunk.toString("utf8");
+          if (stderrBuf.length > 32_768) stderrBuf = stderrBuf.slice(-16_384);
           const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
           if (match?.[1] !== undefined) {
             clearTimeout(timer);
+            cleanupListeners();
             resolve(match[1]);
           }
-        });
-        proc.once("error", (err) => {
+        };
+        const onError = (err: Error) => {
           clearTimeout(timer);
+          cleanupListeners();
           reject(err);
-        });
-        proc.once("exit", (code) => {
+        };
+        const onExit = (code: number | null) => {
           clearTimeout(timer);
+          cleanupListeners();
           reject(
             new Error(
               `Chromium exited early (code ${String(code)}): ${stderrBuf.trim().slice(0, 300)}`,
             ),
           );
-        });
+        };
+        const cleanupListeners = () => {
+          proc.stderr?.off("data", onStderr);
+          proc.off("error", onError);
+          proc.off("exit", onExit);
+          // Drain stderr passively so pipe buffer never blocks Chromium later.
+          proc.stderr?.resume();
+        };
+        proc.stderr?.on("data", onStderr);
+        proc.once("error", onError);
+        proc.once("exit", onExit);
       });
 
       const ws = new WebSocket(wsUrl);
@@ -209,7 +239,7 @@ export class ChromeCdpTransport implements CdpTransport {
         );
       });
 
-      return new ChromeCdpTransport(ws, proc, userDataDir);
+      return new ChromeCdpTransport(ws, proc, userDataDir, sendTimeoutMs);
     } catch (err) {
       await terminateProcess(proc);
       rmSync(userDataDir, { recursive: true, force: true });
@@ -222,14 +252,18 @@ export class ChromeCdpTransport implements CdpTransport {
     params: Record<string, unknown> = {},
     sessionId?: string,
   ): Promise<Record<string, unknown>> {
-    if (this.#closed) {
+    if (this.#wsClosed || this.#disposed || this.#ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("CDP transport is closed"));
     }
     const id = this.#nextId++;
     const payload =
       sessionId === undefined ? { id, method, params } : { id, method, params, sessionId };
     return new Promise<Record<string, unknown>>((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        reject(new Error(`CDP command ${method} timed out after ${this.#sendTimeoutMs}ms`));
+      }, this.#sendTimeoutMs);
+      this.#pending.set(id, { resolve, reject, timer });
       this.#ws.send(JSON.stringify(payload));
     });
   }
@@ -242,12 +276,15 @@ export class ChromeCdpTransport implements CdpTransport {
   }
 
   async close(): Promise<void> {
-    if (this.#closed) return;
-    this.#closed = true;
-    try {
-      this.#ws.close();
-    } catch {
-      // ignore
+    if (this.#disposed) return;
+    this.#disposed = true;
+    if (!this.#wsClosed) {
+      this.#wsClosed = true;
+      try {
+        this.#ws.close();
+      } catch {
+        // ignore
+      }
     }
     await terminateProcess(this.#proc);
     rmSync(this.#userDataDir, { recursive: true, force: true });

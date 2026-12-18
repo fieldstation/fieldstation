@@ -456,5 +456,78 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     );
     assert.equal(pubStale.code, 1);
     assert.match(pubStale.stderr, /not current head|pr_head_served/);
+
+    // Refuses --ci combined with --run (local runs are strictly human-gated)
+    const ciWithRun = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--ci", "--run", "verify-fresh"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok", GITHUB_ACTIONS: "true" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:07:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+      },
+    );
+    assert.equal(ciWithRun.code, 2);
+    assert.match(ciWithRun.stderr, /Cannot combine --ci with --run/);
+
+    // Refuses publishing an un-ingested failing local run alongside a non-failure commit status
+    const failRunDir = join(tenantDir, "runs", "verify-failed-run");
+    mkdirSync(failRunDir, { recursive: true });
+    const { integrity: _dropFailInt, ...failBase } = makeBundle("verify-failed-run", HEAD_SHA);
+    const failingBundle = sealEvidenceBundle(
+      {
+        ...failBase,
+        run: {
+          ...failBase.run,
+          change_verified: false,
+        },
+        checks: [
+          {
+            ...failBase.checks[0]!,
+            outcome: "failed",
+          },
+        ],
+      },
+      sha256Hex,
+      true,
+    );
+    writeFileSync(join(failRunDir, "bundle.json"), JSON.stringify(failingBundle));
+    const pubFailingRun = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--run", "verify-failed-run"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:08:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+      },
+    );
+    assert.equal(pubFailingRun.code, 1);
+    assert.match(pubFailingRun.stderr, /graded reported-failure/);
+
+    // Refuses publishing when local bundle.json was swapped after ledger ingestion (digest mismatch)
+    const { integrity: _dropSwapInt, ...swapBase } = makeBundle("verify-fresh", HEAD_SHA);
+    const swappedFresh = sealEvidenceBundle(
+      {
+        ...swapBase,
+        exported_at: "2026-12-17T09:59:59Z",
+      },
+      sha256Hex,
+      true,
+    );
+    writeFileSync(freshBundlePath, JSON.stringify(swappedFresh));
+    const pubDigestMismatch = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--run", "verify-fresh"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:09:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+      },
+    );
+    assert.equal(pubDigestMismatch.code, 1);
+    assert.match(pubDigestMismatch.stderr, /differs from the ledger's recorded/);
   });
 });

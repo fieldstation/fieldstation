@@ -7,10 +7,11 @@
 // - Tests / ephemeral runs: `MemorySecretStore` or injectable `CommandRunner`.
 
 import { spawn } from "node:child_process";
-import type { AccessSettings } from "./harness/access.ts";
+import { normalizeOrigin, type AccessSettings } from "./harness/access.ts";
 
 const SLOT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const KEYCHAIN_NOT_FOUND = 44;
+const KEYRING_TIMEOUT_MS = 15_000;
 
 export class SecretStoreError extends Error {
   readonly hint: string | undefined;
@@ -52,10 +53,31 @@ function defaultRunner(
     });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      reject(new SecretStoreError(`Keyring command ${command} timed out after ${KEYRING_TIMEOUT_MS}ms`));
+    }, KEYRING_TIMEOUT_MS);
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code: code ?? 1, stdout, stderr }));
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code: code ?? 1, stdout, stderr });
+    });
     child.stdin.on("error", () => {});
     child.stdin.end(options.stdin ?? "");
   });
@@ -66,9 +88,9 @@ function firstLine(text: string): string {
 }
 
 function quoteSecurityField(field: string): string {
-  if (/["\\\n\r]/.test(field)) {
+  if (/[\x00-\x1f\x7f"\\]/.test(field)) {
     throw new SecretStoreError(
-      `${JSON.stringify(field)} contains a quote, backslash, or line break, which Keychain items cannot use`,
+      `${JSON.stringify(field)} contains a quote, backslash, or control character, which Keychain items cannot use`,
     );
   }
   return `"${field}"`;
@@ -156,7 +178,7 @@ export class LibsecretStore implements SecretStore {
 
   async set(key: string, value: string): Promise<void> {
     const { code, stderr } = await this.#exec(
-      ["store", `--label=Fieldstation: ${key}`, ...this.#attrs(key)],
+      ["store", `--label=Fieldstation: ${key}`, "--", ...this.#attrs(key)],
       value,
     );
     if (code !== 0) {
@@ -168,7 +190,7 @@ export class LibsecretStore implements SecretStore {
   }
 
   async get(key: string): Promise<string | null> {
-    const { code, stdout, stderr } = await this.#exec(["lookup", ...this.#attrs(key)]);
+    const { code, stdout, stderr } = await this.#exec(["lookup", "--", ...this.#attrs(key)]);
     if (code === 1 && stderr.trim() === "") return null;
     if (code !== 0) {
       throw new SecretStoreError(
@@ -180,7 +202,7 @@ export class LibsecretStore implements SecretStore {
   }
 
   async delete(key: string): Promise<void> {
-    const { code, stderr } = await this.#exec(["clear", ...this.#attrs(key)]);
+    const { code, stderr } = await this.#exec(["clear", "--", ...this.#attrs(key)]);
     if (code !== 0 && !(code === 1 && stderr.trim() === "")) {
       throw new SecretStoreError(
         `secret-tool refused deleting ${key} (${firstLine(stderr)})`,
@@ -260,15 +282,13 @@ export function createSecretStore(
 ): SecretStore {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  const customTool = env.FIELDSTATION_SECRET_TOOL?.trim();
-  if (customTool) {
-    return new LibsecretStore(scope, customTool, options.runner);
-  }
   if (platform === "darwin") {
     return new KeychainSecretStore(scope, options.runner);
   }
   if (platform === "linux") {
-    return new LibsecretStore(scope, "secret-tool", options.runner);
+    const customTool = env.FIELDSTATION_SECRET_TOOL?.trim();
+    const tool = customTool && customTool.startsWith("/") ? customTool : "secret-tool";
+    return new LibsecretStore(scope, tool, options.runner);
   }
   return new UnsupportedSecretStore(platform);
 }
@@ -282,20 +302,34 @@ export function validateCredentialSlotName(slot: string): string {
   return slot;
 }
 
-/** Saves per-profile `AccessSettings` into the OS keyring under `slot:<name>`. */
+/** Optional origin-bound access settings stored in the OS keyring. */
+export interface KeyringAccessSettings extends AccessSettings {
+  readonly allowedOrigins?: readonly string[];
+}
+
+/** Saves per-profile/origin `AccessSettings` into the OS keyring under `slot:<name>`. */
 export async function saveAccessToKeyring(
   store: SecretStore,
   slot: string,
-  access: AccessSettings,
+  access: KeyringAccessSettings,
 ): Promise<void> {
   const safe = validateCredentialSlotName(slot);
-  await store.set(`slot:${safe}`, JSON.stringify(access));
+  const normalizedOrigins = access.allowedOrigins?.map(normalizeOrigin).filter((o) => o !== "null");
+  const payload: KeyringAccessSettings = {
+    ...access,
+    ...(normalizedOrigins !== undefined ? { allowedOrigins: normalizedOrigins } : {}),
+  };
+  await store.set(`slot:${safe}`, JSON.stringify(payload));
 }
 
-/** Loads per-profile `AccessSettings` from the OS keyring under `slot:<name>`, or null if absent. */
+/**
+ * Loads per-profile `AccessSettings` from the OS keyring under `slot:<name>`, or null if absent.
+ * When `expectedOrigin` is passed and the stored slot binds `allowedOrigins`, refuses a mismatch.
+ */
 export async function loadAccessFromKeyring(
   store: SecretStore,
   slot: string,
+  expectedOrigin?: string,
 ): Promise<AccessSettings | null> {
   const safe = validateCredentialSlotName(slot);
   const raw = await store.get(`slot:${safe}`);
@@ -309,5 +343,21 @@ export async function loadAccessFromKeyring(
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new SecretStoreError(`Keyring slot ${safe} must hold a JSON object`);
   }
-  return parsed as AccessSettings;
+  const rec = parsed as Record<string, unknown>;
+  if (rec.allowedOrigins !== undefined) {
+    if (!Array.isArray(rec.allowedOrigins) || !rec.allowedOrigins.every((x) => typeof x === "string")) {
+      throw new SecretStoreError(`Keyring slot ${safe} has invalid allowedOrigins`);
+    }
+    if (expectedOrigin !== undefined) {
+      const target = normalizeOrigin(expectedOrigin);
+      const allowed = new Set(rec.allowedOrigins.map(normalizeOrigin));
+      if (target === "null" || !allowed.has(target)) {
+        throw new SecretStoreError(
+          `Keyring slot ${safe} is bound to ${rec.allowedOrigins.join(", ")} and cannot be used for ${target}`,
+        );
+      }
+    }
+  }
+  const { allowedOrigins: _origins, ...access } = rec;
+  return access as AccessSettings;
 }

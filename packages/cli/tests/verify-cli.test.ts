@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { after, describe, test } from "node:test";
 
 import {
@@ -20,6 +21,7 @@ import {
 import {
   MemorySecretStore,
   SHOWN_IN_FRAME_EXPR,
+  runMcpStdioProxy,
   saveAccessToKeyring,
   type CdpEventListener,
   type CdpTransport,
@@ -381,9 +383,129 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     assert.ok(ghArgs.some((a) => a.includes("01-checkout-")));
   });
 
+  test("exercises live loopback MCP bridge via processLauncher, --agent-arg --* values, and non-zero exit on failed executor", async () => {
+    const tenantDir = join(dir, "live-bridge-tenant");
+    const transport = new FakeTransport();
+
+    // 1. Real adapter launch path using processLauncher connected to the live loopback MCP bridge
+    let seenAgentArgs: readonly string[] = [];
+    const okRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/checkout",
+        "--tenant",
+        tenantDir,
+        "--executor",
+        "own-agent",
+        "--agent-cmd",
+        "codex",
+        "--agent-arg",
+        "--full-auto",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-bridge-01",
+          transport,
+          now: () => "2026-12-18T10:00:00Z",
+          processLauncher: async (invocation) => {
+            seenAgentArgs = invocation.args;
+            const cfg = JSON.parse(readFileSync(invocation.mcpConfigPath, "utf8")) as {
+              mcpServers: { fieldstation: { env?: Record<string, string> } };
+            };
+            const mcpEnv = cfg.mcpServers.fieldstation.env ?? {};
+            assert.ok(mcpEnv.FIELDSTATION_MCP_URL, "bridge URL must be wired into MCP config");
+            assert.ok(mcpEnv.FIELDSTATION_MCP_TOKEN, "bridge token must be wired into MCP config");
+
+            // Speak real MCP JSON-RPC through runMcpStdioProxy against the live loopback bridge!
+            const pIn = new PassThrough();
+            const pOut = new PassThrough();
+            const chunks: string[] = [];
+            pOut.setEncoding("utf8").on("data", (d: string) => chunks.push(d));
+            const done = runMcpStdioProxy(mcpEnv.FIELDSTATION_MCP_URL, mcpEnv.FIELDSTATION_MCP_TOKEN, pIn, pOut);
+            pIn.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: "screenshot", arguments: { label: "live-bridge" } },
+              }) + "\n",
+            );
+            pIn.end();
+            await done;
+            const shotReply = JSON.parse(chunks.join("").trim()) as {
+              result: { content: { text: string }[] };
+            };
+            const shot = JSON.parse(shotReply.result.content[0]!.text) as { sha256: string };
+
+            const pIn2 = new PassThrough();
+            const pOut2 = new PassThrough();
+            const done2 = runMcpStdioProxy(mcpEnv.FIELDSTATION_MCP_URL, mcpEnv.FIELDSTATION_MCP_TOKEN, pIn2, pOut2);
+            pIn2.write(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: {
+                  name: "report_check",
+                  arguments: {
+                    id: "chk-live",
+                    text: "Live bridge check",
+                    source: "ticket",
+                    outcome: "passed",
+                    basis: "seen",
+                    evidence_hashes: [shot.sha256],
+                  },
+                },
+              }) + "\n",
+            );
+            pIn2.end();
+            await done2;
+
+            return { exitCode: 0, stdout: "Bridge ok", stderr: "", timedOut: false };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(okRes.code, 0, okRes.stderr);
+    assert.ok(seenAgentArgs.includes("--full-auto"), "--agent-arg must accept --* values");
+    const parsed = JSON.parse(okRes.stdout) as { runId: string; captures: { sha256: string }[] };
+    assert.equal(parsed.runId, "verify-bridge-01");
+    assert.equal(parsed.captures.length, 1);
+
+    // 2. Non-zero exit code when executor fails
+    const failRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/checkout",
+        "--tenant",
+        tenantDir,
+        "--executor",
+        "own-agent",
+        "--agent-cmd",
+        "codex",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-bridge-fail",
+          transport: new FakeTransport(),
+          now: () => "2026-12-18T10:01:00Z",
+          processLauncher: async () => ({ exitCode: 1, stdout: "", stderr: "agent crashed", timedOut: false }),
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(failRes.code, 1);
+    assert.equal(existsSync(join(tenantDir, "runs", "verify-bridge-fail", "bundle.json")), true);
+  });
+
   test("AGENTS.md DAG: only verify-command.ts in packages/cli imports @fieldstation/verifier", () => {
     const cliSrcDir = new URL("../src/", import.meta.url);
-    const cliFiles = readdirSync(cliSrcDir).filter((f) => f.endsWith(".ts"));
+    const cliFiles = readdirSync(cliSrcDir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts"));
     const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
     const importers = cliFiles.filter((f) => importVerifier.test(readFileSync(new URL(f, cliSrcDir), "utf8")));
     assert.deepEqual(importers, ["verify-command.ts"]);

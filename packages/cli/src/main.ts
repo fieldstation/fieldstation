@@ -32,7 +32,8 @@ export const USAGE = [
   "  fst accept-risk <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --scope <text> --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst retract <owner>/<repo>#<pr> <item-id> --run-by person|agent --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst publish <owner>/<repo>#<pr> (--run-by person --confirm | --ci) [--tenant <dir>] [--run <run-id>] [--artifact-name <name>] [--attach <file[#alt]>]... [--no-artifact] [--no-comment] [--no-status] [--json]",
-  "  fst verify <pr-or-url> [--url <url>] [--profile <name>] [--depth <tier>] [--executor <slug>] [--restricted] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--json | --full]",
+  "  fst verify <pr-or-url> [--url <url>] [--pr <ref>] [--profile <name>] [--depth <tier>] [--executor <slug>] [--agent-cmd <bin>] [--agent-arg <arg>]... [--model <name>] [--restricted] [--build-meta <name>] [--head-sha <sha>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
+  "  fst mcp                                           Run stdio MCP proxy for an active `fst verify` bridge",
   "  fst triage <run-id>                               Open ephemeral localhost review page for human-gated publish",
   "",
   "Output tiers:",
@@ -93,6 +94,12 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
       return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
     }
     return runVerifyCommand(parsed, runtime);
+  }
+
+  if (command === "mcp") {
+    // Lazy-load local MCP stdio proxy only when `fst mcp` is invoked (AGENTS.md DAG).
+    const { runMcpProxyCommand } = await import("./verify-command.ts");
+    return runMcpProxyCommand(runtime);
   }
 
   const tier = parseOutputTier(rest);

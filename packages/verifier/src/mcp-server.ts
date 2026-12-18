@@ -88,6 +88,7 @@ function sha256Hex(text: string): string {
 const VALID_SOURCES = new Set(["ticket", "cover-note", "proposed"]);
 const VALID_OUTCOMES = new Set(["passed", "failed", "blocked", "unknown"]);
 const VALID_BASES = new Set(["seen", "inferred", "own-tools"]);
+const SAFE_ID_SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export const FIELDSTATION_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -263,10 +264,10 @@ export class FieldstationMcpServer {
     return [...this.#findings.values()];
   }
 
-  /** Handles one MCP JSON-RPC 2.0 request. Returns `null` for notifications with no `id`. */
+  /** Handles one MCP JSON-RPC 2.0 request. Returns `null` for notifications (no `id`). */
   async handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
-    const id = req.id ?? null;
-    if (req.method === "notifications/initialized") return null;
+    if (req.id === undefined) return null;
+    const id = req.id;
 
     if (req.method === "initialize") {
       const info = req.params?.clientInfo as { name?: unknown; version?: unknown } | undefined;
@@ -314,12 +315,13 @@ export class FieldstationMcpServer {
           },
         };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const safe = this.#driver.redactText ? this.#driver.redactText(raw) : raw;
         return {
           jsonrpc: "2.0",
           id,
           result: {
-            content: [{ type: "text", text: message }],
+            content: [{ type: "text", text: safe }],
             isError: true,
           },
         };
@@ -339,9 +341,9 @@ export class FieldstationMcpServer {
     for await (const rawLine of rl) {
       const line = rawLine.trim();
       if (line === "") continue;
-      let req: JsonRpcRequest;
+      let parsed: unknown;
       try {
-        req = JSON.parse(line) as JsonRpcRequest;
+        parsed = JSON.parse(line) as unknown;
       } catch {
         const errResp: JsonRpcResponse = {
           jsonrpc: "2.0",
@@ -351,7 +353,21 @@ export class FieldstationMcpServer {
         output.write(`${JSON.stringify(errResp)}\n`);
         continue;
       }
-      const resp = await this.handleRequest(req);
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed) ||
+        typeof (parsed as { method?: unknown }).method !== "string"
+      ) {
+        const errResp: JsonRpcResponse = {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Invalid Request" },
+        };
+        output.write(`${JSON.stringify(errResp)}\n`);
+        continue;
+      }
+      const resp = await this.handleRequest(parsed as JsonRpcRequest);
       if (resp !== null) {
         output.write(`${JSON.stringify(resp)}\n`);
       }
@@ -376,11 +392,16 @@ export class FieldstationMcpServer {
       hiddenCredentialCount: this.#driver.hiddenCredentialCount,
     });
 
-    const verified = changeVerified(
+    const rawVerified = changeVerified(
       isReview,
       options.end,
       checks.map((c) => ({ outcome: c.outcome, basis: c.basis })),
     );
+    // Hard Invariant #2 & #3: unknown/changed/unserved builds never coerce into `change_verified: true`.
+    const verified =
+      rawVerified === true && (build.build_state !== "known" || build.pr_head_served !== true)
+        ? false
+        : rawVerified;
 
     const body: VerificationEvidenceBundleBody = {
       schema: EVIDENCE_BUNDLE_SCHEMA,
@@ -486,11 +507,17 @@ export class FieldstationMcpServer {
     if (!Array.isArray(raw) || !raw.every((x) => typeof x === "string")) {
       throw new Error("evidence_hashes must be an array of SHA-256 capture hashes");
     }
-    const known = new Set(this.#driver.captures().map((c) => c.sha256));
+    const publishable = new Map(this.#driver.captures().map((c) => [c.sha256, c]));
     for (const h of raw) {
-      if (!known.has(h)) {
+      const cap = publishable.get(h);
+      if (cap === undefined) {
         throw new Error(
           `Unknown capture hash ${h}: only Fieldstation harness captures from this run may be cited`,
+        );
+      }
+      if (cap.withheldReason !== null) {
+        throw new Error(
+          `Capture ${h.slice(0, 12)} was withheld (${cap.withheldReason}) and cannot be cited as publishable evidence`,
         );
       }
     }
@@ -498,7 +525,7 @@ export class FieldstationMcpServer {
   }
 
   #recordCheck(args: Record<string, unknown>): { readonly recorded: true; readonly id: string } {
-    const id = requireString(args.id, "id");
+    const id = requireSafeId(args.id, "id");
     const text = requireString(args.text, "text");
     const reason = requireString(args.reason, "reason");
     const source = typeof args.source === "string" ? args.source : "ticket";
@@ -536,21 +563,24 @@ export class FieldstationMcpServer {
   }
 
   #recordLimit(args: Record<string, unknown>): { readonly recorded: true; readonly id: string } {
-    const id = requireString(args.id, "id");
+    const id = requireSafeId(args.id, "id");
     const summary = requireString(args.summary, "summary");
     this.#limits.set(id, { id, summary, summary_hash: sha256Hex(summary) });
     return { recorded: true, id };
   }
 
   #recordFinding(args: Record<string, unknown>): { readonly recorded: true; readonly id: string } {
-    const id = requireString(args.id, "id");
+    const id = requireSafeId(args.id, "id");
     const title = requireString(args.title, "title");
     const summary = requireString(args.summary, "summary");
     const basis = requireString(args.basis, "basis");
     if (!VALID_BASES.has(basis)) {
       throw new Error(`Invalid finding basis: ${basis}`);
     }
-    const checkId = typeof args.check_id === "string" && args.check_id !== "" ? args.check_id : null;
+    const checkId =
+      typeof args.check_id === "string" && args.check_id !== ""
+        ? requireSafeId(args.check_id, "check_id")
+        : null;
     const evidenceHashes = this.#validateEvidenceHashes(args.evidence_hashes);
 
     this.#findings.set(id, {
@@ -564,6 +594,16 @@ export class FieldstationMcpServer {
     });
     return { recorded: true, id };
   }
+}
+
+function requireSafeId(val: unknown, name: string): string {
+  const s = requireString(val, name);
+  if (!SAFE_ID_SLUG.test(s)) {
+    throw new Error(
+      `Invalid ${name} ${JSON.stringify(s)}: expected letters, digits, '.', '_', or '-' (max 64 chars, no @-mentions or spaces)`,
+    );
+  }
+  return s;
 }
 
 function requireString(val: unknown, name: string): string {

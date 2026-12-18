@@ -657,6 +657,15 @@ export function validateCollectedInput(value: unknown, recorded?: RecordedBefore
                 p.add(`${ip}.run.prHeadServed`, 'expected true, false, or null');
               }
               p.oneOf(run.bundleSchema, ['fieldstation-evidence/1'], `${ip}.run.bundleSchema`);
+              if (
+                outcome === 'success' &&
+                (run.buildState !== 'known' || run.prHeadServed !== true || typeof run.sha !== 'string')
+              ) {
+                p.add(
+                  `${ip}.outcome`,
+                  'an evidence-bundle item cannot report success unless buildState is known, prHeadServed is true, and sha is set',
+                );
+              }
             }
             // A check suite belongs to one commit (ADR 0007, 2026-10-15 amendment, reruns).
             const suite = source === 'actions' || source === 'app-check-run' ? p.nullableString(run.suite, `${ip}.run.suite`) : null;

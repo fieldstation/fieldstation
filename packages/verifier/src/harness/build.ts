@@ -93,11 +93,15 @@ export class BuildTracker {
     });
     this.#lastReason = reading.reason;
     if (reading.value !== null) {
-      if (this.#observed.length > 0 && this.#observed[0] !== reading.value) {
+      const normalized = reading.value.trim();
+      const canonical = FULL_SHA.test(normalized.toLowerCase())
+        ? normalized.toLowerCase()
+        : normalized;
+      if (this.#observed.length > 0 && this.#observed[0] !== canonical) {
         this.#changed = true;
       }
-      if (!this.#observed.includes(reading.value)) {
-        this.#observed.push(reading.value);
+      if (!this.#observed.includes(canonical)) {
+        this.#observed.push(canonical);
       }
     }
     return reading;
@@ -124,9 +128,8 @@ export class BuildTracker {
         last_reason: this.#lastReason,
       };
     }
-    const raw = this.#observed[0]!;
-    const lower = raw.trim().toLowerCase();
-    const checkedSha = FULL_SHA.test(lower) ? lower : null;
+    const canonical = this.#observed[0]!;
+    const checkedSha = FULL_SHA.test(canonical) ? canonical : null;
     const prHeadServed =
       this.#expectedHeadSha === null
         ? null

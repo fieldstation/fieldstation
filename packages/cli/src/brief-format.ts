@@ -352,6 +352,11 @@ function buildOpenAgentBrief(report: HandoffReport, brief: HandoffBrief, bounds:
       if (a.revision !== head) supersededSet.add(a.revision);
     }
     for (const ev of evidence) {
+      if (ev.ranOn.basis === "mismatch-stated") {
+        evidenceOnEarlierCommits++;
+        if (ev.ranOn.sha !== null && ev.ranOn.sha !== head) supersededSet.add(ev.ranOn.sha);
+        continue;
+      }
       const evSha = ranOnSha(ev.ranOn);
       if (evSha !== null && evSha !== head) {
         evidenceOnEarlierCommits++;
@@ -517,6 +522,11 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
       if (!currentShas.has(a.revision)) supersededSet.add(a.revision);
     }
     for (const ev of evFacts?.evidence ?? []) {
+      if (ev.ranOn.basis === "mismatch-stated") {
+        evidenceOnEarlierCommits++;
+        if (ev.ranOn.sha !== null && !currentShas.has(ev.ranOn.sha)) supersededSet.add(ev.ranOn.sha);
+        continue;
+      }
       const evSha = ranOnSha(ev.ranOn);
       if (evSha !== null && !currentShas.has(evSha)) {
         evidenceOnEarlierCommits++;

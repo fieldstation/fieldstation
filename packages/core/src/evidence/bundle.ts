@@ -224,6 +224,9 @@ export function validateEvidenceBundle(
   if (!(BUILD_STATES as readonly string[]).includes(bundle.change.build_state)) {
     errors.push(`change.build_state must be one of ${BUILD_STATES.join(', ')}`);
   }
+  if (bundle.change.pr_head_served !== null && typeof bundle.change.pr_head_served !== 'boolean') {
+    errors.push('change.pr_head_served must be boolean or null');
+  }
   if (typeof bundle.run.id !== 'string' || bundle.run.id.trim() === '') {
     errors.push('run.id must be a non-empty string');
   }
@@ -243,11 +246,21 @@ export function validateEvidenceBundle(
     errors.push(`execution.confinement must be one of ${CONFINEMENT_KINDS.join(', ')}`);
   }
   const g = bundle.execution.guarantees;
+  if (
+    typeof g.confined !== 'boolean' ||
+    typeof g.fenced !== 'boolean' ||
+    typeof g.own_agent !== 'boolean'
+  ) {
+    errors.push('execution.guarantees boolean flags must be booleans');
+  }
   if (g.confined && g.fenced) {
     errors.push('execution.guarantees cannot claim both confined and fenced');
   }
   if (g.own_agent && (g.confined || g.fenced)) {
     errors.push('execution.guarantees cannot claim confined or fenced for own_agent');
+  }
+  if (bundle.execution.executor_kind === 'own-agent' && !g.own_agent) {
+    errors.push('execution.guarantees.own_agent must be true when executor_kind is own-agent');
   }
   if (bundle.execution.confinement === 'none' && (g.confined || g.fenced)) {
     errors.push('execution.guarantees cannot claim confined or fenced when confinement is none');
@@ -255,8 +268,17 @@ export function validateEvidenceBundle(
   if (bundle.execution.confinement === 'agent-settings' && g.confined) {
     errors.push('execution.guarantees cannot claim confined when confinement is agent-settings');
   }
+  if (bundle.execution.confinement === 'container' && g.fenced) {
+    errors.push('execution.guarantees cannot claim fenced when confinement is container');
+  }
   if (!g.confined && !g.fenced && g.passwords_hidden_count > 0) {
     errors.push('execution.guarantees.passwords_hidden_count must be 0 when run is neither confined nor fenced');
+  }
+  if (
+    bundle.execution.initiated_by.github_login_hash !== null &&
+    !SHA256_HEX.test(bundle.execution.initiated_by.github_login_hash)
+  ) {
+    errors.push('execution.initiated_by.github_login_hash must be a 64-character hex SHA-256 or null');
   }
   if (g.captures_by_fieldstation < 0 || !Number.isInteger(g.captures_by_fieldstation)) {
     errors.push('execution.guarantees.captures_by_fieldstation must be a non-negative integer');
@@ -276,6 +298,9 @@ export function validateEvidenceBundle(
     }
   }
   for (const [i, c] of bundle.checks.entries()) {
+    if (MENTION.test(c.id)) {
+      errors.push(`checks[${i}].id must not contain @-mentions`);
+    }
     if (!SHA256_HEX.test(c.text_hash)) {
       errors.push(`checks[${i}].text_hash must be a 64-character hex SHA-256`);
     }
@@ -295,11 +320,17 @@ export function validateEvidenceBundle(
     }
   }
   for (const [i, l] of bundle.limits.entries()) {
+    if (MENTION.test(l.id)) {
+      errors.push(`limits[${i}].id must not contain @-mentions`);
+    }
     if (!SHA256_HEX.test(l.summary_hash)) {
       errors.push(`limits[${i}].summary_hash must be a 64-character hex SHA-256`);
     }
   }
   for (const [i, f] of bundle.findings.entries()) {
+    if (MENTION.test(f.id) || (f.check_id !== null && MENTION.test(f.check_id))) {
+      errors.push(`findings[${i}] identifiers must not contain @-mentions`);
+    }
     if (!SHA256_HEX.test(f.title_hash)) {
       errors.push(`findings[${i}].title_hash must be a 64-character hex SHA-256`);
     }
@@ -314,6 +345,9 @@ export function validateEvidenceBundle(
     if (f.human_decision?.decided_by_actor != null && MENTION.test(f.human_decision.decided_by_actor)) {
       errors.push(`findings[${i}].human_decision.decided_by_actor must not contain @-mentions`);
     }
+  }
+  if (bundle.integrity.redaction_enforced !== true) {
+    errors.push('integrity.redaction_enforced must be true');
   }
   if (!SHA256_HEX.test(bundle.integrity.bundle_sha256)) {
     errors.push('integrity.bundle_sha256 must be a 64-character hex SHA-256');
@@ -333,6 +367,16 @@ export function validateEvidenceBundle(
   if (bundle.human_post?.posted_sha != null && !FULL_SHA.test(bundle.human_post.posted_sha)) {
     errors.push('human_post.posted_sha must be a full 40-character lowercase SHA or null');
   }
+  if (bundle.change.pr_head_served === true) {
+    if (bundle.change.build_state !== 'known') {
+      errors.push('change.pr_head_served cannot be true unless change.build_state is "known"');
+    }
+    if (bundle.change.checked_sha === null) {
+      errors.push('change.pr_head_served cannot be true when change.checked_sha is null');
+    } else if (bundle.change.head_sha !== null && bundle.change.checked_sha !== bundle.change.head_sha) {
+      errors.push('change.pr_head_served cannot be true when change.checked_sha differs from change.head_sha');
+    }
+  }
   if (bundle.run.change_verified === true) {
     const hasUnreached = bundle.checks.some((c) => !checkReached(c));
     if (bundle.checks.length === 0 || hasUnreached) {
@@ -340,6 +384,9 @@ export function validateEvidenceBundle(
     }
     if (bundle.run.end !== 'completed') {
       errors.push('run.change_verified cannot be true unless run.end is "completed"');
+    }
+    if (bundle.change.build_state !== 'known' || bundle.change.pr_head_served !== true) {
+      errors.push('run.change_verified cannot be true unless change.build_state is "known" and change.pr_head_served is true');
     }
   }
   return errors;
@@ -359,8 +406,10 @@ export function gradeEvidenceBundle(
 ): BundleGrade {
   const reasons: string[] = [];
 
+  // Hard Invariant #1: humans decide. A human-confirmed `fix` finding always yields
+  // `reported-failure` even if an agent attempted to mark it withdrawn.
   const hasConfirmedFix = bundle.findings.some(
-    (f) => !f.withdrawn_by_agent && f.human_decision?.validity === 'confirmed' && f.human_decision.plan === 'fix',
+    (f) => f.human_decision?.validity === 'confirmed' && f.human_decision.plan === 'fix',
   );
   const hasFailedCheck = bundle.checks.some((c) => c.outcome === 'failed');
 
@@ -376,7 +425,15 @@ export function gradeEvidenceBundle(
     const blockedReasons: string[] = [];
     if (bundle.run.change_verified !== true) blockedReasons.push('change_verified is not true');
     if (bundle.change.build_state !== 'known') blockedReasons.push(`build_state is ${bundle.change.build_state}`);
+    if (bundle.change.checked_sha === null) blockedReasons.push('checked_sha is null');
     if (bundle.change.pr_head_served !== true) blockedReasons.push('pr_head_served is not true');
+    if (
+      bundle.change.checked_sha !== null &&
+      bundle.change.head_sha !== null &&
+      bundle.change.checked_sha !== bundle.change.head_sha
+    ) {
+      blockedReasons.push('checked_sha differs from declared head_sha');
+    }
     if (bundle.checks.length === 0) blockedReasons.push('no checks recorded');
     if (hasUnreachedOrNonSeen) blockedReasons.push('one or more checks are unreached, inferred, or own-tools');
     if (bundle.limits.length > 0) blockedReasons.push(`${bundle.limits.length} unresolved limit(s)`);

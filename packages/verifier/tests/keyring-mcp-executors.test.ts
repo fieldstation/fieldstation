@@ -24,7 +24,9 @@ import {
   createSecretStore,
   loadAccessFromKeyring,
   runExecutorAdapter,
+  runMcpStdioProxy,
   saveAccessToKeyring,
+  startMcpLoopbackBridge,
   type AgentExecutorAdapter,
   type CdpEventListener,
   type CdpTransport,
@@ -123,7 +125,7 @@ describe("OS keyring secret stores (keyring.ts)", () => {
     await store.delete("slot:staging");
     assert.equal(await store.get("slot:staging"), null);
 
-    await assert.rejects(() => store.set('bad"key', "v"), /quote, backslash, or line break/);
+    await assert.rejects(() => store.set('bad"key', "v"), /quote, backslash, or control character/);
   });
 
   test("LibsecretStore pipes values via stdin and handles missing secret-tool", async () => {
@@ -422,5 +424,207 @@ describe("pluggable agent executor registry & Claude Code --restricted fence", (
     };
     registry.register(geminiAdapter);
     assert.equal(registry.get("gemini-cli")?.displayName, "Gemini CLI");
+  });
+
+  test("enforces keyring origin-binding, libsecret -- guard, MCP protocol/bridge hardening, and executor confinement invariants", async () => {
+    // 1. Unsupported platform fails closed; LibsecretStore passes "--" before attributes
+    const unsupported = createSecretStore("/tmp/scope", { platform: "freebsd" });
+    await assert.rejects(() => unsupported.get("slot"), /no OS keyring adapter/i);
+    await assert.rejects(() => unsupported.set("slot", "v"), /no OS keyring adapter/i);
+
+    let libsecretArgs: readonly string[] = [];
+    const lib = new LibsecretStore("/tmp/scope", "secret-tool", async (_cmd, args) => {
+      libsecretArgs = args;
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    await lib.set("slot:a", "val");
+    assert.ok(libsecretArgs.includes("--"), "libsecret must separate flags from attributes with --");
+
+    // 2. Origin-bound keyring credentials allow matching origin and refuse other origins
+    const mem = new MemorySecretStore();
+    await saveAccessToKeyring(mem, "staging-bound", {
+      headers: { "X-Key": "secret-123456" },
+      allowedOrigins: ["https://staging.example.com"],
+    });
+    const allowed = await loadAccessFromKeyring(mem, "staging-bound", "https://staging.example.com");
+    assert.equal(allowed?.headers?.["X-Key"], "secret-123456");
+    await assert.rejects(
+      () => loadAccessFromKeyring(mem, "staging-bound", "https://evil.example.com"),
+      /bound to .* cannot be used for/,
+    );
+
+    // 3. MCP protocol edge cases: silent notifications, non-object JSON -32600, withheld capture refusal, loopback bridge + stdio proxy
+    const transport = new SimpleMockTransport();
+    const harness = new CredentialBlindHarness({
+      runId: "run-mcp-hardening",
+      transport,
+      allowedOrigins: ["https://staging.example.com"],
+      access: { headers: { "X-Secret": "super_secret_token_9999" } },
+      expectedHeadSha: HEAD_SHA,
+      now: () => "2026-12-18T10:00:00Z",
+    });
+    await harness.start();
+    await harness.navigate("https://staging.example.com/");
+    const server = new FieldstationMcpServer(harness);
+
+    // Notifications (no id) produce zero stdout lines
+    const notifIn = new PassThrough();
+    const notifOut = new PassThrough();
+    const notifChunks: string[] = [];
+    notifOut.setEncoding("utf8").on("data", (d: string) => notifChunks.push(d));
+    const servePromise = server.serveStdio(notifIn, notifOut);
+    notifIn.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+    notifIn.write("42\n");
+    notifIn.end();
+    await servePromise;
+    const notifLines = notifChunks.join("").trim().split("\n").filter(Boolean);
+    assert.equal(notifLines.length, 1, "notification must not emit a response; non-object JSON emits one -32600");
+    assert.equal((JSON.parse(notifLines[0]!) as { error: { code: number } }).error.code, -32600);
+
+    // Withheld capture hash cannot be cited as seen evidence
+    transport.shownText = "Leaked super_secret_token_9999 on page";
+    const withheld = await harness.screenshot("leaked");
+    assert.equal(withheld.withheld, true);
+    const badCheck = await server.handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "report_check",
+        arguments: {
+          id: "chk-1",
+          text: "Secret page check",
+          source: "ticket",
+          outcome: "passed",
+          basis: "seen",
+          evidence_hashes: [withheld.sha256],
+        },
+      },
+    });
+    assert.equal((badCheck!.result as { isError?: boolean }).isError, true);
+
+    // Invalid ID with @-mention is rejected on report_limit and report_finding
+    const badLimit = await server.handleRequest({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "report_limit", arguments: { id: "lim-@alice", summary: "Blocked" } },
+    });
+    assert.equal((badLimit!.result as { isError?: boolean }).isError, true);
+
+    // Loopback HTTP bridge + stdio proxy end-to-end (plus unauthenticated 401 check)
+    const bridge = await startMcpLoopbackBridge(server);
+    try {
+      const unauth = await fetch(bridge.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      assert.equal(unauth.status, 401);
+
+      const proxyIn = new PassThrough();
+      const proxyOut = new PassThrough();
+      const proxyChunks: string[] = [];
+      proxyOut.setEncoding("utf8").on("data", (d: string) => proxyChunks.push(d));
+      const proxyDone = runMcpStdioProxy(bridge.url, bridge.token, proxyIn, proxyOut);
+      proxyIn.write(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }) + "\n");
+      proxyIn.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      proxyIn.end();
+      await proxyDone;
+      const proxyLines = proxyChunks.join("").trim().split("\n").filter(Boolean);
+      assert.equal(proxyLines.length, 1);
+      const parsedTools = JSON.parse(proxyLines[0]!) as { id: number; result: { tools: unknown[] } };
+      assert.equal(parsedTools.id, 9);
+      assert.equal(parsedTools.result.tools.length, FIELDSTATION_MCP_TOOLS.length);
+    } finally {
+      await bridge.close();
+      await harness.close();
+    }
+
+    // 4. ClaudeCodeAdapter confinement & cleanup invariants
+    const claude = new ClaudeCodeAdapter();
+    assert.throws(
+      () =>
+        claude.buildInvocation({
+          runId: "run-bad",
+          prompt: "Verify",
+          mcpServerCommand: "node",
+          mcpServerArgs: ["fst", "mcp"],
+          configDir: join(dir, "cfg-bad"),
+          workDir: dir,
+          restricted: true,
+          customCommand: "/usr/bin/fake",
+        }),
+      /Refusing --restricted with --agent-cmd/,
+    );
+
+    const withSource = claude.buildInvocation({
+      runId: "run-src",
+      prompt: "Verify",
+      mcpServerCommand: "node",
+      mcpServerArgs: ["fst", "mcp"],
+      configDir: join(dir, "cfg-src"),
+      workDir: dir,
+      restricted: true,
+      sourceDir: "/repo/src",
+    });
+    assert.ok(withSource.args.includes("mcp__fieldstation,Read,Grep,Glob"));
+    assert.ok(withSource.args.includes("--add-dir"));
+    assert.ok(withSource.cwd !== undefined && withSource.cwd !== dir, "fenced run must use isolated cwd");
+    for (const p of withSource.cleanupPaths) rmSync(p, { recursive: true, force: true });
+
+    // Cleanup runs even if launcher throws, and isolated cwd is passed to launcher
+    let launcherCwd = "";
+    let isolatedCwdPath = "";
+    await assert.rejects(
+      () =>
+        runExecutorAdapter(
+          claude,
+          {
+            runId: "run-throw",
+            prompt: "Verify",
+            mcpServerCommand: "node",
+            mcpServerArgs: ["fst", "mcp"],
+            configDir: join(dir, "cfg-throw"),
+            workDir: dir,
+            restricted: true,
+          },
+          async (inv, opts) => {
+            launcherCwd = opts.cwd;
+            isolatedCwdPath = inv.cwd ?? "";
+            throw new Error("spawn failed");
+          },
+        ),
+      /spawn failed/,
+    );
+    assert.equal(launcherCwd, isolatedCwdPath);
+    assert.equal(existsSync(isolatedCwdPath), false, "isolated cwd must be cleaned up on launcher error");
+
+    // is_error: true in Claude JSON output marks outcome failed; invalid model slug ignored
+    const errOutcome = claude.parseOutcome({
+      exitCode: 0,
+      stdout: JSON.stringify({ is_error: true, model: "not a valid model\n@bob", result: "Tool failure" }),
+      stderr: "",
+      timedOut: false,
+    });
+    assert.equal(errOutcome.end, "failed");
+    assert.equal(errOutcome.model, null);
+
+    // OwnAgentAdapter scrubs GITHUB_TOKEN / AWS_SECRET_ACCESS_KEY
+    const own = new OwnAgentAdapter();
+    const ownInv = own.buildInvocation({
+      runId: "run-own-scrub",
+      prompt: "Verify",
+      mcpServerCommand: "node",
+      mcpServerArgs: ["fst", "mcp"],
+      configDir: join(dir, "cfg-own-scrub"),
+      workDir: dir,
+      restricted: false,
+      customCommand: "codex",
+      env: { PATH: "/usr/bin", GITHUB_TOKEN: "ghp_secret", AWS_SECRET_ACCESS_KEY: "aws_secret" },
+    });
+    assert.equal(ownInv.env.GITHUB_TOKEN, undefined);
+    assert.equal(ownInv.env.AWS_SECRET_ACCESS_KEY, undefined);
+    for (const p of ownInv.cleanupPaths) rmSync(p, { recursive: true, force: true });
   });
 });

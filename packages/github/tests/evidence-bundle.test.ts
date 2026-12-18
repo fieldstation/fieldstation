@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -263,9 +263,172 @@ describe('evidence-bundle reading, local run handoff, and collect ingestion', ()
     assert.equal(ev.producer?.identifiedBy, 'uploader');
   });
 
+  test('enforces PII/secret rejection, withheld capture filtering, symlink containment, and duplicate/conflicting bundles', async () => {
+    // 1. Rejects bundles containing @-mentions or emails on disk
+    const piiPath = join(dir, 'pii-bundle.json');
+    const badBundle = sealEvidenceBundle(
+      sampleBody({
+        risk_and_scope: {
+          depth: 'standard',
+          tier: 'standard',
+          matched_areas: [{ name: 'Owned by @alice', risk: 'standard' }],
+          skipped_reason: null,
+        },
+      }),
+      sha256Hex,
+      true,
+    );
+    writeFileSync(piiPath, JSON.stringify(badBundle));
+    assert.throws(() => readEvidenceBundleFile(piiPath), /@mentions|email|secret|PII/i);
+
+    // 2. readLocalRun excludes withheld PNG captures listed in replay.json
+    const tenantRoot = join(dir, 'withheld-tenant');
+    const runDir = join(tenantRoot, 'runs', 'verify-withheld');
+    mkdirSync(join(runDir, 'captures'), { recursive: true });
+    const cleanPng = 'clean-png-bytes';
+    const secretPng = 'secret-png-bytes';
+    const cleanHash = sha256Hex(cleanPng);
+    const secretHash = sha256Hex(secretPng);
+    const okBundle = sealEvidenceBundle(
+      sampleBody({
+        run: { ...sampleBody().run, id: 'verify-withheld' },
+        checks: [
+          {
+            ...sampleBody().checks[0]!,
+            evidence_hashes: [cleanHash],
+          },
+        ],
+      }),
+      sha256Hex,
+      true,
+    );
+    writeFileSync(join(runDir, 'bundle.json'), JSON.stringify(okBundle));
+    writeFileSync(join(runDir, 'captures', '01-clean.png'), cleanPng);
+    writeFileSync(join(runDir, 'captures', '02-secret.png'), secretPng);
+    writeFileSync(
+      join(runDir, 'replay.json'),
+      JSON.stringify({
+        schema: 'fieldstation-replay/1',
+        run_id: 'verify-withheld',
+        frames: [
+          { seq: 1, action: 'screenshot', capture_sha256: cleanHash, withheld_reason: null },
+          { seq: 2, action: 'screenshot', capture_sha256: secretHash, withheld_reason: 'page displays a session or credential secret' },
+        ],
+      }),
+    );
+    const localTenant = openTenant(tenantRoot, 'acme');
+    const localRun = readLocalRun(localTenant, 'verify-withheld');
+    assert.equal(localRun.captures.length, 1);
+    assert.ok(localRun.captures[0]!.filePath.endsWith('01-clean.png'));
+
+    // 3. Symlinked bundle.json escaping runDir is rejected
+    const outsideBundle = join(dir, 'outside-bundle.json');
+    writeFileSync(outsideBundle, JSON.stringify(okBundle));
+    const symRunDir = join(tenantRoot, 'runs', 'verify-symlink');
+    mkdirSync(symRunDir, { recursive: true });
+    symlinkSync(outsideBundle, join(symRunDir, 'bundle.json'));
+    assert.throws(() => readLocalRun(localTenant, 'verify-symlink'), /escapes run directory/);
+
+    // Escaping replay.json symlink must also fail closed (never silently skip withheld hashes)
+    const outsideReplay = join(dir, 'outside-replay.json');
+    writeFileSync(outsideReplay, JSON.stringify({ frames: [] }));
+    const symReplayDir = join(tenantRoot, 'runs', 'verify-withheld');
+    rmSync(join(symReplayDir, 'replay.json'));
+    symlinkSync(outsideReplay, join(symReplayDir, 'replay.json'));
+    assert.throws(() => readLocalRun(localTenant, 'verify-withheld'), /escapes run directory/);
+
+    // 4. bundleMatchesPublishHead rejects unserved, changed, and head_sha mismatches
+    const changed = sealEvidenceBundle(
+      sampleBody({
+        change: { ...sampleBody().change, build_state: 'changed', pr_head_served: false },
+        run: { ...sampleBody().run, change_verified: false },
+      }),
+      sha256Hex,
+      true,
+    );
+    assert.ok(bundleMatchesPublishHead(changed, C1_SHA) !== null);
+    const unverified = sealEvidenceBundle(
+      sampleBody({
+        change: { ...sampleBody().change, build_state: 'unverified', pr_head_served: false },
+        run: { ...sampleBody().run, change_verified: false },
+      }),
+      sha256Hex,
+      true,
+    );
+    assert.ok(bundleMatchesPublishHead(unverified, C1_SHA) !== null);
+
+    // 5. formatRunVerificationSection derives verdict from gradeEvidenceBundle (limits / confirmed fix)
+    const limited = sealEvidenceBundle(
+      sampleBody({
+        run: { ...sampleBody().run, change_verified: false },
+        limits: [{ id: 'lim-1', summary_hash: sha256Hex('Blocked by MFA') }],
+      }),
+      sha256Hex,
+      true,
+    );
+    assert.match(formatRunVerificationSection(limited), /Not fully verified/);
+
+    const failed = sealEvidenceBundle(
+      sampleBody({
+        run: { ...sampleBody().run, change_verified: false },
+        findings: [
+          {
+            id: 'fnd-1',
+            title_hash: sha256Hex('Broken cart'),
+            check_id: 'chk-1',
+            basis: 'seen',
+            withdrawn_by_agent: false,
+            evidence_hashes: [sha256Hex('fake-png-bytes')],
+            retests: [],
+            human_decision: {
+              validity: 'confirmed',
+              dismissal_reason: null,
+              severity: 'high',
+              plan: 'fix',
+              decided_by_actor: 'act-reviewer',
+              decided_at: '2026-12-18T10:02:00Z',
+            },
+          },
+        ],
+      }),
+      sha256Hex,
+      true,
+    );
+    assert.match(formatRunVerificationSection(failed), /Failure reported/);
+
+    // 6. collect rejects conflicting bundles with the same run ID
+    const tenant = openTenant(join(dir, 'conflict-tenant'), 'acme');
+    const b1Path = join(dir, 'conflict-1.json');
+    const b2Path = join(dir, 'conflict-2.json');
+    writeFileSync(b1Path, JSON.stringify(sealEvidenceBundle(sampleBody(), sha256Hex, true)));
+    writeFileSync(
+      b2Path,
+      JSON.stringify(
+        sealEvidenceBundle(
+          sampleBody({ exported_at: '2026-12-18T10:09:00Z' }),
+          sha256Hex,
+          true,
+        ),
+      ),
+    );
+    const noopFetch: Fetch = async () => ({ status: 404, headers: { get: () => null }, text: async () => '{}' });
+    const conflictRes = await collect(
+      { host: 'github.com', owner: 'acme', repo: 'shop', number: 1 },
+      tenant,
+      undefined,
+      'tok',
+      { now: () => '2026-12-18T10:05:00Z', random: () => '000000000001', fetchFn: noopFetch },
+      false,
+      true,
+      [b1Path, b2Path],
+    );
+    assert.equal(conflictRes.ledger.outcome, 'refused');
+    assert.ok(conflictRes.problems.some((p) => /conflicting evidence bundles share run ID/i.test(p)));
+  });
+
   test('packages/github never imports @fieldstation/verifier (AGENTS.md DAG)', () => {
     const srcDir = new URL('../src/', import.meta.url);
-    const files = readdirSync(srcDir).filter((f) => f.endsWith('.ts'));
+    const files = readdirSync(srcDir, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ts'));
     const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
     const offenders = files.filter((f) => importVerifier.test(readFileSync(new URL(f, srcDir), 'utf8')));
     assert.deepEqual(offenders, []);

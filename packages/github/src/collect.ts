@@ -91,10 +91,20 @@ export async function collect(
     const seen = resolver(map, deps.random);
     actorFor = seen.actorFor;
     const bundleEvidence: EvidenceItem[] = [];
+    const seenBundleHashes = new Map<string, string>();
     for (const bundlePath of bundlePaths) {
       const bundle = readEvidenceBundleFile(bundlePath);
       assertBundleMatchesChange(bundle, change);
-      bundleEvidence.push(evidenceBundleToCollectedItem(bundle));
+      const item = evidenceBundleToCollectedItem(bundle);
+      const prevHash = seenBundleHashes.get(item.id);
+      if (prevHash !== undefined) {
+        if (prevHash !== item.contentHash) {
+          throw new Stop(`conflicting evidence bundles share run ID ${bundle.run.id}`);
+        }
+        continue;
+      }
+      seenBundleHashes.set(item.id, item.contentHash);
+      bundleEvidence.push(item);
     }
     for (const request of rosterLookups(governed).values()) lookups.set(request, await sendGet(request, token, deps.fetchFn));
     const roster = resolveRoster(governed, lookups, seen.actorFor);

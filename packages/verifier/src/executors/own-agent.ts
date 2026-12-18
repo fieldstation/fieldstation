@@ -8,7 +8,7 @@
 // Fieldstation, `fenced` is always `false`, `ownAgent` is `true`, and `confinement`
 // is `"container"` only when externally containerized, otherwise `"none"`.
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
@@ -22,6 +22,14 @@ import type {
 
 export const OWN_AGENT_ADAPTER_ID = "own-agent" as const;
 
+const STRIPPED_SENSITIVE_ENV = new Set([
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_PAT",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+]);
+
 export class OwnAgentAdapter implements AgentExecutorAdapter {
   readonly id = OWN_AGENT_ADAPTER_ID;
   readonly displayName = "Own Agent (MCP stdio)";
@@ -34,7 +42,8 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
       );
     }
     mkdirSync(spec.configDir, { recursive: true, mode: 0o700 });
-    const mcpConfigPath = join(spec.configDir, `${spec.runId}.mcp.json`);
+    const runCfgDir = mkdtempSync(join(spec.configDir, `${spec.runId}-`));
+    const mcpConfigPath = join(runCfgDir, "mcp.json");
     writeFileSync(
       mcpConfigPath,
       JSON.stringify(
@@ -43,6 +52,7 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
             [MCP_SERVER_NAME]: {
               command: spec.mcpServerCommand,
               args: [...spec.mcpServerArgs],
+              ...(spec.mcpServerEnv !== undefined ? { env: { ...spec.mcpServerEnv } } : {}),
             },
           },
         },
@@ -54,10 +64,10 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
 
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(spec.env ?? process.env)) {
-      if (v !== undefined) env[k] = v;
+      if (v !== undefined && !STRIPPED_SENSITIVE_ENV.has(k)) env[k] = v;
     }
     for (const [k, v] of Object.entries(spec.extraEnv ?? {})) {
-      env[k] = v;
+      if (!STRIPPED_SENSITIVE_ENV.has(k)) env[k] = v;
     }
     env.FIELDSTATION_MCP_CONFIG = mcpConfigPath;
     env.FIELDSTATION_RUN_ID = spec.runId;
@@ -72,7 +82,7 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
       fenced: false,
       ownAgent: true,
       mcpConfigPath,
-      cleanupPaths: [mcpConfigPath],
+      cleanupPaths: [runCfgDir],
     };
   }
 

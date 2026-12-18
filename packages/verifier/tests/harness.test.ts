@@ -67,7 +67,7 @@ class MockCdpTransport implements CdpTransport {
       );
       return { frameId: "frame-1" };
     }
-    if (method === "Network.getCookies") {
+    if (method === "Network.getCookies" || method === "Storage.getCookies") {
       return { cookies: this.cookies };
     }
     if (method === "Page.captureScreenshot") {
@@ -81,7 +81,7 @@ class MockCdpTransport implements CdpTransport {
       if (expr.includes("querySelectorAll('meta')")) {
         return { result: { value: { url: this.pageUrl, contents: this.metaContents } } };
       }
-      if (expr.includes("localStorage.length")) {
+      if (expr.includes("localStorage") && expr.includes("sessionStorage")) {
         return { result: { value: this.localStorageItems } };
       }
       if (expr.includes("document.querySelectorAll(\"a[href]")) {
@@ -378,6 +378,126 @@ describe("CredentialBlindHarness end-to-end invariants", () => {
     assert.equal(JSON.stringify(replay).includes("SuperSecretPassword!"), false);
     assert.equal(JSON.stringify(replay).includes("rotated_jwt_secret_987654321"), false);
     assert.equal(JSON.stringify(replay).includes("inline_url_secret"), false);
+
+    await harness.close();
+  });
+
+  test("baseline patterns redact cleanly at offset > 0, holds() detects baseline secrets, and redactUrl scrubs repeated params + hash fragments", () => {
+    const redactor = new Redactor();
+    const ghToken = "ghp_1234567890abcdef1234567890abcdef1234";
+    const redacted = redactor.redact(`prefix text before token=${ghToken} suffix`);
+    assert.equal(redacted, `prefix text before token=${REDACTED} suffix`);
+    assert.equal(redacted.includes("19"), false, "numeric regex offset must never leak into redacted output");
+    assert.equal(redactor.holds(`found ${ghToken}`), true);
+    assert.equal(redactor.holds("https://alice:s3cr3t@app.example.com/home"), true);
+
+    const cleanUrl = redactor.redactUrl(
+      "https://user:pw@staging.example.com/cb?token=first&page=2&token=second#access_token=fragsecret&tab=billing",
+    );
+    assert.equal(cleanUrl.includes("first"), false);
+    assert.equal(cleanUrl.includes("second"), false);
+    assert.equal(cleanUrl.includes("fragsecret"), false);
+    assert.equal(cleanUrl.includes("user:pw"), false);
+    assert.equal(cleanUrl, "https://staging.example.com/cb?token=%5BREDACTED%5D&page=2&token=%5BREDACTED%5D#access_token=%5BREDACTED%5D&tab=billing");
+  });
+
+  test("AccessController strips custom headers + Authorization on cross-origin hops and orders OOPIF Fetch.enable before resume", async () => {
+    const access = new AccessController(
+      {
+        basicAuth: { username: "qa", password: "pw!" },
+        headers: { "X-Preview-Secret": "Bearer tok_nested_secret_value_12345" },
+      },
+      ["https://staging.example.com"],
+    );
+    // Token pieces extracted from header values are captured by accessSecrets
+    const secrets = accessSecrets({ headers: { "X-Preview-Secret": "Bearer tok_nested_secret_value_12345" } });
+    assert.equal(secrets.includes("tok_nested_secret_value_12345"), true);
+
+    const crossOrigin = access.headersFor("https://cdn.other.example/img.png", {
+      "X-Preview-Secret": "Bearer tok_nested_secret_value_12345",
+      Authorization: "Basic cWE6cHch",
+      Cookie: "sid=secret",
+      Accept: "image/png",
+    });
+    assert.ok(crossOrigin !== null);
+    const byName = Object.fromEntries(crossOrigin.map((h) => [h.name, h.value]));
+    assert.equal(byName["X-Preview-Secret"], undefined);
+    assert.equal(byName.Authorization, undefined);
+    assert.equal(byName.Cookie, undefined);
+    assert.equal(byName.Accept, "image/png");
+
+    // OOPIF Target.attachedToTarget enables Fetch before Runtime.runIfWaitingForDebugger
+    const transport = new MockCdpTransport();
+    await access.attachToCdp(transport, "sid-1");
+    transport.calls.length = 0;
+    transport.emit("Target.attachedToTarget", { sessionId: "child-sid-1" }, "sid-1");
+    await new Promise((r) => setTimeout(r, 15));
+    const childMethods = transport.calls.filter((c) => c.sessionId === "child-sid-1").map((c) => c.method);
+    const fetchIdx = childMethods.indexOf("Fetch.enable");
+    const resumeIdx = childMethods.indexOf("Runtime.runIfWaitingForDebugger");
+    assert.ok(fetchIdx >= 0, "Fetch.enable must run on OOPIF child");
+    assert.ok(resumeIdx > fetchIdx, "Runtime.runIfWaitingForDebugger must run strictly after Fetch.enable");
+  });
+
+  test("enforces selector fence, fail-closed screenshot withholding, password masking, origin drift block, and late re-redaction", async () => {
+    const transport = new MockCdpTransport();
+    const harness = new CredentialBlindHarness({
+      runId: "run-hardening",
+      transport,
+      allowedOrigins: ["https://staging.example.com"],
+      expectedHeadSha: SHA_A,
+      now: () => "2026-12-18T10:00:00Z",
+    });
+    await harness.start();
+    await harness.navigate("https://staging.example.com/login");
+
+    // 1. Attribute selectors in click()/type() are refused (prevents CSS secret oracle)
+    await assert.rejects(() => harness.click('input[value^="s"]'), /Attribute selectors/);
+    await assert.rejects(() => harness.type('input[name="pw"]', "x"), /Attribute selectors/);
+
+    // 2. Subframe Document response does not overwrite mainFrame URL or status
+    transport.emit(
+      "Network.responseReceived",
+      {
+        requestId: "req-subframe",
+        frameId: "subframe-99",
+        type: "Document",
+        response: { url: "https://evil.example.com/embed", status: 500 },
+      },
+      "sid-1",
+    );
+    const snapStillAllowed = await harness.snapshot();
+    assert.equal(snapStillAllowed.url, "https://staging.example.com/login");
+
+    // 3. Fail-closed screenshot withholding when SHOWN_IN_FRAME_EXPR throws
+    const origSend = transport.send.bind(transport);
+    transport.send = async (method, params, sessionId) => {
+      if (method === "Runtime.evaluate" && params?.expression === SHOWN_IN_FRAME_EXPR) {
+        return { exceptionDetails: { text: "Execution context destroyed" } };
+      }
+      return origSend(method, params, sessionId);
+    };
+    const failClosedShot = await harness.screenshot("error-case");
+    assert.equal(failClosedShot.withheld, true);
+    assert.equal(failClosedShot.imageBase64, null);
+    assert.match(failClosedShot.withheldReason ?? "", /unable to inspect/);
+    transport.send = origSend;
+
+    // 4. Late secret rotation re-redacts already-recorded console logs and replay frames on read
+    transport.emit(
+      "Runtime.consoleAPICalled",
+      { type: "log", args: [{ value: "early log before harvest: late_secret_token_999888" }] },
+      "sid-1",
+    );
+    transport.localStorageItems = [{ name: "sessionToken", value: "late_secret_token_999888" }];
+    await harness.snapshot();
+    assert.equal(harness.consoleLogs()[0]!.text.includes("late_secret_token_999888"), false);
+    assert.equal(JSON.stringify(harness.replayManifest()).includes("late_secret_token_999888"), false);
+
+    // 5. Origin drift outside allowedOrigins blocks further DOM reads AND screenshots
+    transport.pageUrl = "https://external.example.com/oauth";
+    await assert.rejects(() => harness.screenshot("off-origin"), /outside allowed origins/);
+    await assert.rejects(() => harness.snapshot(), /outside allowed origins/);
 
     await harness.close();
   });

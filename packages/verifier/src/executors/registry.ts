@@ -49,6 +49,8 @@ export function createDefaultExecutorRegistry(): ExecutorRegistry {
   return new ExecutorRegistry([new ClaudeCodeAdapter(), new OwnAgentAdapter()]);
 }
 
+const MAX_CAPTURED_OUTPUT = 4 * 1024 * 1024;
+
 function defaultProcessLauncher(
   invocation: AgentInvocation,
   options: { readonly cwd: string; readonly timeoutMs: number },
@@ -62,6 +64,17 @@ function defaultProcessLauncher(
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const finish = (out: RawProcessOutput) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+      resolve(out);
+    };
+
     const timer = setTimeout(() => {
       timedOut = true;
       try {
@@ -69,24 +82,42 @@ function defaultProcessLauncher(
       } catch {
         // ignore
       }
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        finish({ exitCode: null, stdout, stderr, timedOut: true });
+      }, 3_000);
     }, options.timeoutMs);
 
-    child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
-    child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
+    child.stdout.setEncoding("utf8").on("data", (d: string) => {
+      if (stdout.length < MAX_CAPTURED_OUTPUT) {
+        stdout += d.slice(0, MAX_CAPTURED_OUTPUT - stdout.length);
+      }
+    });
+    child.stderr.setEncoding("utf8").on("data", (d: string) => {
+      if (stderr.length < MAX_CAPTURED_OUTPUT) {
+        stderr += d.slice(0, MAX_CAPTURED_OUTPUT - stderr.length);
+      }
+    });
     child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
       reject(err);
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
-      resolve({ exitCode: code, stdout, stderr, timedOut });
+      finish({ exitCode: code, stdout, stderr, timedOut });
     });
   });
 }
 
 /**
- * Builds an invocation from `adapter`, runs it with `launcher`, guarantees cleanup
- * of ephemeral MCP config files, and returns the parsed outcome alongside invocation metadata.
+ * Builds an invocation from `adapter`, runs it with `launcher`, guarantees recursive
+ * cleanup of ephemeral MCP config directories, and returns the parsed outcome.
  */
 export async function runExecutorAdapter(
   adapter: AgentExecutorAdapter,
@@ -96,14 +127,14 @@ export async function runExecutorAdapter(
   const invocation = adapter.buildInvocation(spec);
   try {
     const raw = await launcher(invocation, {
-      cwd: spec.workDir,
+      cwd: invocation.cwd ?? spec.workDir,
       timeoutMs: spec.timeoutMs ?? 600_000,
     });
     const outcome = adapter.parseOutcome(raw);
     return { invocation, outcome };
   } finally {
     for (const p of invocation.cleanupPaths) {
-      rmSync(p, { force: true });
+      rmSync(p, { recursive: true, force: true });
     }
   }
 }

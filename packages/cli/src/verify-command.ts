@@ -1,23 +1,25 @@
-// Local-only `fst verify <pr-or-url>` command.
+// Local-only `fst verify <pr-or-url>` and `fst mcp` bridge commands.
 //
 // This module is the ONLY file in `@fieldstation/cli` that imports
 // `@fieldstation/verifier`. `main.ts` loads it dynamically (`await import(...)`)
-// only when the user runs `fst verify`, keeping `packages/core`, `packages/github`,
-// and all CI/brief/publish code paths 100% free of browser/verifier code.
+// only when the user runs `fst verify` or `fst mcp`, keeping `packages/core`,
+// `packages/github`, and all CI/brief/publish code paths 100% free of browser/verifier code.
 //
 // Hard invariants enforced here:
 // - Never accepts raw secrets/credentials on CLI flags (keyring `--credential-slot` only).
 // - Never publishes to GitHub autonomously.
 // - Never emits `sufficiency: "human-confirmed-in-scope"`.
-// - Writes immutable `<tenant>/runs/<run-id>/{bundle.json,replay.json,captures/}`.
+// - Allocates `<tenant>/runs/<run-id>/` exclusively with restrictive permissions.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   checksReached,
+  depthRunOverrides,
   gradeEvidenceBundle,
   guaranteesLine,
   handoffBrief,
@@ -28,6 +30,7 @@ import {
   unverifiedOf,
   validateEvidenceBundle,
   type ChangeId,
+  type Governance,
   type ReviewDepth,
   type ReviewDepthPlan,
   type RiskPolicy,
@@ -35,13 +38,17 @@ import {
 } from "@fieldstation/core";
 import {
   collect,
+  compileConfigToGovernance,
+  containsPersonalData,
   containsSecret,
   ledgerFile,
   lockTenant,
+  mergeGovernedWithConfig,
   openTenant,
   parsePrRef,
   randomHex12,
   readFieldstationConfig,
+  readGovernedFile,
   readLedgerFile,
   resolveGitHubToken,
   sha256Hex,
@@ -54,11 +61,14 @@ import {
   CredentialBlindHarness,
   DEFAULT_BUILD_META_TAG,
   FieldstationMcpServer,
+  Redactor,
   createDefaultExecutorRegistry,
   createSecretStore,
   loadAccessFromKeyring,
   normalizeOrigin,
   runExecutorAdapter,
+  runMcpStdioProxy,
+  startMcpLoopbackBridge,
   type AccessSettings,
   type AgentOutcome,
   type CdpTransport,
@@ -135,7 +145,7 @@ function validateTargetUrl(raw: string): string | { readonly error: string } {
   try {
     parsed = new URL(raw);
   } catch {
-    return { error: `Invalid target URL: ${raw}` };
+    return { error: "Invalid target URL" };
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     return { error: `Target URL must use http: or https:, got ${parsed.protocol}` };
@@ -144,6 +154,12 @@ function validateTargetUrl(raw: string): string | { readonly error: string } {
     return {
       error:
         "Refusing embedded username/password in URL; store credentials in the OS keyring and pass --credential-slot <name>",
+    };
+  }
+  if (parsed.hash.length > 1 && /(?:token|secret|key|password|auth|session)=/i.test(parsed.hash)) {
+    return {
+      error:
+        "Refusing credential-like URL fragment; store credentials in the OS keyring and pass --credential-slot <name>",
     };
   }
   return parsed.href;
@@ -203,6 +219,8 @@ export function parseVerifyCommand(
 
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
+    const argSecretErr = rejectRawCliSecret(arg, "CLI argument");
+    if (argSecretErr !== null) return { error: argSecretErr };
     if (arg === "--json") {
       if (hasJson) return { error: "Duplicate flag: --json" };
       hasJson = true;
@@ -223,7 +241,7 @@ export function parseVerifyCommand(
       continue;
     }
     const val = rest[++i];
-    if (val === undefined || val.startsWith("--")) {
+    if (val === undefined || (arg !== "--agent-arg" && val.startsWith("--"))) {
       return { error: `Flag ${arg} requires a value` };
     }
     const secretErr = rejectRawCliSecret(val, arg);
@@ -315,34 +333,76 @@ function configToRiskPolicy(config: FieldstationConfig | null): RiskPolicy | nul
   };
 }
 
+function resolveGovernanceForVerify(
+  config: FieldstationConfig | null,
+  governedFlag: string | undefined,
+  cwd: string,
+): string | Governance | undefined {
+  const governedPath = governedFlag !== undefined ? resolve(cwd, governedFlag) : undefined;
+  if (config !== null) {
+    if (governedPath !== undefined) {
+      return mergeGovernedWithConfig(config, readGovernedFile(governedPath));
+    }
+    return compileConfigToGovernance(config);
+  }
+  return governedPath;
+}
+
 function readChangedFilesAndHead(
   tenantRoot: string,
   change: ChangeId | null,
+  explicitHeadSha: string | undefined,
 ): { readonly headSha: string | null; readonly files: readonly string[] } {
   if (change === null || !existsSync(join(tenantRoot, "tenant.json"))) {
-    return { headSha: null, files: [] };
+    return { headSha: explicitHeadSha ?? null, files: [] };
   }
   try {
     const tenant = openTenant(tenantRoot, undefined);
     const path = ledgerFile(tenant, change);
-    if (!existsSync(path)) return { headSha: null, files: [] };
+    if (!existsSync(path)) return { headSha: explicitHeadSha ?? null, files: [] };
     const read = readLedgerFile(path);
-    if (read.errors.length > 0) return { headSha: null, files: [] };
-    let headSha: string | null = null;
-    if (!read.entries.some((e) => e.kind === "merge")) {
+    if (read.errors.length > 0) return { headSha: explicitHeadSha ?? null, files: [] };
+
+    let headSha: string | null = explicitHeadSha ?? null;
+    if (headSha === null && !read.entries.some((e) => e.kind === "merge")) {
       const brief = handoffBrief(handoffReport(read));
       headSha = brief.head;
     }
+
+    // Read only the changed-paths entry matching the assessed head revision (including rename `previous` paths).
+    const changedEntries = read.entries.filter(
+      (e) =>
+        e.kind === "changed-paths" &&
+        (headSha === null || (e as { revision?: string }).revision === headSha),
+    );
+    const latest = changedEntries.at(-1) as
+      | { paths?: readonly { path: string; previous: string | null }[] }
+      | undefined;
     const files = new Set<string>();
-    for (const entry of read.entries) {
-      if (entry.kind === "changed-paths") {
-        const paths = (entry as { paths?: readonly { path: string }[] }).paths ?? [];
-        for (const p of paths) files.add(p.path);
-      }
+    for (const p of latest?.paths ?? []) {
+      files.add(p.path);
+      if (p.previous !== null) files.add(p.previous);
     }
     return { headSha, files: [...files] };
   } catch {
-    return { headSha: null, files: [] };
+    return { headSha: explicitHeadSha ?? null, files: [] };
+  }
+}
+
+function scanObjectForSecretsAndPii(value: unknown, path: string, problems: string[]): void {
+  if (typeof value === "string") {
+    if (containsSecret(value)) problems.push(`${path}: appears to contain a secret or credential`);
+    if (containsPersonalData(value)) problems.push(`${path}: contains an @-mention or email address`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.forEach((v, i) => scanObjectForSecretsAndPii(v, `${path}[${i}]`, problems));
+    return;
+  }
+  if (typeof value === "object" && value !== null) {
+    for (const [k, v] of Object.entries(value)) {
+      scanObjectForSecretsAndPii(v, `${path}.${k}`, problems);
+    }
   }
 }
 
@@ -366,12 +426,13 @@ function formatVerifyHuman(
       : `${bundle.change.repo}#${bundle.change.pr}`;
   const headShort = bundle.change.head_sha ? `\`${bundle.change.head_sha.slice(0, 7)}\`` : "unknown";
   const checkedShort = bundle.change.checked_sha ? `\`${bundle.change.checked_sha.slice(0, 7)}\`` : "unknown";
+
   const verdictText =
-    unverified !== null
-      ? unverified
-      : bundle.run.change_verified === true
-        ? `Verified (${reached}/${of} seen checks reached; claim \`${grade.claim}\`)`
-        : `Incomplete (${reached}/${of} checks reached; claim \`${grade.claim}\`)`;
+    grade.claim === "reported-failure"
+      ? `Failure reported (${reached}/${of} seen checks reached; claim \`${grade.claim}\`)`
+      : grade.claim === "reported-pass"
+        ? `Verified (${reached}/${of} seen checks passed; claim \`${grade.claim}\`)`
+        : `${unverified ?? "Not fully verified"} (${reached}/${of} checks reached; claim \`${grade.claim}\`)`;
 
   const lines = [
     `# Local verification: ${targetLabel}`,
@@ -398,6 +459,27 @@ function formatVerifyHuman(
     "</details>",
   ];
   return `${sanitizeGitHubMentions(lines.join("\n"))}\n`;
+}
+
+/** Runs the `fst mcp` stdio proxy forwarding to the live `fst verify` loopback MCP bridge. */
+export async function runMcpProxyCommand(runtime: CliRuntime = {}): Promise<CliResult> {
+  const env = runtime.env ?? process.env;
+  const bridgeUrl = env.FIELDSTATION_MCP_URL?.trim();
+  const bridgeToken = env.FIELDSTATION_MCP_TOKEN?.trim();
+  if (!bridgeUrl || !bridgeToken) {
+    return {
+      code: 2,
+      stdout: "",
+      stderr:
+        "fst mcp requires FIELDSTATION_MCP_URL and FIELDSTATION_MCP_TOKEN (started automatically by `fst verify`).\n",
+    };
+  }
+  try {
+    await runMcpStdioProxy(bridgeUrl, bridgeToken, process.stdin, process.stdout);
+    return { code: 0, stdout: "", stderr: "" };
+  } catch (e) {
+    return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+  }
 }
 
 export async function runVerifyCommand(
@@ -448,30 +530,45 @@ export async function runVerifyCommand(
 
   const origin = normalizeOrigin(targetUrl);
   if (origin === "null") {
-    return { code: 2, stdout: "", stderr: `Invalid target origin for URL: ${targetUrl}\n` };
+    return { code: 2, stdout: "", stderr: "Invalid target origin for URL\n" };
   }
 
-  const root =
+  // Resolve tenant root ONCE relative to `cwd` and use consistently everywhere.
+  const rawRoot =
     args.tenantDir ??
     (env.FIELDSTATION_TENANT?.trim() ? env.FIELDSTATION_TENANT.trim() : DEFAULT_TENANT_DIR);
-  const ledgerContext = readChangedFilesAndHead(root, args.change);
-  const expectedHeadSha = args.headSha ?? ledgerContext.headSha;
+  const tenantRoot = resolve(cwd, rawRoot);
+
+  const ledgerContext = readChangedFilesAndHead(tenantRoot, args.change, args.headSha);
+  const expectedHeadSha = ledgerContext.headSha;
   const buildMetaTag = args.buildMeta ?? selectedProfile?.buildMetaTag ?? DEFAULT_BUILD_META_TAG;
 
-  // 2. Risk & depth plan
+  // 2. Risk & depth plan (with concrete depth timeout overrides)
   const riskPolicy = configToRiskPolicy(config);
   const requestedDepth = args.depth ?? selectedProfile?.depth;
   const plan = resolveReviewDepth(riskPolicy, {
     files: ledgerContext.files,
     ...(requestedDepth !== undefined ? { requested: requestedDepth } : {}),
   });
+  const depthOverrides = depthRunOverrides(plan.depth);
 
-  // 3. Load optional credentials strictly from OS keyring (never from CLI args or repo config)
+  // 3. Validate executor before allocating run storage or launching Chrome
+  const registry = verifyRuntime.executorRegistry ?? createDefaultExecutorRegistry();
+  const adapter = registry.get(args.executor);
+  if (adapter === undefined && verifyRuntime.sessionDriver === undefined) {
+    return {
+      code: 2,
+      stdout: "",
+      stderr: `Unknown executor ${JSON.stringify(args.executor)}; available: ${registry.list().map((a) => a.id).join(", ")}\n`,
+    };
+  }
+
+  // 4. Load optional credentials strictly from OS keyring (bound to target origin when configured)
   let access: AccessSettings | undefined;
   if (args.credentialSlot !== undefined) {
     try {
-      const store = verifyRuntime.secretStore ?? createSecretStore(resolve(cwd, root), { env });
-      const loaded = await loadAccessFromKeyring(store, args.credentialSlot);
+      const store = verifyRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
+      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, origin);
       if (loaded === null) {
         return {
           code: 1,
@@ -485,24 +582,7 @@ export async function runVerifyCommand(
     }
   }
 
-  // 4. Prepare local run directory `<tenant>/runs/<run-id>/`
-  const runId = verifyRuntime.runId ?? `verify-${randomHex12()}`;
-  const runDir = resolve(cwd, root, "runs", runId);
-  const capturesDir = join(runDir, "captures");
-  mkdirSync(capturesDir, { recursive: true });
-  const startedAt = now();
-
-  const registry = verifyRuntime.executorRegistry ?? createDefaultExecutorRegistry();
-  const adapter = registry.get(args.executor);
-  if (adapter === undefined && verifyRuntime.sessionDriver === undefined) {
-    return {
-      code: 2,
-      stdout: "",
-      stderr: `Unknown executor ${JSON.stringify(args.executor)}; available: ${registry.list().map((a) => a.id).join(", ")}\n`,
-    };
-  }
-
-  // 5. Launch credential-blind browser harness
+  // 5. Launch credential-blind browser harness before creating run folder
   let transport: CdpTransport;
   try {
     transport =
@@ -514,6 +594,25 @@ export async function runVerifyCommand(
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
 
+  // 6. Exclusively allocate `<tenant>/runs/<run-id>/` with restrictive permissions (0o700)
+  const runId = verifyRuntime.runId ?? `verify-${randomHex12()}`;
+  const runsRoot = join(tenantRoot, "runs");
+  const runDir = join(runsRoot, runId);
+  const capturesDir = join(runDir, "captures");
+  try {
+    mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(runDir, { mode: 0o700 });
+    mkdirSync(capturesDir, { mode: 0o700 });
+  } catch (e) {
+    await transport.close().catch(() => {});
+    return {
+      code: 1,
+      stdout: "",
+      stderr: `Could not exclusively create run directory ${runDir}: ${errMessage(e)}\n`,
+    };
+  }
+
+  const startedAt = now();
   const harness = new CredentialBlindHarness({
     runId,
     transport,
@@ -530,12 +629,17 @@ export async function runVerifyCommand(
   let ownAgent = false;
   let executorKind = args.executor;
 
+  const urlRedactor = new Redactor();
+  const safeTargetUrl = urlRedactor.redactUrl(targetUrl);
   const guidance = riskGuidancePrompt(plan);
   const prompt = [
-    `Verify ${args.change ? `${args.change.owner}/${args.change.repo}#${args.change.number}` : targetUrl} at ${targetUrl}.`,
+    `Verify ${args.change ? `${args.change.owner}/${args.change.repo}#${args.change.number}` : safeTargetUrl} at ${safeTargetUrl}.`,
     ...(guidance ? [guidance] : []),
     "Use Fieldstation's MCP tools exclusively, cite harness capture hashes for seen checks, and report any unresolved limits.",
   ].join("\n\n");
+
+  const tempCfgBase = mkdtempSync(join(tmpdir(), "fieldstation-mcp-cfg-"));
+  let bridge: Awaited<ReturnType<typeof startMcpLoopbackBridge>> | null = null;
 
   try {
     await harness.start();
@@ -548,20 +652,27 @@ export async function runVerifyCommand(
       confinement = isFenced && !ownAgent ? "agent-settings" : "none";
       outcome = await verifyRuntime.sessionDriver({ mcp, harness, plan, prompt });
     } else {
-      const configDir = join(tmpdir(), "fieldstation-mcp-cfg");
+      // Live loopback MCP bridge connecting the spawned agent (`fst mcp`) to our in-process harness.
+      bridge = await startMcpLoopbackBridge(mcp);
+      const cliEntry = fileURLToPath(new URL("./main.ts", import.meta.url));
       const execResult = await runExecutorAdapter(
         adapter!,
         {
           runId,
           prompt,
           mcpServerCommand: process.execPath,
-          mcpServerArgs: [resolve(cwd, "packages/cli/src/main.ts"), "mcp"],
-          configDir,
+          mcpServerArgs: [cliEntry, "mcp"],
+          mcpServerEnv: {
+            FIELDSTATION_MCP_URL: bridge.url,
+            FIELDSTATION_MCP_TOKEN: bridge.token,
+          },
+          configDir: tempCfgBase,
           workDir: cwd,
           restricted: args.restricted,
           ...(args.model !== undefined ? { model: args.model } : {}),
           ...(args.agentCmd !== undefined ? { customCommand: args.agentCmd } : {}),
           ...(args.agentArgs.length > 0 ? { customArgs: args.agentArgs } : {}),
+          ...(depthOverrides.minutes !== undefined ? { timeoutMs: depthOverrides.minutes * 60_000 } : {}),
           env,
         },
         verifyRuntime.processLauncher,
@@ -595,7 +706,7 @@ export async function runVerifyCommand(
       endedAt,
       end: outcome.end,
       executorKind,
-      model: outcome.model ?? args.model ?? null,
+      model: outcome.model,
       confinement,
       ownAgent,
       initiatedBy: {
@@ -612,43 +723,56 @@ export async function runVerifyCommand(
     });
 
     const validationErrors = validateEvidenceBundle(bundle, sha256Hex);
-    if (validationErrors.length > 0) {
+    const secretProblems: string[] = [];
+    scanObjectForSecretsAndPii(bundle, "bundle", secretProblems);
+    if (validationErrors.length > 0 || secretProblems.length > 0) {
       return {
         code: 1,
         stdout: "",
-        stderr: `Refusing to write invalid evidence bundle:\n${validationErrors.join("\n")}\n`,
+        stderr: `Refusing to write invalid evidence bundle:\n${[...validationErrors, ...secretProblems].join("\n")}\n`,
       };
     }
 
-    const bundlePath = join(runDir, "bundle.json");
+    // Write `replay.json` BEFORE `bundle.json` so `bundle.json` only exists after the complete run is persisted.
     const replayPath = join(runDir, "replay.json");
-    writeFileSync(bundlePath, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
-    writeFileSync(replayPath, `${JSON.stringify(harness.replayManifest(), null, 2)}\n`, "utf8");
+    const bundlePath = join(runDir, "bundle.json");
+    writeFileSync(replayPath, `${JSON.stringify(harness.replayManifest(), null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    writeFileSync(bundlePath, `${JSON.stringify(bundle, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
 
-    // Optional ledger ingestion (`--ingest`) for PR targets (stays `claimed`, never publishes)
+    // Optional ledger ingestion (`--ingest`) for PR targets (preserves `.fieldstation.json` governance!)
     let ingested = false;
+    let ingestHadProblems = false;
     if (args.ingest) {
       if (args.change === null) {
         warn("Skipped --ingest: target is a direct URL without a PR reference.");
       } else {
+        const governedInput = resolveGovernanceForVerify(config, args.governed, cwd);
         const token = (runtime.resolveToken ?? resolveGitHubToken)(env);
-        const tenantId = existsSync(join(root, "tenant.json"))
+        const tenantId = existsSync(join(tenantRoot, "tenant.json"))
           ? args.tenantId
           : (args.tenantId ?? (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(args.change.owner) ? args.change.owner : "default"));
-        const tenant = openTenant(root, tenantId);
+        const tenant = openTenant(tenantRoot, tenantId);
         const release = lockTenant(tenant);
         try {
           const deps: CollectDeps = runtime.collectDeps ?? { now, random: randomHex12 };
           const collected = await collect(
             args.change,
             tenant,
-            args.governed,
+            governedInput,
             token,
             deps,
             false,
             true,
             [bundlePath],
           );
+          for (const p of collected.problems) warn(p);
+          if (collected.note !== null) warn(collected.note);
           if (collected.ledger.outcome === "refused") {
             return {
               code: 1,
@@ -657,6 +781,7 @@ export async function runVerifyCommand(
             };
           }
           ingested = true;
+          if (collected.problems.length > 0) ingestHadProblems = true;
         } finally {
           release();
         }
@@ -665,6 +790,10 @@ export async function runVerifyCommand(
 
     const captures = harness.captures();
     const withheldCount = captures.filter((c) => c.withheldReason !== null).length;
+    const exitCode = outcome.end === "completed" && !ingestHadProblems ? 0 : 1;
+    if (outcome.end !== "completed") {
+      warn(`Verification executor ended with status ${outcome.end}${outcome.summary ? `: ${outcome.summary}` : ""}.`);
+    }
 
     if (args.tier === "agent") {
       const payload = {
@@ -687,7 +816,7 @@ export async function runVerifyCommand(
         bundleSha256: bundle.integrity.bundle_sha256,
       };
       return {
-        code: 0,
+        code: exitCode,
         stdout: `${JSON.stringify(payload, null, 2)}\n`,
         stderr: errLines.length > 0 ? `${errLines.join("\n")}\n` : "",
       };
@@ -700,20 +829,22 @@ export async function runVerifyCommand(
         replay: harness.replayManifest(),
       };
       return {
-        code: 0,
+        code: exitCode,
         stdout: `${JSON.stringify(fullPayload, null, 2)}\n`,
         stderr: errLines.length > 0 ? `${errLines.join("\n")}\n` : "",
       };
     }
 
     return {
-      code: 0,
+      code: exitCode,
       stdout: formatVerifyHuman(bundle, runDir, bundlePath, captures.length, withheldCount, ingested),
       stderr: errLines.length > 0 ? `${errLines.join("\n")}\n` : "",
     };
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   } finally {
+    if (bridge !== null) await bridge.close().catch(() => {});
+    rmSync(tempCfgBase, { recursive: true, force: true });
     await harness.close().catch(() => {});
   }
 }

@@ -14,6 +14,7 @@ import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
   checksReached,
+  gradeEvidenceBundle,
   guaranteesLine,
   validateEvidenceBundle,
   type ChangeId,
@@ -133,6 +134,9 @@ export function bundleMatchesPublishHead(
   if (bundle.change.checked_sha !== headSha) {
     return `Run ${bundle.run.id} checked ${bundle.change.checked_sha?.slice(0, 7) ?? 'unknown'}, not current head ${headSha.slice(0, 7)}: re-verify on the latest commit before attaching.`;
   }
+  if (bundle.change.head_sha !== null && bundle.change.head_sha !== headSha) {
+    return `Run ${bundle.run.id} declared head ${bundle.change.head_sha.slice(0, 7)}, not current head ${headSha.slice(0, 7)}.`;
+  }
   return null;
 }
 
@@ -153,16 +157,58 @@ export function readLocalRun(tenant: TenantDir, runId: string): LocalVerificatio
   if (!existsSync(bundlePath)) {
     throw new Error(`No local verification run ${runId} found at ${bundlePath}`);
   }
+  const tenantReal = realpathSync(tenant.root);
   const runsReal = realpathSync(runsRoot);
+  const relRunsRoot = relative(tenantReal, runsReal);
+  if (relRunsRoot === '' || relRunsRoot.startsWith('..') || isAbsolute(relRunsRoot)) {
+    throw new Error(`Runs directory ${runsRoot} escapes tenant directory ${tenant.root}`);
+  }
   const runReal = realpathSync(runDir);
   const relRun = relative(runsReal, runReal);
   if (relRun === '' || relRun.startsWith('..') || isAbsolute(relRun)) {
     throw new Error(`Run directory ${runDir} escapes tenant runs store`);
   }
+  const bundleReal = realpathSync(bundlePath);
+  const relBundle = relative(runReal, bundleReal);
+  if (relBundle === '' || relBundle.startsWith('..') || isAbsolute(relBundle)) {
+    throw new Error(`Bundle path ${bundlePath} escapes run directory ${runReal}`);
+  }
 
-  const bundle = readEvidenceBundleFile(bundlePath);
+  const bundle = readEvidenceBundleFile(bundleReal);
   if (bundle.run.id !== runId) {
     throw new Error(`${bundlePath}: bundle run.id (${bundle.run.id}) does not match run directory (${runId})`);
+  }
+
+  // Exclude any capture marked withheld in `replay.json` so secret-bearing
+  // screenshots can never be uploaded to GitHub PR Artifacts (Hard Invariant #5).
+  const withheldHashes = new Set<string>();
+  const replayPath = join(runReal, 'replay.json');
+  if (existsSync(replayPath)) {
+    const replayReal = realpathSync(replayPath);
+    const relReplay = relative(runReal, replayReal);
+    if (relReplay === '' || relReplay.startsWith('..') || isAbsolute(relReplay)) {
+      throw new Error(`Replay manifest ${replayPath} escapes run directory ${runReal}`);
+    }
+    let replayParsed: unknown;
+    try {
+      replayParsed = JSON.parse(readFileSync(replayReal, 'utf8')) as unknown;
+    } catch (e) {
+      const detail = e instanceof Error ? e.message : String(e);
+      throw new Error(`${replayPath}: could not parse replay manifest: ${detail}`);
+    }
+    const frames =
+      typeof replayParsed === 'object' &&
+      replayParsed !== null &&
+      Array.isArray((replayParsed as { frames?: unknown }).frames)
+        ? ((replayParsed as { frames: unknown[] }).frames)
+        : [];
+    for (const frame of frames) {
+      if (typeof frame !== 'object' || frame === null) continue;
+      const f = frame as { capture_sha256?: unknown; withheld_reason?: unknown };
+      if (typeof f.capture_sha256 === 'string' && f.withheld_reason != null) {
+        withheldHashes.add(f.capture_sha256);
+      }
+    }
   }
 
   const allowedHashes = new Set<string>();
@@ -186,14 +232,14 @@ export function readLocalRun(tenant: TenantDir, runId: string): LocalVerificatio
         const relFile = relative(capturesReal, candidateReal);
         if (relFile === '' || relFile.startsWith('..') || isAbsolute(relFile)) continue;
         const digest = sha256Bytes(readFileSync(candidateReal));
-        if (allowedHashes.has(digest)) {
+        if (allowedHashes.has(digest) && !withheldHashes.has(digest)) {
           captures.push({ filePath: candidateReal, filename: entry.name, sha256: digest });
         }
       }
     }
   }
 
-  return { runId, runDir: runReal, bundlePath, bundle, captures };
+  return { runId, runDir: runReal, bundlePath: bundleReal, bundle, captures };
 }
 
 /**
@@ -201,17 +247,18 @@ export function readLocalRun(tenant: TenantDir, runId: string): LocalVerificatio
  * run to append to a human-gated PR brief / PR Artifact.
  */
 export function formatRunVerificationSection(bundle: VerificationEvidenceBundle): string {
+  const grade = gradeEvidenceBundle(bundle);
   const { reached, of } = checksReached(bundle.checks);
   const passed = bundle.checks.filter((c) => c.outcome === 'passed' && c.basis === 'seen').length;
   const failed = bundle.checks.filter((c) => c.outcome === 'failed').length;
   const depth = bundle.risk_and_scope.depth ?? 'standard';
   const checked = bundle.change.checked_sha ? `\`${bundle.change.checked_sha.slice(0, 7)}\`` : 'unknown';
   const verdict =
-    bundle.run.change_verified === true
-      ? failed > 0
-        ? `Verified change (${failed} failed of ${of} seen)`
-        : `Verified change (${passed}/${of} seen passed)`
-      : `Not fully verified (${reached}/${of} checks reached)`;
+    grade.claim === 'reported-failure'
+      ? `Failure reported (${failed} failed check(s), ${reached}/${of} reached)`
+      : grade.claim === 'reported-pass'
+        ? `Verified change (${passed}/${of} seen passed)`
+        : `Not fully verified (${reached}/${of} checks reached; ${grade.reasons[0] ?? 'incomplete'})`;
 
   return [
     '### Local behavioral verification (`claimed`)',

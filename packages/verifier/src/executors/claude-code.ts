@@ -9,7 +9,8 @@
 // - When `restricted: false`, honestly reports `confinement: "none"` and `fenced: false`
 //   so `guarantees.passwords_hidden_count` stays 0.
 
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
@@ -24,6 +25,16 @@ import type {
 export const CLAUDE_CODE_ADAPTER_ID = "claude-code" as const;
 
 const SOURCE_TOOLS = ["Read", "Grep", "Glob"] as const;
+const SAFE_MODEL_SLUG = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
+
+/** Sensitive host credentials always stripped even on unrestricted agent runs. */
+const ALWAYS_STRIPPED_ENV = new Set([
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITHUB_PAT",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+]);
 
 /** Safe baseline host env vars forwarded to a fenced agent (never GITHUB_TOKEN / AWS_* / secrets). */
 const SAFE_ENV_ALLOWLIST: readonly string[] = [
@@ -57,11 +68,11 @@ function filteredEnv(
     }
   } else {
     for (const [k, v] of Object.entries(source)) {
-      if (v !== undefined) out[k] = v;
+      if (v !== undefined && !ALWAYS_STRIPPED_ENV.has(k)) out[k] = v;
     }
   }
   for (const [k, v] of Object.entries(extra ?? {})) {
-    out[k] = v;
+    if (!ALWAYS_STRIPPED_ENV.has(k)) out[k] = v;
   }
   return out;
 }
@@ -72,8 +83,15 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
   readonly supportsHostFencing = true;
 
   buildInvocation(spec: AgentExecutionSpec): AgentInvocation {
+    if (spec.restricted && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+      throw new Error(
+        "Refusing --restricted with --agent-cmd on claude-code: a custom binary cannot guarantee Claude Code settings confinement (use --executor own-agent instead)",
+      );
+    }
+
     mkdirSync(spec.configDir, { recursive: true, mode: 0o700 });
-    const mcpConfigPath = join(spec.configDir, `${spec.runId}.mcp.json`);
+    const runCfgDir = mkdtempSync(join(spec.configDir, `${spec.runId}-`));
+    const mcpConfigPath = join(runCfgDir, "mcp.json");
     writeFileSync(
       mcpConfigPath,
       JSON.stringify(
@@ -82,6 +100,7 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
             [MCP_SERVER_NAME]: {
               command: spec.mcpServerCommand,
               args: [...spec.mcpServerArgs],
+              ...(spec.mcpServerEnv !== undefined ? { env: { ...spec.mcpServerEnv } } : {}),
             },
           },
         },
@@ -92,6 +111,7 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
     );
 
     const tools = spec.sourceDir !== undefined ? [...SOURCE_TOOLS] : [];
+    const allowedTools = [`mcp__${MCP_SERVER_NAME}`, ...tools];
     const args: string[] = [
       "-p",
       spec.prompt,
@@ -103,7 +123,7 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
       "--permission-mode",
       "dontAsk",
       "--allowedTools",
-      `mcp__${MCP_SERVER_NAME}`,
+      allowedTools.join(","),
     ];
 
     if (spec.restricted) {
@@ -129,16 +149,20 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
     const fenced = !confined && spec.restricted;
     const confinement = confined ? "container" : fenced ? "agent-settings" : "none";
 
+    // Run restricted Claude Code in an empty private dir so untrusted repo `.claude/settings.json` hooks never execute.
+    const isolatedWorkDir = fenced ? mkdtempSync(join(tmpdir(), "fieldstation-claude-cwd-")) : null;
+
     return {
       executorKind: this.id,
       command: spec.customCommand ?? "claude",
       args,
       env: filteredEnv(spec.env ?? process.env, spec.extraEnv, spec.restricted),
+      ...(isolatedWorkDir !== null ? { cwd: isolatedWorkDir } : {}),
       confinement,
       fenced,
       ownAgent: false,
       mcpConfigPath,
-      cleanupPaths: [mcpConfigPath],
+      cleanupPaths: [runCfgDir, ...(isolatedWorkDir !== null ? [isolatedWorkDir] : [])],
     };
   }
 
@@ -148,19 +172,25 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
     }
     let model: string | null = null;
     let summary: string | null = null;
+    let isError = false;
     const trimmed = output.stdout.trim();
     if (trimmed !== "") {
       try {
         const parsed = JSON.parse(trimmed) as {
           model?: unknown;
           result?: unknown;
+          is_error?: unknown;
           modelUsage?: Record<string, unknown>;
         };
-        if (typeof parsed.model === "string" && parsed.model !== "") {
-          model = parsed.model;
-        } else if (parsed.modelUsage && typeof parsed.modelUsage === "object") {
-          const first = Object.keys(parsed.modelUsage)[0];
-          if (first) model = first;
+        if (parsed.is_error === true) isError = true;
+        const candidateModel =
+          typeof parsed.model === "string" && parsed.model !== ""
+            ? parsed.model
+            : parsed.modelUsage && typeof parsed.modelUsage === "object"
+              ? Object.keys(parsed.modelUsage)[0]
+              : undefined;
+        if (candidateModel !== undefined && SAFE_MODEL_SLUG.test(candidateModel)) {
+          model = candidateModel;
         }
         if (typeof parsed.result === "string" && parsed.result.trim() !== "") {
           summary = parsed.result.trim().slice(0, 500);
@@ -170,7 +200,7 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
       }
     }
     return {
-      end: output.exitCode === 0 ? "completed" : "failed",
+      end: output.exitCode === 0 && !isError ? "completed" : "failed",
       model,
       summary,
       exitCode: output.exitCode,

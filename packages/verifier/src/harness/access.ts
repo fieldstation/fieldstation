@@ -38,6 +38,8 @@ export interface FetchCdpClient {
   ): void;
 }
 
+import { tokenPieces } from "./secrets.ts";
+
 /** Returns all secret values carried by `access` so the `Redactor` scrubs them everywhere. */
 export function accessSecrets(access: AccessSettings): string[] {
   const out: string[] = [];
@@ -45,7 +47,10 @@ export function accessSecrets(access: AccessSettings): string[] {
     out.push(access.basicAuth.password, basicToken(access.basicAuth));
   }
   for (const val of Object.values(access.headers ?? {})) {
-    if (val !== "") out.push(val);
+    if (val !== "") {
+      out.push(val);
+      for (const piece of tokenPieces(val)) out.push(piece);
+    }
   }
   for (const c of access.cookies ?? []) {
     if (c.value !== "") out.push(c.value);
@@ -113,19 +118,21 @@ export class AccessController {
   /**
    * Computes headers for one request hop:
    * - On an allowlisted origin: injects Basic auth (if no page `Authorization`) + custom headers.
-   * - On any other origin: returns headers with `Cookie` stripped (if present and stripping enabled),
-   *   or `null` when unchanged so CDP continues untouched with zero added headers.
+   * - On any other origin: strips configured custom secret headers, injected `Authorization`,
+   *   and `Cookie` (preventing redirect header leakage and same-host cross-port cookie leakage).
    */
   headersFor(
     url: string,
     given: Readonly<Record<string, string>>,
   ): HeaderEntry[] | null {
     if (!this.isAllowedOrigin(url)) {
-      if (!this.#stripCrossOriginCookies) return null;
-      const hasCookie = Object.keys(given).some((k) => k.toLowerCase() === "cookie");
-      if (!hasCookie) return null;
+      const stripNames = new Set(this.#add.map((h) => h.name.toLowerCase()));
+      if (this.#authorization !== null) stripNames.add("authorization");
+      if (this.#stripCrossOriginCookies) stripNames.add("cookie");
+      const hasStripped = Object.keys(given).some((k) => stripNames.has(k.toLowerCase()));
+      if (!hasStripped) return null;
       return Object.entries(given)
-        .filter(([name]) => name.toLowerCase() !== "cookie")
+        .filter(([name]) => !stripNames.has(name.toLowerCase()))
         .map(([name, value]) => ({ name, value }));
     }
 
@@ -144,8 +151,9 @@ export class AccessController {
   }
 
   /**
-   * Attaches CDP `Fetch` interception to `sessionId` and auto-attaches child OOPIF
-   * targets with `waitForDebuggerOnStart: true` so no child frame fires unguarded.
+   * Attaches CDP `Fetch` interception to `sessionId` and recursively auto-attaches
+   * child OOPIF targets with `waitForDebuggerOnStart: true` (failing closed if
+   * `Fetch.enable` fails so no child frame executes unguarded).
    */
   async attachToCdp(cdp: FetchCdpClient, sessionId: string): Promise<void> {
     cdp.on(
@@ -162,14 +170,25 @@ export class AccessController {
         const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
         if (childSid === undefined) return;
         void (async () => {
-          await cdp
-            .send(
+          try {
+            // Nested OOPIFs support Target.setAutoAttach; dedicated workers may not, so ignore only that call.
+            await cdp
+              .send(
+                "Target.setAutoAttach",
+                { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+                childSid,
+              )
+              .catch(() => {});
+            await cdp.send(
               "Fetch.enable",
               { patterns: [{ urlPattern: "*", requestStage: "Request" }] },
               childSid,
-            )
-            .catch(() => {});
-          await cdp.send("Runtime.runIfWaitingForDebugger", {}, childSid).catch(() => {});
+            );
+            // Only resume child target after Fetch interception is confirmed active (fail closed).
+            await cdp.send("Runtime.runIfWaitingForDebugger", {}, childSid);
+          } catch {
+            // Do not resume an unguarded child target if Fetch.enable failed.
+          }
         })();
       },
       "*",

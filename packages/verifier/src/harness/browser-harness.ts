@@ -37,18 +37,26 @@ import { Redactor, sessionSecrets, type StoredState } from "./secrets.ts";
  * to determine whether a screenshot would visually reveal a secret (lifted from legacy chromium.ts).
  */
 export const SHOWN_IN_FRAME_EXPR = `(() => {
-  const shown = [document.body?.innerText ?? ""];
+  const shown = [];
   const visit = (root) => {
+    if (!root) return;
+    if (root.body?.innerText) shown.push(root.body.innerText);
     for (const field of root.querySelectorAll("input:not([type=hidden]):not([type=password]), textarea, select")) {
-      shown.push(String(field.value ?? ""));
+      if (field.type !== "password") shown.push(String(field.value ?? ""));
     }
     for (const host of root.querySelectorAll("*")) {
-      if (host.shadowRoot === null) continue;
-      shown.push(host.textContent ?? "");
-      for (const node of host.shadowRoot.childNodes) {
-        shown.push(node.nodeType === Node.TEXT_NODE ? node.data : (node.innerText ?? ""));
+      if (host.shadowRoot !== null) {
+        shown.push(host.textContent ?? "");
+        for (const node of host.shadowRoot.childNodes) {
+          shown.push(node.nodeType === Node.TEXT_NODE ? node.data : (node.innerText ?? ""));
+        }
+        visit(host.shadowRoot);
       }
-      visit(host.shadowRoot);
+      if (host.tagName === "IFRAME") {
+        try {
+          if (host.contentDocument) visit(host.contentDocument);
+        } catch {}
+      }
     }
   };
   visit(document);
@@ -72,23 +80,24 @@ const SNAPSHOT_EXPR = `(() => {
       id: el.id || null,
       name: el.getAttribute("name"),
       label: (el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 120),
-      value: el.tagName === "INPUT" && el.getAttribute("type") === "password" ? "[MASKED]" : ("value" in el ? String(el.value ?? "").slice(0, 120) : null),
+      value: el.tagName === "INPUT" && el.type === "password" ? "[MASKED]" : ("value" in el ? String(el.value ?? "").slice(0, 120) : null),
     }));
   return { title, url, text, interactive };
 })()`;
 
-/** Internal storage read expression (never returned to agent — only fed to `Redactor`). */
-const LOCAL_STORAGE_EXPR = `(() => {
-  try {
-    const out = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const name = localStorage.key(i);
-      if (name !== null) out.push({ name, value: localStorage.getItem(name) ?? "" });
-    }
-    return out;
-  } catch {
-    return [];
+/** Internal storage read expression (localStorage + sessionStorage; never returned to agent). */
+const STORAGE_SECRETS_EXPR = `(() => {
+  const out = [];
+  for (const store of [typeof localStorage !== "undefined" ? localStorage : null, typeof sessionStorage !== "undefined" ? sessionStorage : null]) {
+    if (!store) continue;
+    try {
+      for (let i = 0; i < store.length; i++) {
+        const name = store.key(i);
+        if (name !== null) out.push({ name, value: store.getItem(name) ?? "" });
+      }
+    } catch {}
   }
+  return out;
 })()`;
 
 export interface HarnessCapture {
@@ -159,6 +168,7 @@ export interface BrowserDriver {
   buildSummary(): BuildStateSummary;
   captures(): readonly HarnessCapture[];
   replayManifest(): ReplayManifest;
+  redactText?(text: string): string;
   close(): Promise<void>;
 }
 
@@ -170,7 +180,20 @@ export interface CredentialBlindHarnessOptions {
   readonly expectedHeadSha?: string | null;
   readonly buildMetaTag?: string;
   readonly capturesDir?: string;
+  readonly navigationTimeoutMs?: number;
   readonly now?: () => string;
+}
+
+/** Rejects CSS attribute-value selectors to prevent blind DOM/token oracle exfiltration. */
+function assertSafeAgentSelector(selector: string): void {
+  if (selector.trim() === "") {
+    throw new Error("Selector must be a non-empty string");
+  }
+  if (selector.includes("[") || selector.includes("]")) {
+    throw new Error(
+      "Attribute selectors ([...]) are blocked by Fieldstation's credential-blind DOM fence; select elements by id, tag, or class",
+    );
+  }
 }
 
 function sha256Bytes(bytes: Uint8Array): string {
@@ -198,14 +221,17 @@ export class CredentialBlindHarness implements BrowserDriver {
   readonly #buildTracker: BuildTracker;
   readonly #replay: ReplayRecorder;
   readonly #capturesDir: string | null;
+  readonly #navigationTimeoutMs: number;
   readonly #now: () => string;
 
   #browserContextId: string | null = null;
   #sessionId: string | null = null;
+  #mainFrameId: string | null = null;
   #started = false;
   #closed = false;
   #currentUrl = "about:blank";
   #lastNavStatus: number | null = null;
+  #loadWaiters: (() => void)[] = [];
 
   readonly #captures: HarnessCapture[] = [];
   readonly #consoleLogs: RedactedConsoleEntry[] = [];
@@ -231,6 +257,7 @@ export class CredentialBlindHarness implements BrowserDriver {
     this.#now = options.now ?? (() => new Date().toISOString().replace(/\.\d{3}Z$/, "Z"));
     this.#replay = new ReplayRecorder(this.runId, this.#redactor, this.#now);
     this.#capturesDir = options.capturesDir ?? null;
+    this.#navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000;
   }
 
   get hiddenCredentialCount(): number {
@@ -329,12 +356,26 @@ export class CredentialBlindHarness implements BrowserDriver {
     );
 
     this.#transport.on(
+      "Page.loadEventFired",
+      () => {
+        const waiters = this.#loadWaiters;
+        this.#loadWaiters = [];
+        for (const w of waiters) w();
+      },
+      this.#sessionId,
+    );
+
+    this.#transport.on(
       "Network.responseReceived",
       (params) => {
         const requestId = typeof params.requestId === "string" ? params.requestId : "";
+        const frameId = typeof params.frameId === "string" ? params.frameId : null;
         const res = params.response as { status?: unknown; url?: unknown } | undefined;
         const status = typeof res?.status === "number" ? res.status : null;
-        if (params.type === "Document" && status !== null) {
+        const isMainDoc =
+          params.type === "Document" &&
+          (this.#mainFrameId === null || frameId === null || frameId === this.#mainFrameId);
+        if (isMainDoc && status !== null) {
           this.#lastNavStatus = status;
           if (typeof res?.url === "string") this.#currentUrl = res.url;
         }
@@ -376,17 +417,61 @@ export class CredentialBlindHarness implements BrowserDriver {
     }
 
     this.#lastNavStatus = null;
-    const navResult = await this.#transport.send(
-      "Page.navigate",
-      { url: parsed.href },
-      this.#sessionId!,
-    );
-    if (typeof navResult.errorText === "string" && navResult.errorText !== "") {
-      throw new Error(this.#redactor.redact(`Navigation failed: ${navResult.errorText}`));
-    }
-    this.#currentUrl = parsed.href;
-    if (typeof navResult.status === "number") {
-      this.#lastNavStatus = navResult.status;
+    const prevUrl = this.#currentUrl;
+    let loadFired = false;
+    let doneRef: (() => void) | null = null;
+    const loadPromise = new Promise<void>((resolve) => {
+      const done = () => {
+        loadFired = true;
+        resolve();
+      };
+      doneRef = done;
+      this.#loadWaiters.push(done);
+    });
+    const removeWaiter = () => {
+      if (doneRef === null) return;
+      const idx = this.#loadWaiters.indexOf(doneRef);
+      if (idx >= 0) this.#loadWaiters.splice(idx, 1);
+      doneRef = null;
+    };
+
+    try {
+      const navResult = await this.#transport.send(
+        "Page.navigate",
+        { url: parsed.href },
+        this.#sessionId!,
+      );
+      if (typeof navResult.frameId === "string" && navResult.frameId !== "") {
+        this.#mainFrameId = navResult.frameId;
+      }
+      if (typeof navResult.errorText === "string" && navResult.errorText !== "") {
+        throw new Error(this.#redactor.redact(`Navigation failed: ${navResult.errorText}`));
+      }
+      // Preserve a redirected main-document URL already reported by Network.responseReceived.
+      if (this.#currentUrl === prevUrl) {
+        this.#currentUrl = parsed.href;
+      }
+      if (typeof navResult.status === "number") {
+        this.#lastNavStatus = navResult.status;
+      }
+
+      // In real Chromium CDP, Page.navigate returns a `loaderId` before load completes;
+      // wait for Page.loadEventFired with a cleared timeout so checkBuild() reads a loaded DOM.
+      if (!loadFired && (this.#lastNavStatus === null || typeof navResult.loaderId === "string")) {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            loadPromise,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, this.#navigationTimeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer !== undefined) clearTimeout(timer);
+        }
+      }
+    } finally {
+      removeWaiter();
     }
 
     await this.#refreshSessionSecrets();
@@ -431,7 +516,10 @@ export class CredentialBlindHarness implements BrowserDriver {
 
   async snapshot(): Promise<AgentSnapshot> {
     this.#assertReady();
+    this.#assertOriginAllowed(this.#currentUrl);
     await this.#refreshSessionSecrets();
+    await this.checkBuild().catch(() => {});
+    this.#assertOriginAllowed(this.#currentUrl);
     const raw = await this.#evalValue<{
       title?: string;
       url?: string;
@@ -441,6 +529,7 @@ export class CredentialBlindHarness implements BrowserDriver {
 
     const url = typeof raw?.url === "string" && raw.url !== "" ? raw.url : this.#currentUrl;
     this.#currentUrl = url;
+    this.#assertOriginAllowed(url);
     const redactedUrl = this.#redactor.redactUrl(url);
     const summary = this.#buildTracker.summary();
 
@@ -462,18 +551,22 @@ export class CredentialBlindHarness implements BrowserDriver {
 
   async click(selector: string): Promise<{ readonly ok: true; readonly url: string }> {
     this.#assertReady();
+    this.#assertOriginAllowed(this.#currentUrl);
+    assertSafeAgentSelector(selector);
     const sel = JSON.stringify(selector);
     const ok = await this.#evalValue<boolean>(
       `(() => {
         const el = document.querySelector(${sel});
         if (!el) return false;
+        const tag = el.tagName?.toUpperCase?.() ?? "";
+        if (tag === "META" || tag === "SCRIPT" || tag === "STYLE" || tag === "LINK" || (tag === "INPUT" && el.type === "hidden")) return false;
         el.scrollIntoView({ block: 'center', inline: 'center' });
         el.click();
         return true;
       })()`,
     );
     if (ok !== true) {
-      throw new Error(this.#redactor.redact(`Element not found for click: ${selector}`));
+      throw new Error(this.#redactor.redact(`Element not found or non-interactive for click: ${selector}`));
     }
     await this.#refreshSessionSecrets();
     const summary = this.#buildTracker.summary();
@@ -489,17 +582,25 @@ export class CredentialBlindHarness implements BrowserDriver {
 
   async type(selector: string, text: string): Promise<{ readonly ok: true; readonly url: string }> {
     this.#assertReady();
+    this.#assertOriginAllowed(this.#currentUrl);
+    assertSafeAgentSelector(selector);
     const sel = JSON.stringify(selector);
-    const focused = await this.#evalValue<boolean>(
+    const targetInfo = await this.#evalValue<{ ok: boolean; isPassword: boolean } | boolean>(
       `(() => {
         const el = document.querySelector(${sel});
-        if (!el) return false;
+        if (!el) return { ok: false, isPassword: false };
+        const tag = el.tagName?.toUpperCase?.() ?? "";
+        if (tag === "META" || tag === "SCRIPT" || tag === "STYLE" || (tag === "INPUT" && el.type === "hidden")) {
+          return { ok: false, isPassword: false };
+        }
         el.focus();
-        return true;
+        return { ok: true, isPassword: tag === "INPUT" && el.type === "password" };
       })()`,
     );
-    if (focused !== true) {
-      throw new Error(this.#redactor.redact(`Element not found for type: ${selector}`));
+    const ok = typeof targetInfo === "boolean" ? targetInfo : targetInfo?.ok === true;
+    const isPassword = typeof targetInfo === "object" && targetInfo !== null && targetInfo.isPassword === true;
+    if (!ok) {
+      throw new Error(this.#redactor.redact(`Element not found or non-editable for type: ${selector}`));
     }
     await this.#transport.send("Input.insertText", { text }, this.#sessionId!);
     await this.#refreshSessionSecrets();
@@ -508,7 +609,7 @@ export class CredentialBlindHarness implements BrowserDriver {
       action: "type",
       url: this.#currentUrl,
       target: selector,
-      detail: this.#redactor.redact(text),
+      detail: isPassword ? "[REDACTED]" : this.#redactor.redact(text),
       buildSha: summary.checked_sha,
       buildState: summary.build_state,
     });
@@ -517,6 +618,7 @@ export class CredentialBlindHarness implements BrowserDriver {
 
   async press(key: string): Promise<{ readonly ok: true; readonly url: string }> {
     this.#assertReady();
+    this.#assertOriginAllowed(this.#currentUrl);
     await this.#transport.send(
       "Input.dispatchKeyEvent",
       { type: "keyDown", key },
@@ -546,13 +648,25 @@ export class CredentialBlindHarness implements BrowserDriver {
    */
   async screenshot(label?: string): Promise<AgentScreenshotResult> {
     this.#assertReady();
+    this.#assertOriginAllowed(this.#currentUrl);
     await this.#refreshSessionSecrets();
+    // Refresh live location.href / build meta before capturing so off-origin drift is blocked fail-closed.
+    await this.checkBuild().catch(() => {});
+    this.#assertOriginAllowed(this.#currentUrl);
 
-    const shown = await this.#evalValue<string>(SHOWN_IN_FRAME_EXPR);
+    let shown: string | undefined;
+    try {
+      shown = await this.#evalValue<string>(SHOWN_IN_FRAME_EXPR);
+    } catch {
+      shown = undefined;
+    }
+    // Fail closed: withhold screenshot whenever page inspection fails OR reveals a secret.
     const withheldReason =
-      typeof shown === "string" && this.#redactor.holds(shown)
-        ? "page displays a session or credential secret"
-        : null;
+      typeof shown !== "string"
+        ? "unable to inspect page before screenshot"
+        : this.#redactor.holds(shown)
+          ? "page displays a session or credential secret"
+          : null;
 
     const shot = await this.#transport.send(
       "Page.captureScreenshot",
@@ -571,9 +685,9 @@ export class CredentialBlindHarness implements BrowserDriver {
     const filename = `${seq}${safeLabel}-${sha256.slice(0, 12)}.png`;
     let filePath: string | null = null;
     if (this.#capturesDir !== null) {
-      mkdirSync(this.#capturesDir, { recursive: true });
+      mkdirSync(this.#capturesDir, { recursive: true, mode: 0o700 });
       filePath = join(this.#capturesDir, filename);
-      writeFileSync(filePath, bytes);
+      writeFileSync(filePath, bytes, { mode: 0o600 });
     }
 
     const capture: HarnessCapture = {
@@ -608,12 +722,17 @@ export class CredentialBlindHarness implements BrowserDriver {
     };
   }
 
+  /** Re-redacts console entries on read so secrets rotated before harvest never leak. */
   consoleLogs(): readonly RedactedConsoleEntry[] {
-    return [...this.#consoleLogs];
+    return this.#consoleLogs.map((e) => ({ ...e, text: this.#redactor.redact(e.text) }));
   }
 
+  /** Re-redacts network summaries on read so secrets rotated before harvest never leak. */
   networkSummary(): readonly RedactedNetworkEntry[] {
-    return [...this.#networkMap.values()];
+    return [...this.#networkMap.values()].map((e) => ({
+      ...e,
+      url: this.#redactor.redactUrl(e.url),
+    }));
   }
 
   buildSummary(): BuildStateSummary {
@@ -626,6 +745,10 @@ export class CredentialBlindHarness implements BrowserDriver {
 
   replayManifest(): ReplayManifest {
     return this.#replay.manifest();
+  }
+
+  redactText(text: string): string {
+    return this.#redactor.redact(text);
   }
 
   async close(): Promise<void> {
@@ -646,28 +769,48 @@ export class CredentialBlindHarness implements BrowserDriver {
     }
   }
 
+  #assertOriginAllowed(url: string): void {
+    if (url === "" || url === "about:blank") return;
+    if (!this.#access.isAllowedOrigin(url)) {
+      throw new Error(
+        `Current page origin is outside allowed origins (${this.allowedOrigins.join(", ")})`,
+      );
+    }
+  }
+
   async #evalValue<T>(expression: string): Promise<T | undefined> {
     const res = await this.#transport.send(
       "Runtime.evaluate",
       { expression, returnByValue: true, awaitPromise: false },
       this.#sessionId!,
     );
+    if (res.exceptionDetails !== undefined) {
+      throw new Error("Page script evaluation threw an exception");
+    }
     const result = res.result as { value?: unknown } | undefined;
     return result?.value as T | undefined;
   }
 
   /**
-   * Harvests newly written localStorage/cookie secrets into `Redactor` inside the
-   * harness process without ever exposing raw values to the agent.
+   * Harvests newly written localStorage/sessionStorage/cookie secrets into `Redactor`
+   * inside the harness process without ever exposing raw values to the agent.
    */
   async #refreshSessionSecrets(): Promise<void> {
     if (this.#sessionId === null) return;
-    const localItems = await this.#evalValue<{ name: string; value: string }[]>(LOCAL_STORAGE_EXPR).catch(
-      () => undefined,
-    );
-    const cookieRes = await this.#transport
-      .send("Network.getCookies", { urls: [...this.allowedOrigins] }, this.#sessionId)
-      .catch(() => undefined);
+    const storageItems = await this.#evalValue<{ name: string; value: string }[]>(
+      STORAGE_SECRETS_EXPR,
+    ).catch(() => undefined);
+    const cookieRes =
+      (await this.#transport
+        .send(
+          "Storage.getCookies",
+          this.#browserContextId !== null ? { browserContextId: this.#browserContextId } : {},
+          this.#sessionId,
+        )
+        .catch(() => undefined)) ??
+      (await this.#transport
+        .send("Network.getCookies", { urls: [...this.allowedOrigins] }, this.#sessionId)
+        .catch(() => undefined));
     const cookies = Array.isArray(cookieRes?.cookies)
       ? (cookieRes.cookies as { value?: unknown }[])
           .filter((c): c is { value: string } => typeof c.value === "string")
@@ -677,7 +820,7 @@ export class CredentialBlindHarness implements BrowserDriver {
       cookies,
       origins: [
         {
-          localStorage: Array.isArray(localItems) ? localItems : [],
+          localStorage: Array.isArray(storageItems) ? storageItems : [],
         },
       ],
     };

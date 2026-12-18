@@ -5,7 +5,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-import { runByValues, type BriefNames, type ChangeId, type Governance, type RunBy } from "@fieldstation/core";
+import { gradeEvidenceBundle, runByValues, type BriefNames, type ChangeId, type Governance, type RunBy } from "@fieldstation/core";
 import {
   acceptRisk,
   act,
@@ -282,6 +282,11 @@ export function parsePublishCommand(argv: readonly string[]): PublishCommandArgs
     if (rawRunBy !== undefined || confirmed) {
       return {
         error: "Cannot combine --ci with --run-by or --confirm; use --ci alone in GitHub Actions or --run-by person --confirm locally",
+      };
+    }
+    if (parsed.one("--run") !== undefined) {
+      return {
+        error: "Cannot combine --ci with --run: attaching local verification runs is strictly human-gated (--run-by person --confirm)",
       };
     }
   } else {
@@ -713,6 +718,13 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
 
   let gate: PublishGate;
   let token: string;
+  if (args.ci && args.runId !== undefined) {
+    return {
+      code: 2,
+      stdout: "",
+      stderr: "Cannot combine --ci with --run: attaching local verification runs requires --run-by person --confirm.\n",
+    };
+  }
   if (args.ci) {
     if (args.runBy !== undefined || args.confirmed) {
       return {
@@ -884,6 +896,32 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
       const staleReason = bundleMatchesPublishHead(localRun.bundle, computed.sha);
       if (staleReason !== null) {
         return { code: 1, stdout: "", stderr: `${staleReason}\n` };
+      }
+      // Verify consistency with any already-ingested ledger entry for this run ID,
+      // and never publish a mismatched commit status alongside a failing/incomplete local run.
+      const ledgerBundleEntry = read.entries.find(
+        (e) => e.kind === "evidence" && (e as { id?: string }).id === `bundle-${localRun.bundle.run.id}`,
+      ) as { contentHash?: string } | undefined;
+      if (
+        ledgerBundleEntry !== undefined &&
+        ledgerBundleEntry.contentHash !== localRun.bundle.integrity.bundle_sha256
+      ) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Local run ${args.runId} digest differs from the ledger's recorded bundle-${args.runId}; refusing to publish mismatched evidence.\n`,
+        };
+      }
+      const runGrade = gradeEvidenceBundle(localRun.bundle, computed.sha);
+      if (
+        (computed.state === "success" && runGrade.claim !== "reported-pass") ||
+        (computed.state !== "failure" && runGrade.claim === "reported-failure")
+      ) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Run ${args.runId} graded ${runGrade.claim} (while ledger status is ${computed.state}); ingest it into the ledger (\`fst collect --bundle ...\`) before publishing so commit status matches the run verdict.\n`,
+        };
       }
       briefMarkdown = `${brief.text.trimEnd()}\n\n${formatRunVerificationSection(localRun.bundle)}\n`;
       for (const cap of localRun.captures) {

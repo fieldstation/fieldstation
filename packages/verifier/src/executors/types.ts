@@ -12,6 +12,8 @@ export interface AgentExecutionSpec {
   readonly prompt: string;
   readonly mcpServerCommand: string;
   readonly mcpServerArgs: readonly string[];
+  /** Optional env vars injected ONLY into the MCP server entry (e.g. loopback bridge URL/token). */
+  readonly mcpServerEnv?: Readonly<Record<string, string>>;
   readonly configDir: string;
   readonly workDir: string;
   readonly restricted: boolean;
@@ -30,6 +32,8 @@ export interface AgentInvocation {
   readonly command: string;
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string>>;
+  /** Optional isolated working directory overriding `spec.workDir` (e.g. fenced runs). */
+  readonly cwd?: string;
   readonly confinement: ConfinementKind;
   readonly fenced: boolean;
   readonly ownAgent: boolean;

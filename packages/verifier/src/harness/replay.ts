@@ -77,12 +77,18 @@ export class ReplayRecorder {
     return frame;
   }
 
+  /** Re-redacts every frame with the latest redactor state before export (prevents pre-harvest secret races). */
   manifest(): ReplayManifest {
     return {
       schema: REPLAY_MANIFEST_SCHEMA,
       run_id: this.#runId,
       redaction_enforced: true,
-      frames: [...this.#frames],
+      frames: this.#frames.map((f) => ({
+        ...f,
+        url: this.#redactor.redactUrl(f.url),
+        target: f.target !== null ? this.#redactor.redact(f.target) : null,
+        detail: f.detail !== null ? this.#redactor.redact(f.detail) : null,
+      })),
     };
   }
 }

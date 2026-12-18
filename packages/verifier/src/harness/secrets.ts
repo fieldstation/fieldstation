@@ -230,12 +230,22 @@ export class Redactor {
     }
   }
 
-  /** Whether `text` holds any registered secret (used for screenshot withholding). */
+  /**
+   * Whether `text` holds any registered secret OR baseline credential/token pattern
+   * (used for screenshot withholding so newly rendered API keys/JWTs are withheld too).
+   */
   holds(text: string): boolean {
     const pattern = this.#compiled();
-    if (pattern === null) return false;
-    pattern.lastIndex = 0;
-    return pattern.test(text);
+    if (pattern !== null) {
+      pattern.lastIndex = 0;
+      if (pattern.test(text)) return true;
+    }
+    if (/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/i.test(text)) return true;
+    for (const re of BASELINE_SECRET_PATTERNS) {
+      re.lastIndex = 0;
+      if (re.test(text)) return true;
+    }
+    return false;
   }
 
   /** Redacts registered secrets and baseline token/credential patterns in text. */
@@ -249,14 +259,14 @@ export class Redactor {
     out = out.replace(/(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi, `$1${REDACTED}@`);
     for (const re of BASELINE_SECRET_PATTERNS) {
       re.lastIndex = 0;
-      out = out.replace(re, (_match, prefix?: string) =>
-        prefix ? `${prefix}${REDACTED}` : REDACTED,
+      out = out.replace(re, (_match, prefix?: unknown) =>
+        typeof prefix === "string" ? `${prefix}${REDACTED}` : REDACTED,
       );
     }
     return out;
   }
 
-  /** Redacts userinfo, sensitive query params, and registered secrets in a URL. */
+  /** Redacts userinfo, sensitive query params (all repeated keys), hash fragments, and registered secrets in a URL. */
   redactUrl(rawUrl: string): string {
     try {
       const u = new URL(rawUrl);
@@ -264,15 +274,33 @@ export class Redactor {
         u.username = "";
         u.password = "";
       }
-      for (const key of [...u.searchParams.keys()]) {
-        const lower = key.toLowerCase();
-        const val = u.searchParams.get(key) ?? "";
-        if (
-          SENSITIVE_QUERY_KEYS.has(lower) ||
-          credentialNamed(key) ||
-          this.holds(val)
-        ) {
-          u.searchParams.set(key, REDACTED);
+      const scrubParams = (params: URLSearchParams): { next: URLSearchParams; mutated: boolean } => {
+        const next = new URLSearchParams();
+        let mutated = false;
+        for (const [key, v] of params.entries()) {
+          const lower = key.toLowerCase();
+          const keySensitive = SENSITIVE_QUERY_KEYS.has(lower) || credentialNamed(key);
+          if (keySensitive || this.holds(v)) {
+            mutated = true;
+            next.append(key, REDACTED);
+          } else {
+            next.append(key, v);
+          }
+        }
+        return { next, mutated };
+      };
+      const scrubbedQuery = scrubParams(u.searchParams);
+      if (scrubbedQuery.mutated) {
+        u.search = scrubbedQuery.next.toString();
+      }
+      if (u.hash.length > 1) {
+        const frag = u.hash.slice(1);
+        if (frag.includes("=")) {
+          const scrubbedFrag = scrubParams(new URLSearchParams(frag));
+          if (scrubbedFrag.mutated) u.hash = `#${scrubbedFrag.next.toString()}`;
+        }
+        if (this.holds(u.hash)) {
+          u.hash = `#${REDACTED}`;
         }
       }
       return this.redact(u.toString());
