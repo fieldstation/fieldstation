@@ -7,9 +7,10 @@ export function parseOutputTier(argv: readonly string[]): OutputTier {
 }
 
 /**
- * Replaces bare GitHub `@username` mentions with backticked logins (`username`)
- * so published PR briefs and comments do not trigger unintended notification pings.
+ * Replaces bare GitHub `@username` (and `@app[bot]`) mentions with backticked
+ * logins (`username`) so published PR briefs and comments never trigger
+ * unintended notification pings, while leaving email addresses untouched.
  */
 export function sanitizeGitHubMentions(markdown: string): string {
-  return markdown.replace(/(?<![A-Za-z0-9_`])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))/g, "`$1`");
+  return markdown.replace(/(?<![A-Za-z0-9_`])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?)/g, "`$1`");
 }
