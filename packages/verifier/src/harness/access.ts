@@ -1,0 +1,220 @@
+// Per-origin CDP `Fetch` auth/header injection and cross-origin cookie stripping
+// (lifted from legacy access.ts, hardened with cross-port cookie isolation).
+//
+// Every request is paused at every hop (redirects and auto-attached OOPIFs included):
+// - On an allowlisted origin: injects `Authorization: Basic ...` (unless the page
+//   already set its own `Authorization`) and configured custom headers.
+// - On any other origin: injects NOTHING and strips any `Cookie` header (preventing
+//   even RFC 6265 same-host different-port cookie leakage).
+
+export interface SessionCookie {
+  readonly name: string;
+  readonly value: string;
+  readonly url: string;
+  readonly httpOnly?: boolean;
+  readonly secure?: boolean;
+  readonly sameSite?: "Strict" | "Lax" | "None";
+}
+
+/** Basic auth, custom headers, and session cookies for allowlisted origins. */
+export interface AccessSettings {
+  readonly basicAuth?: { readonly username: string; readonly password: string };
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly cookies?: readonly SessionCookie[];
+}
+
+export interface HeaderEntry {
+  readonly name: string;
+  readonly value: string;
+}
+
+/** Minimal CDP interface required by `AccessController`. */
+export interface FetchCdpClient {
+  send(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<unknown>;
+  on(
+    method: string,
+    listener: (params: Record<string, unknown>, sessionId?: string) => void,
+    sessionId?: string,
+  ): void;
+}
+
+/** Returns all secret values carried by `access` so the `Redactor` scrubs them everywhere. */
+export function accessSecrets(access: AccessSettings): string[] {
+  const out: string[] = [];
+  if (access.basicAuth !== undefined) {
+    out.push(access.basicAuth.password, basicToken(access.basicAuth));
+  }
+  for (const val of Object.values(access.headers ?? {})) {
+    if (val !== "") out.push(val);
+  }
+  for (const c of access.cookies ?? []) {
+    if (c.value !== "") out.push(c.value);
+  }
+  return out;
+}
+
+/** Counts distinct hidden credential items (basic auth, secret headers, cookies) configured. */
+export function countHiddenCredentials(access: AccessSettings | undefined): number {
+  if (access === undefined) return 0;
+  let count = 0;
+  if (access.basicAuth !== undefined) count += 1;
+  count += Object.keys(access.headers ?? {}).length;
+  if ((access.cookies?.length ?? 0) > 0) count += 1;
+  return count;
+}
+
+export function normalizeOrigin(raw: string): string {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return "null";
+    return u.origin;
+  } catch {
+    return "null";
+  }
+}
+
+/** Applies per-origin auth/headers and cross-origin cookie stripping over CDP `Fetch`. */
+export class AccessController {
+  readonly #origins: ReadonlySet<string>;
+  readonly #add: readonly HeaderEntry[];
+  readonly #authorization: string | null;
+  readonly #stripCrossOriginCookies: boolean;
+  readonly basicAuth: boolean;
+  readonly hiddenCredentialCount: number;
+
+  constructor(
+    settings: AccessSettings,
+    origins: readonly string[],
+    options: { readonly stripCrossOriginCookies?: boolean } = {},
+  ) {
+    const normalized = origins.map(normalizeOrigin).filter((o) => o !== "null");
+    this.#origins = new Set(normalized);
+    this.#add = Object.entries(settings.headers ?? {}).map(([name, value]) => ({
+      name,
+      value,
+    }));
+    this.#authorization =
+      settings.basicAuth === undefined
+        ? null
+        : `Basic ${basicToken(settings.basicAuth)}`;
+    this.basicAuth = settings.basicAuth !== undefined;
+    this.#stripCrossOriginCookies = options.stripCrossOriginCookies ?? true;
+    this.hiddenCredentialCount = countHiddenCredentials(settings);
+  }
+
+  get origins(): ReadonlySet<string> {
+    return this.#origins;
+  }
+
+  isAllowedOrigin(url: string): boolean {
+    return this.#origins.has(normalizeOrigin(url));
+  }
+
+  /**
+   * Computes headers for one request hop:
+   * - On an allowlisted origin: injects Basic auth (if no page `Authorization`) + custom headers.
+   * - On any other origin: returns headers with `Cookie` stripped (if present and stripping enabled),
+   *   or `null` when unchanged so CDP continues untouched with zero added headers.
+   */
+  headersFor(
+    url: string,
+    given: Readonly<Record<string, string>>,
+  ): HeaderEntry[] | null {
+    if (!this.isAllowedOrigin(url)) {
+      if (!this.#stripCrossOriginCookies) return null;
+      const hasCookie = Object.keys(given).some((k) => k.toLowerCase() === "cookie");
+      if (!hasCookie) return null;
+      return Object.entries(given)
+        .filter(([name]) => name.toLowerCase() !== "cookie")
+        .map(([name, value]) => ({ name, value }));
+    }
+
+    const replaced = new Set(this.#add.map((h) => h.name.toLowerCase()));
+    const headers = Object.entries(given)
+      .filter(([name]) => !replaced.has(name.toLowerCase()))
+      .map(([name, value]) => ({ name, value }));
+    if (
+      this.#authorization !== null &&
+      !headers.some((h) => h.name.toLowerCase() === "authorization")
+    ) {
+      headers.push({ name: "Authorization", value: this.#authorization });
+    }
+    headers.push(...this.#add);
+    return headers;
+  }
+
+  /**
+   * Attaches CDP `Fetch` interception to `sessionId` and auto-attaches child OOPIF
+   * targets with `waitForDebuggerOnStart: true` so no child frame fires unguarded.
+   */
+  async attachToCdp(cdp: FetchCdpClient, sessionId: string): Promise<void> {
+    cdp.on(
+      "Fetch.requestPaused",
+      (params, sid) => {
+        void this.#handlePaused(cdp, params, sid ?? sessionId);
+      },
+      "*",
+    );
+
+    cdp.on(
+      "Target.attachedToTarget",
+      (params) => {
+        const childSid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        if (childSid === undefined) return;
+        void (async () => {
+          await cdp
+            .send(
+              "Fetch.enable",
+              { patterns: [{ urlPattern: "*", requestStage: "Request" }] },
+              childSid,
+            )
+            .catch(() => {});
+          await cdp.send("Runtime.runIfWaitingForDebugger", {}, childSid).catch(() => {});
+        })();
+      },
+      "*",
+    );
+
+    await cdp.send(
+      "Target.setAutoAttach",
+      { autoAttach: true, waitForDebuggerOnStart: true, flatten: true },
+      sessionId,
+    );
+    await cdp.send(
+      "Fetch.enable",
+      { patterns: [{ urlPattern: "*", requestStage: "Request" }] },
+      sessionId,
+    );
+  }
+
+  async #handlePaused(
+    cdp: FetchCdpClient,
+    params: Record<string, unknown>,
+    sessionId: string,
+  ): Promise<void> {
+    const requestId = typeof params.requestId === "string" ? params.requestId : "";
+    const req = params.request as { url?: unknown; headers?: unknown } | undefined;
+    if (requestId === "" || typeof req?.url !== "string") return;
+    const rawHeaders =
+      typeof req.headers === "object" && req.headers !== null
+        ? (req.headers as Record<string, string>)
+        : {};
+    const headers = this.headersFor(req.url, rawHeaders);
+    await cdp
+      .send(
+        "Fetch.continueRequest",
+        headers === null ? { requestId } : { requestId, headers },
+        sessionId,
+      )
+      .catch(() => {});
+  }
+}
+
+function basicToken(basic: {
+  readonly username: string;
+  readonly password: string;
+}): string {
+  return Buffer.from(`${basic.username}:${basic.password}`, "utf8").toString(
+    "base64",
+  );
+}

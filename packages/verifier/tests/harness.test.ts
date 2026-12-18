@@ -1,0 +1,397 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  AccessController,
+  BuildTracker,
+  CredentialBlindHarness,
+  REDACTED,
+  REPLAY_MANIFEST_SCHEMA,
+  Redactor,
+  SHOWN_IN_FRAME_EXPR,
+  accessSecrets,
+  assertAgentCdpMethodAllowed,
+  credentialNamed,
+  evaluateBuildMeta,
+  sessionSecrets,
+  spellings,
+  type CdpEventListener,
+  type CdpTransport,
+} from "../src/index.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "fieldstation-harness-test-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+
+class MockCdpTransport implements CdpTransport {
+  readonly calls: { method: string; params: Record<string, unknown>; sessionId?: string }[] = [];
+  readonly #listeners = new Map<string, CdpEventListener[]>();
+  pageUrl = "about:blank";
+  navStatus = 200;
+  metaContents: string[] = [SHA_A];
+  shownText = "Welcome to Checkout";
+  snapshotText = "Checkout total: $0.00";
+  localStorageItems: { name: string; value: string }[] = [];
+  cookies: { value: string }[] = [];
+  pngBase64 = Buffer.from("fake-png-image-bytes").toString("base64");
+
+  async send(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+  ): Promise<Record<string, unknown>> {
+    this.calls.push({ method, params, ...(sessionId !== undefined ? { sessionId } : {}) });
+    if (method === "Target.createBrowserContext") return { browserContextId: "ctx-1" };
+    if (method === "Target.createTarget") return { targetId: "tgt-1" };
+    if (method === "Target.attachToTarget") return { sessionId: "sid-1" };
+    if (method === "Page.navigate") {
+      this.pageUrl = String(params.url ?? "about:blank");
+      this.emit(
+        "Network.requestWillBeSent",
+        { requestId: "req-nav", request: { url: this.pageUrl, method: "GET" } },
+        sessionId,
+      );
+      this.emit(
+        "Network.responseReceived",
+        {
+          requestId: "req-nav",
+          type: "Document",
+          response: { url: this.pageUrl, status: this.navStatus },
+        },
+        sessionId,
+      );
+      return { frameId: "frame-1" };
+    }
+    if (method === "Network.getCookies") {
+      return { cookies: this.cookies };
+    }
+    if (method === "Page.captureScreenshot") {
+      return { data: this.pngBase64 };
+    }
+    if (method === "Runtime.evaluate") {
+      const expr = String(params.expression ?? "");
+      if (expr === SHOWN_IN_FRAME_EXPR) {
+        return { result: { value: this.shownText } };
+      }
+      if (expr.includes("querySelectorAll('meta')")) {
+        return { result: { value: { url: this.pageUrl, contents: this.metaContents } } };
+      }
+      if (expr.includes("localStorage.length")) {
+        return { result: { value: this.localStorageItems } };
+      }
+      if (expr.includes("document.querySelectorAll(\"a[href]")) {
+        return {
+          result: {
+            value: {
+              title: "Checkout",
+              url: this.pageUrl,
+              text: this.snapshotText,
+              interactive: [
+                {
+                  index: 0,
+                  tag: "button",
+                  type: "submit",
+                  role: null,
+                  id: "pay-btn",
+                  name: null,
+                  label: "Pay now",
+                  value: null,
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (expr.includes(".click()") || expr.includes(".focus()")) {
+        return { result: { value: true } };
+      }
+    }
+    return {};
+  }
+
+  on(method: string, listener: CdpEventListener, sessionId = "*"): void {
+    const key = `${sessionId}:${method}`;
+    const list = this.#listeners.get(key) ?? [];
+    list.push(listener);
+    this.#listeners.set(key, list);
+  }
+
+  emit(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    const exact = `${sessionId ?? ""}:${method}`;
+    for (const fn of this.#listeners.get(exact) ?? []) fn(params, sessionId);
+    for (const fn of this.#listeners.get(`*:${method}`) ?? []) fn(params, sessionId);
+  }
+
+  async close(): Promise<void> {}
+}
+
+describe("secrets & redaction (secrets.ts)", () => {
+  test("detects credential-named keys, walks nested JSON, and redacts raw/URL/form spellings", () => {
+    assert.equal(credentialNamed("accessToken"), true);
+    assert.equal(credentialNamed("api_key"), true);
+    assert.equal(credentialNamed("session_id"), true);
+    assert.equal(credentialNamed("themeMode"), false);
+
+    const harvested = sessionSecrets({
+      cookies: [{ value: "short" }, { value: "sess_cookie_9876543210" }],
+      origins: [
+        {
+          localStorage: [
+            {
+              name: "auth_state",
+              value: JSON.stringify({
+                accessToken: "tok_secret_value_abc123",
+                credentialType: "AccessToken",
+              }),
+            },
+            {
+              name: "plain_cache",
+              value: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123456",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(harvested.has("short"), false);
+    assert.equal(harvested.has("sess_cookie_9876543210"), true);
+    assert.equal(harvested.has("tok_secret_value_abc123"), true);
+    assert.equal(harvested.has("AccessToken"), false);
+
+    assert.ok(spellings("pass word!").includes("pass+word%21"));
+
+    const redactor = new Redactor(["my pass!", ...harvested]);
+    assert.equal(redactor.holds("leaked my+pass%21 here"), true);
+    assert.equal(redactor.redact("pw=my+pass%21"), `pw=${REDACTED}`);
+    assert.equal(
+      redactor.redactUrl("https://user:secret@staging.example.com/cb?token=abc123&page=2"),
+      `https://staging.example.com/cb?token=%5BREDACTED%5D&page=2`,
+    );
+    const bytes = redactor.redactBytes(Buffer.from("header sess_cookie_9876543210 end"));
+    assert.equal(bytes.toString("utf8"), `header ${REDACTED} end`);
+  });
+});
+
+describe("per-origin Fetch access & OOPIF/cookie isolation (access.ts)", () => {
+  test("injects auth/headers strictly on allowed origins and strips cookies on cross-origin hops", async () => {
+    const access = new AccessController(
+      {
+        basicAuth: { username: "qa", password: "pw!" },
+        headers: { "X-Bypass": "bypass-secret-123" },
+        cookies: [{ name: "sid", value: "cookie-secret-9999", url: "https://staging.example.com" }],
+      },
+      ["https://staging.example.com"],
+    );
+    assert.equal(access.hiddenCredentialCount, 3);
+    assert.ok(accessSecrets({ basicAuth: { username: "qa", password: "pw!" }, headers: { "X-Bypass": "bypass-secret-123" } }).includes("pw!"));
+
+    // Allowed origin receives Basic auth (unless page already set Authorization) + custom header
+    const allowed = access.headersFor("https://staging.example.com/checkout", {
+      Accept: "text/html",
+      "x-bypass": "spoofed",
+    });
+    assert.ok(allowed !== null);
+    assert.equal(allowed.find((h) => h.name === "Authorization")?.value.startsWith("Basic "), true);
+    assert.equal(allowed.filter((h) => h.name.toLowerCase() === "x-bypass").length, 1);
+    assert.equal(allowed.find((h) => h.name === "X-Bypass")?.value, "bypass-secret-123");
+
+    // Existing page Authorization header is preserved
+    const withBearer = access.headersFor("https://staging.example.com/api", {
+      Authorization: "Bearer app-token",
+    });
+    assert.equal(withBearer?.find((h) => h.name === "Authorization")?.value, "Bearer app-token");
+
+    // Cross-origin redirect / third-party origin receives ZERO injected headers AND Cookie is stripped
+    const crossOriginWithCookie = access.headersFor("https://thirdparty.example.net/track", {
+      Accept: "*/*",
+      Cookie: "sid=cookie-secret-9999",
+    });
+    assert.deepEqual(crossOriginWithCookie, [{ name: "Accept", value: "*/*" }]);
+
+    // Same-host different-port origin also strips Cookie (closing RFC 6265 port-sharing leak)
+    const diffPort = access.headersFor("https://staging.example.com:8443/other", {
+      Cookie: "sid=cookie-secret-9999",
+    });
+    assert.deepEqual(diffPort, []);
+
+    // CDP auto-attach wires Fetch on OOPIF child sessions before resuming
+    const transport = new MockCdpTransport();
+    await access.attachToCdp(transport, "sid-1");
+    transport.emit("Target.attachedToTarget", { sessionId: "child-oopif-1" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(transport.calls.some((c) => c.method === "Fetch.enable" && c.sessionId === "child-oopif-1"));
+    assert.ok(
+      transport.calls.some(
+        (c) => c.method === "Runtime.runIfWaitingForDebugger" && c.sessionId === "child-oopif-1",
+      ),
+    );
+
+    // Fetch.requestPaused on cross-origin continues without injected auth
+    transport.emit(
+      "Fetch.requestPaused",
+      {
+        requestId: "req-302",
+        request: { url: "https://other.example.org/landing", headers: { Cookie: "sid=cookie-secret-9999" } },
+      },
+      "sid-1",
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const cont = transport.calls.find(
+      (c) => c.method === "Fetch.continueRequest" && c.params.requestId === "req-302",
+    );
+    assert.deepEqual(cont?.params.headers, []);
+  });
+});
+
+describe("build meta-tag tracking (build.ts)", () => {
+  test("enforces single non-blank tag on 2xx allowed origin and detects mid-run deploy changes", () => {
+    assert.equal(
+      evaluateBuildMeta({
+        url: "https://evil.example.com/",
+        status: 200,
+        metaContents: [SHA_A],
+        metaTagName: "fieldstation-build",
+        allowedOrigins: ["https://staging.example.com"],
+      }).value,
+      null,
+    );
+    assert.equal(
+      evaluateBuildMeta({
+        url: "https://staging.example.com/",
+        status: 200,
+        metaContents: [SHA_A, SHA_B],
+        metaTagName: "fieldstation-build",
+        allowedOrigins: ["https://staging.example.com"],
+      }).value,
+      null,
+    );
+
+    const tracker = new BuildTracker({
+      expectedHeadSha: SHA_A,
+      allowedOrigins: ["https://staging.example.com"],
+    });
+    assert.equal(tracker.summary().build_state, "unverified");
+
+    tracker.record({ url: "https://staging.example.com/", status: 200, metaContents: [SHA_A] });
+    assert.equal(tracker.summary().build_state, "known");
+    assert.equal(tracker.summary().checked_sha, SHA_A);
+    assert.equal(tracker.summary().pr_head_served, true);
+
+    // Mid-run deploy to SHA_B flips build_state to "changed" and pr_head_served to false
+    tracker.record({ url: "https://staging.example.com/cart", status: 200, metaContents: [SHA_B] });
+    assert.equal(tracker.summary().build_state, "changed");
+    assert.equal(tracker.summary().pr_head_served, false);
+  });
+});
+
+describe("CredentialBlindHarness end-to-end invariants", () => {
+  test("enforces origin allowlist, redaction, screenshot withholding, capture hashing, and replay manifest", async () => {
+    const transport = new MockCdpTransport();
+    const capturesDir = join(dir, "captures");
+    const harness = new CredentialBlindHarness({
+      runId: "run-harness-1",
+      transport,
+      allowedOrigins: ["https://staging.example.com"],
+      access: {
+        basicAuth: { username: "qa", password: "SuperSecretPassword!" },
+        headers: { "X-Preview-Key": "preview-key-999999" },
+        cookies: [
+          {
+            name: "session_id",
+            value: "sess_live_token_1234567890",
+            url: "https://staging.example.com",
+          },
+        ],
+      },
+      expectedHeadSha: SHA_A,
+      capturesDir,
+      now: () => "2026-12-18T10:00:00Z",
+    });
+
+    await harness.start();
+
+    // Blocked agent CDP methods are explicitly refused by fence helper
+    assert.throws(() => assertAgentCdpMethodAllowed("Network.getCookies"), /blocked/);
+    assert.throws(() => assertAgentCdpMethodAllowed("Storage.getCookies"), /blocked/);
+
+    // Non-http or out-of-origin navigation is blocked
+    await assert.rejects(() => harness.navigate("file:///etc/passwd"), /disallowed protocol/);
+    await assert.rejects(() => harness.navigate("https://evil.example.com/"), /outside allowed origins/);
+
+    // Navigate on allowed origin
+    const nav = await harness.navigate("https://staging.example.com/checkout?token=inline_url_secret");
+    assert.equal(nav.build.value, SHA_A);
+    assert.equal(nav.url.includes("inline_url_secret"), false);
+    assert.equal(harness.buildSummary().pr_head_served, true);
+
+    // Console log containing secret is redacted
+    transport.emit(
+      "Runtime.consoleAPICalled",
+      {
+        type: "log",
+        args: [{ value: "debug session=sess_live_token_1234567890 pw=SuperSecretPassword!" }],
+      },
+      "sid-1",
+    );
+    assert.equal(harness.consoleLogs()[0]!.text, `debug session=${REDACTED} pw=${REDACTED}`);
+
+    // Rotated localStorage token is harvested internally and redacted from snapshot
+    transport.localStorageItems = [{ name: "authToken", value: "rotated_jwt_secret_987654321" }];
+    transport.snapshotText = "Logged in with rotated_jwt_secret_987654321 and preview-key-999999";
+    const snap = await harness.snapshot();
+    assert.equal(snap.text.includes("rotated_jwt_secret_987654321"), false);
+    assert.equal(snap.text.includes("preview-key-999999"), false);
+    assert.equal(snap.text, `Logged in with ${REDACTED} and ${REDACTED}`);
+
+    // Clean screenshot is returned to agent AND persisted locally
+    transport.shownText = "Checkout total $0.00";
+    const cleanShot = await harness.screenshot("checkout-clean");
+    assert.equal(cleanShot.withheld, false);
+    assert.ok(cleanShot.imageBase64 !== null);
+    assert.equal(harness.captures().length, 1);
+    const savedPath = harness.captures()[0]!.filePath!;
+    assert.equal(existsSync(savedPath), true);
+    assert.equal(readFileSync(savedPath).toString("utf8"), "fake-png-image-bytes");
+
+    // Screenshot displaying a session secret in page/shadow DOM is WITHHELD from agent but kept locally
+    transport.shownText = "Debug banner: rotated_jwt_secret_987654321";
+    const withheldShot = await harness.screenshot("checkout-secret");
+    assert.equal(withheldShot.withheld, true);
+    assert.equal(withheldShot.imageBase64, null);
+    assert.match(withheldShot.withheldReason ?? "", /session or credential secret/);
+    assert.equal(harness.captures().length, 2);
+    assert.equal(harness.captures()[1]!.withheldReason, withheldShot.withheldReason);
+
+    // Interactions & replay manifest carry redacted values and capture hashes
+    await harness.click("#pay-btn");
+    await harness.type("#coupon", "SAVE20");
+    await harness.press("Enter");
+
+    const replay = harness.replayManifest();
+    assert.equal(replay.schema, REPLAY_MANIFEST_SCHEMA);
+    assert.equal(replay.redaction_enforced, true);
+    assert.equal(replay.frames.length, 7);
+    assert.equal(JSON.stringify(replay).includes("SuperSecretPassword!"), false);
+    assert.equal(JSON.stringify(replay).includes("rotated_jwt_secret_987654321"), false);
+    assert.equal(JSON.stringify(replay).includes("inline_url_secret"), false);
+
+    await harness.close();
+  });
+
+  test("refuses injecting cookies for non-allowlisted origins", async () => {
+    const transport = new MockCdpTransport();
+    const harness = new CredentialBlindHarness({
+      runId: "run-bad-cookie",
+      transport,
+      allowedOrigins: ["https://staging.example.com"],
+      access: {
+        cookies: [{ name: "sid", value: "secret-12345678", url: "https://other.example.com" }],
+      },
+    });
+    await assert.rejects(() => harness.start(), /non-allowlisted origin/);
+  });
+});

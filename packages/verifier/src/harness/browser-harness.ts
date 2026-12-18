@@ -1,0 +1,686 @@
+// Credential-blind browser harness built over `CdpTransport`.
+//
+// Security invariants:
+// 1. Per-origin CDP `Fetch` auth & header injection (never leaks across redirects/OOPIFs).
+// 2. CDP-free cookie isolation (session cookies injected strictly on allowlisted origins,
+//    `Cookie`/`Set-Cookie` stripped from agent-visible traffic, zero CDP cookie-read exposure).
+// 3. Session & output redaction (all registered credentials + rotated session storage values +
+//    baseline token/URL patterns scrubbed from snapshots, console, network, errors, replay).
+// 4. Screenshot withholding (captures PNGs with SHA-256 hashes for human triage, withholding
+//    bytes from the agent whenever visible page text / non-password inputs / open shadow roots
+//    contain a registered secret).
+// 5. Build meta-tag tracking (`known` | `changed` | `unverified`, exact 40-char SHA binding).
+// 6. Redacted replay frame log for M3 ephemeral localhost triage & 0-token retest.
+
+import { createHash } from "node:crypto";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import {
+  AccessController,
+  accessSecrets,
+  normalizeOrigin,
+  type AccessSettings,
+} from "./access.ts";
+import {
+  BuildTracker,
+  DEFAULT_BUILD_META_TAG,
+  type BuildReading,
+  type BuildStateSummary,
+} from "./build.ts";
+import { BLOCKED_AGENT_CDP_METHODS, type CdpTransport } from "./cdp-transport.ts";
+import { ReplayRecorder, type ReplayManifest } from "./replay.ts";
+import { Redactor, sessionSecrets, type StoredState } from "./secrets.ts";
+
+/**
+ * Evaluates visible text, non-hidden/non-password form field values, and open shadow roots
+ * to determine whether a screenshot would visually reveal a secret (lifted from legacy chromium.ts).
+ */
+export const SHOWN_IN_FRAME_EXPR = `(() => {
+  const shown = [document.body?.innerText ?? ""];
+  const visit = (root) => {
+    for (const field of root.querySelectorAll("input:not([type=hidden]):not([type=password]), textarea, select")) {
+      shown.push(String(field.value ?? ""));
+    }
+    for (const host of root.querySelectorAll("*")) {
+      if (host.shadowRoot === null) continue;
+      shown.push(host.textContent ?? "");
+      for (const node of host.shadowRoot.childNodes) {
+        shown.push(node.nodeType === Node.TEXT_NODE ? node.data : (node.innerText ?? ""));
+      }
+      visit(host.shadowRoot);
+    }
+  };
+  visit(document);
+  return shown.join("\\n");
+})()`;
+
+/** Narrow, redacted DOM/ARIA-style snapshot expression for agents. */
+const SNAPSHOT_EXPR = `(() => {
+  const title = document.title ?? "";
+  const url = location.href;
+  const text = (document.body?.innerText ?? "").slice(0, 12000);
+  const interactive = Array.from(
+    document.querySelectorAll("a[href], button, input:not([type=hidden]), textarea, select, [role=button], [role=link]"),
+  )
+    .slice(0, 80)
+    .map((el, i) => ({
+      index: i,
+      tag: el.tagName.toLowerCase(),
+      type: el.getAttribute("type"),
+      role: el.getAttribute("role"),
+      id: el.id || null,
+      name: el.getAttribute("name"),
+      label: (el.getAttribute("aria-label") || el.textContent || "").trim().slice(0, 120),
+      value: el.tagName === "INPUT" && el.getAttribute("type") === "password" ? "[MASKED]" : ("value" in el ? String(el.value ?? "").slice(0, 120) : null),
+    }));
+  return { title, url, text, interactive };
+})()`;
+
+/** Internal storage read expression (never returned to agent — only fed to `Redactor`). */
+const LOCAL_STORAGE_EXPR = `(() => {
+  try {
+    const out = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const name = localStorage.key(i);
+      if (name !== null) out.push({ name, value: localStorage.getItem(name) ?? "" });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+})()`;
+
+export interface HarnessCapture {
+  readonly sha256: string;
+  readonly mediaType: "image/png";
+  readonly bytes: Uint8Array;
+  readonly filename: string;
+  readonly filePath: string | null;
+  readonly url: string;
+  readonly label: string | null;
+  readonly withheldReason: string | null;
+}
+
+export interface AgentScreenshotResult {
+  readonly sha256: string;
+  readonly url: string;
+  readonly withheld: boolean;
+  readonly withheldReason: string | null;
+  /** `null` whenever `withheld === true`, preventing credential/session image leakage to the agent. */
+  readonly imageBase64: string | null;
+}
+
+export interface AgentSnapshot {
+  readonly url: string;
+  readonly title: string;
+  readonly text: string;
+  readonly interactive: readonly {
+    readonly index: number;
+    readonly tag: string;
+    readonly type: string | null;
+    readonly role: string | null;
+    readonly id: string | null;
+    readonly name: string | null;
+    readonly label: string;
+    readonly value: string | null;
+  }[];
+  readonly build: BuildStateSummary;
+}
+
+export interface RedactedConsoleEntry {
+  readonly level: string;
+  readonly text: string;
+  readonly at: string;
+}
+
+export interface RedactedNetworkEntry {
+  readonly requestId: string;
+  readonly method: string;
+  readonly url: string;
+  readonly status: number | null;
+  readonly at: string;
+}
+
+export interface BrowserDriver {
+  readonly runId: string;
+  readonly allowedOrigins: readonly string[];
+  readonly hiddenCredentialCount: number;
+  start(): Promise<void>;
+  navigate(url: string): Promise<{ readonly url: string; readonly status: number | null; readonly build: BuildReading }>;
+  snapshot(): Promise<AgentSnapshot>;
+  click(selector: string): Promise<{ readonly ok: true; readonly url: string }>;
+  type(selector: string, text: string): Promise<{ readonly ok: true; readonly url: string }>;
+  press(key: string): Promise<{ readonly ok: true; readonly url: string }>;
+  screenshot(label?: string): Promise<AgentScreenshotResult>;
+  checkBuild(): Promise<BuildReading>;
+  consoleLogs(): readonly RedactedConsoleEntry[];
+  networkSummary(): readonly RedactedNetworkEntry[];
+  buildSummary(): BuildStateSummary;
+  captures(): readonly HarnessCapture[];
+  replayManifest(): ReplayManifest;
+  close(): Promise<void>;
+}
+
+export interface CredentialBlindHarnessOptions {
+  readonly runId: string;
+  readonly transport: CdpTransport;
+  readonly allowedOrigins: readonly string[];
+  readonly access?: AccessSettings;
+  readonly expectedHeadSha?: string | null;
+  readonly buildMetaTag?: string;
+  readonly capturesDir?: string;
+  readonly now?: () => string;
+}
+
+function sha256Bytes(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Rejects direct agent invocation of sensitive CDP methods (defense-in-depth). */
+export function assertAgentCdpMethodAllowed(method: string): void {
+  if (BLOCKED_AGENT_CDP_METHODS.has(method)) {
+    throw new Error(`CDP method ${method} is blocked by Fieldstation's credential-blind cookie fence`);
+  }
+}
+
+/**
+ * Credential-blind Chromium harness over `CdpTransport`.
+ * Never exposes the underlying CDP transport, cookies, auth headers, or withheld screenshots.
+ */
+export class CredentialBlindHarness implements BrowserDriver {
+  readonly runId: string;
+  readonly allowedOrigins: readonly string[];
+  readonly #transport: CdpTransport;
+  readonly #access: AccessController;
+  readonly #accessSettings: AccessSettings;
+  readonly #redactor: Redactor;
+  readonly #buildTracker: BuildTracker;
+  readonly #replay: ReplayRecorder;
+  readonly #capturesDir: string | null;
+  readonly #now: () => string;
+
+  #browserContextId: string | null = null;
+  #sessionId: string | null = null;
+  #started = false;
+  #closed = false;
+  #currentUrl = "about:blank";
+  #lastNavStatus: number | null = null;
+
+  readonly #captures: HarnessCapture[] = [];
+  readonly #consoleLogs: RedactedConsoleEntry[] = [];
+  readonly #networkMap = new Map<string, RedactedNetworkEntry>();
+
+  constructor(options: CredentialBlindHarnessOptions) {
+    this.runId = options.runId;
+    this.allowedOrigins = [
+      ...new Set(options.allowedOrigins.map(normalizeOrigin).filter((o) => o !== "null")),
+    ];
+    if (this.allowedOrigins.length === 0) {
+      throw new Error("CredentialBlindHarness requires at least one valid http(s) allowed origin");
+    }
+    this.#transport = options.transport;
+    this.#accessSettings = options.access ?? {};
+    this.#access = new AccessController(this.#accessSettings, this.allowedOrigins);
+    this.#redactor = new Redactor(accessSecrets(this.#accessSettings));
+    this.#buildTracker = new BuildTracker({
+      metaTagName: options.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
+      expectedHeadSha: options.expectedHeadSha ?? null,
+      allowedOrigins: this.allowedOrigins,
+    });
+    this.#now = options.now ?? (() => new Date().toISOString().replace(/\.\d{3}Z$/, "Z"));
+    this.#replay = new ReplayRecorder(this.runId, this.#redactor, this.#now);
+    this.#capturesDir = options.capturesDir ?? null;
+  }
+
+  get hiddenCredentialCount(): number {
+    return this.#access.hiddenCredentialCount;
+  }
+
+  async start(): Promise<void> {
+    if (this.#started) return;
+    const ctx = await this.#transport.send("Target.createBrowserContext", {
+      disposeOnDetach: true,
+    });
+    this.#browserContextId =
+      typeof ctx.browserContextId === "string" ? ctx.browserContextId : "default-context";
+
+    const target = await this.#transport.send("Target.createTarget", {
+      url: "about:blank",
+      browserContextId: this.#browserContextId,
+    });
+    const targetId = typeof target.targetId === "string" ? target.targetId : "default-target";
+
+    const attached = await this.#transport.send("Target.attachToTarget", {
+      targetId,
+      flatten: true,
+    });
+    this.#sessionId =
+      typeof attached.sessionId === "string" ? attached.sessionId : "default-session";
+
+    // Attach per-origin Fetch interception BEFORE enabling navigation or setting cookies.
+    await this.#access.attachToCdp(this.#transport, this.#sessionId);
+    await this.#transport.send("Page.enable", {}, this.#sessionId);
+    await this.#transport.send("Runtime.enable", {}, this.#sessionId);
+    await this.#transport.send("Network.enable", {}, this.#sessionId);
+
+    // Inject configured session cookies strictly for allowlisted origins (CDP-free from agent).
+    for (const cookie of this.#accessSettings.cookies ?? []) {
+      const origin = normalizeOrigin(cookie.url);
+      if (!this.#access.isAllowedOrigin(cookie.url)) {
+        throw new Error(
+          `Refusing to inject session cookie ${JSON.stringify(cookie.name)} for non-allowlisted origin ${origin}`,
+        );
+      }
+      await this.#transport.send(
+        "Network.setCookie",
+        {
+          name: cookie.name,
+          value: cookie.value,
+          url: cookie.url,
+          httpOnly: cookie.httpOnly ?? true,
+          secure: cookie.secure ?? cookie.url.startsWith("https://"),
+          sameSite: cookie.sameSite ?? "Lax",
+        },
+        this.#sessionId,
+      );
+    }
+
+    // Observe redacted console & network metadata (strictly stripping Cookie/Set-Cookie/Authorization).
+    this.#transport.on(
+      "Runtime.consoleAPICalled",
+      (params) => {
+        const level = typeof params.type === "string" ? params.type : "log";
+        const args = Array.isArray(params.args) ? params.args : [];
+        const rawText = args
+          .map((a) => {
+            const o = a as { value?: unknown; description?: unknown };
+            return typeof o.value === "string"
+              ? o.value
+              : typeof o.description === "string"
+                ? o.description
+                : JSON.stringify(o.value ?? "");
+          })
+          .join(" ");
+        this.#consoleLogs.push({
+          level,
+          text: this.#redactor.redact(rawText),
+          at: this.#now(),
+        });
+      },
+      this.#sessionId,
+    );
+
+    this.#transport.on(
+      "Network.requestWillBeSent",
+      (params) => {
+        const requestId = typeof params.requestId === "string" ? params.requestId : "";
+        const req = params.request as { url?: unknown; method?: unknown } | undefined;
+        if (requestId === "" || typeof req?.url !== "string") return;
+        this.#networkMap.set(requestId, {
+          requestId,
+          method: typeof req.method === "string" ? req.method : "GET",
+          url: this.#redactor.redactUrl(req.url),
+          status: null,
+          at: this.#now(),
+        });
+      },
+      this.#sessionId,
+    );
+
+    this.#transport.on(
+      "Network.responseReceived",
+      (params) => {
+        const requestId = typeof params.requestId === "string" ? params.requestId : "";
+        const res = params.response as { status?: unknown; url?: unknown } | undefined;
+        const status = typeof res?.status === "number" ? res.status : null;
+        if (params.type === "Document" && status !== null) {
+          this.#lastNavStatus = status;
+          if (typeof res?.url === "string") this.#currentUrl = res.url;
+        }
+        const existing = this.#networkMap.get(requestId);
+        if (existing !== undefined) {
+          this.#networkMap.set(requestId, {
+            ...existing,
+            status,
+            url:
+              typeof res?.url === "string"
+                ? this.#redactor.redactUrl(res.url)
+                : existing.url,
+          });
+        }
+      },
+      this.#sessionId,
+    );
+
+    this.#started = true;
+  }
+
+  async navigate(
+    rawUrl: string,
+  ): Promise<{ readonly url: string; readonly status: number | null; readonly build: BuildReading }> {
+    this.#assertReady();
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      throw new Error(`Invalid navigation URL: ${this.#redactor.redact(rawUrl)}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(`Blocked navigation to disallowed protocol ${parsed.protocol}`);
+    }
+    if (!this.#access.isAllowedOrigin(parsed.href)) {
+      throw new Error(
+        `Navigation to ${parsed.origin} is outside allowed origins (${this.allowedOrigins.join(", ")})`,
+      );
+    }
+
+    this.#lastNavStatus = null;
+    const navResult = await this.#transport.send(
+      "Page.navigate",
+      { url: parsed.href },
+      this.#sessionId!,
+    );
+    if (typeof navResult.errorText === "string" && navResult.errorText !== "") {
+      throw new Error(this.#redactor.redact(`Navigation failed: ${navResult.errorText}`));
+    }
+    this.#currentUrl = parsed.href;
+    if (typeof navResult.status === "number") {
+      this.#lastNavStatus = navResult.status;
+    }
+
+    await this.#refreshSessionSecrets();
+    const build = await this.checkBuild();
+    const bSummary = this.#buildTracker.summary();
+    this.#replay.record({
+      action: "navigate",
+      url: this.#currentUrl,
+      detail: `status=${String(this.#lastNavStatus ?? "unknown")}`,
+      buildSha: bSummary.checked_sha,
+      buildState: bSummary.build_state,
+    });
+    return {
+      url: this.#redactor.redactUrl(this.#currentUrl),
+      status: this.#lastNavStatus,
+      build,
+    };
+  }
+
+  async checkBuild(): Promise<BuildReading> {
+    this.#assertReady();
+    const tagLit = JSON.stringify(this.#buildTracker.metaTagName);
+    const evaluated = await this.#evalValue<{ url?: string; contents?: string[] }>(
+      `(() => ({
+        url: location.href,
+        contents: Array.from(document.querySelectorAll('meta'))
+          .filter((m) => m.getAttribute('name') === ${tagLit})
+          .map((m) => m.getAttribute('content') ?? ''),
+      }))()`,
+    );
+    const url = typeof evaluated?.url === "string" && evaluated.url !== "" ? evaluated.url : this.#currentUrl;
+    this.#currentUrl = url;
+    const contents = Array.isArray(evaluated?.contents)
+      ? evaluated.contents.filter((c): c is string => typeof c === "string")
+      : [];
+    return this.#buildTracker.record({
+      url,
+      status: this.#lastNavStatus,
+      metaContents: contents,
+    });
+  }
+
+  async snapshot(): Promise<AgentSnapshot> {
+    this.#assertReady();
+    await this.#refreshSessionSecrets();
+    const raw = await this.#evalValue<{
+      title?: string;
+      url?: string;
+      text?: string;
+      interactive?: AgentSnapshot["interactive"];
+    }>(SNAPSHOT_EXPR);
+
+    const url = typeof raw?.url === "string" && raw.url !== "" ? raw.url : this.#currentUrl;
+    this.#currentUrl = url;
+    const redactedUrl = this.#redactor.redactUrl(url);
+    const summary = this.#buildTracker.summary();
+
+    this.#replay.record({
+      action: "snapshot",
+      url,
+      buildSha: summary.checked_sha,
+      buildState: summary.build_state,
+    });
+
+    return {
+      url: redactedUrl,
+      title: this.#redactor.redact(typeof raw?.title === "string" ? raw.title : ""),
+      text: this.#redactor.redact(typeof raw?.text === "string" ? raw.text : ""),
+      interactive: this.#redactor.redactValue(Array.isArray(raw?.interactive) ? raw.interactive : []),
+      build: summary,
+    };
+  }
+
+  async click(selector: string): Promise<{ readonly ok: true; readonly url: string }> {
+    this.#assertReady();
+    const sel = JSON.stringify(selector);
+    const ok = await this.#evalValue<boolean>(
+      `(() => {
+        const el = document.querySelector(${sel});
+        if (!el) return false;
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.click();
+        return true;
+      })()`,
+    );
+    if (ok !== true) {
+      throw new Error(this.#redactor.redact(`Element not found for click: ${selector}`));
+    }
+    await this.#refreshSessionSecrets();
+    const summary = this.#buildTracker.summary();
+    this.#replay.record({
+      action: "click",
+      url: this.#currentUrl,
+      target: selector,
+      buildSha: summary.checked_sha,
+      buildState: summary.build_state,
+    });
+    return { ok: true, url: this.#redactor.redactUrl(this.#currentUrl) };
+  }
+
+  async type(selector: string, text: string): Promise<{ readonly ok: true; readonly url: string }> {
+    this.#assertReady();
+    const sel = JSON.stringify(selector);
+    const focused = await this.#evalValue<boolean>(
+      `(() => {
+        const el = document.querySelector(${sel});
+        if (!el) return false;
+        el.focus();
+        return true;
+      })()`,
+    );
+    if (focused !== true) {
+      throw new Error(this.#redactor.redact(`Element not found for type: ${selector}`));
+    }
+    await this.#transport.send("Input.insertText", { text }, this.#sessionId!);
+    await this.#refreshSessionSecrets();
+    const summary = this.#buildTracker.summary();
+    this.#replay.record({
+      action: "type",
+      url: this.#currentUrl,
+      target: selector,
+      detail: this.#redactor.redact(text),
+      buildSha: summary.checked_sha,
+      buildState: summary.build_state,
+    });
+    return { ok: true, url: this.#redactor.redactUrl(this.#currentUrl) };
+  }
+
+  async press(key: string): Promise<{ readonly ok: true; readonly url: string }> {
+    this.#assertReady();
+    await this.#transport.send(
+      "Input.dispatchKeyEvent",
+      { type: "keyDown", key },
+      this.#sessionId!,
+    );
+    await this.#transport.send(
+      "Input.dispatchKeyEvent",
+      { type: "keyUp", key },
+      this.#sessionId!,
+    );
+    await this.#refreshSessionSecrets();
+    const summary = this.#buildTracker.summary();
+    this.#replay.record({
+      action: "press",
+      url: this.#currentUrl,
+      target: key,
+      buildSha: summary.checked_sha,
+      buildState: summary.build_state,
+    });
+    return { ok: true, url: this.#redactor.redactUrl(this.#currentUrl) };
+  }
+
+  /**
+   * Captures a Fieldstation-owned PNG screenshot, hashes it, optionally writes it to disk,
+   * and WITHHOLDS its bytes from the agent if visible page text / open shadow roots /
+   * non-password inputs display any registered secret.
+   */
+  async screenshot(label?: string): Promise<AgentScreenshotResult> {
+    this.#assertReady();
+    await this.#refreshSessionSecrets();
+
+    const shown = await this.#evalValue<string>(SHOWN_IN_FRAME_EXPR);
+    const withheldReason =
+      typeof shown === "string" && this.#redactor.holds(shown)
+        ? "page displays a session or credential secret"
+        : null;
+
+    const shot = await this.#transport.send(
+      "Page.captureScreenshot",
+      { format: "png" },
+      this.#sessionId!,
+    );
+    const base64 = typeof shot.data === "string" ? shot.data : "";
+    const bytes = Buffer.from(base64, "base64");
+    const sha256 = sha256Bytes(bytes);
+    const redactedUrl = this.#redactor.redactUrl(this.#currentUrl);
+    const seq = String(this.#captures.length + 1).padStart(2, "0");
+    const safeLabel =
+      label !== undefined && label.trim() !== ""
+        ? `-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24)}`
+        : "";
+    const filename = `${seq}${safeLabel}-${sha256.slice(0, 12)}.png`;
+    let filePath: string | null = null;
+    if (this.#capturesDir !== null) {
+      mkdirSync(this.#capturesDir, { recursive: true });
+      filePath = join(this.#capturesDir, filename);
+      writeFileSync(filePath, bytes);
+    }
+
+    const capture: HarnessCapture = {
+      sha256,
+      mediaType: "image/png",
+      bytes,
+      filename,
+      filePath,
+      url: redactedUrl,
+      label: label !== undefined ? this.#redactor.redact(label) : null,
+      withheldReason,
+    };
+    this.#captures.push(capture);
+
+    const summary = this.#buildTracker.summary();
+    this.#replay.record({
+      action: "screenshot",
+      url: this.#currentUrl,
+      detail: label ?? null,
+      buildSha: summary.checked_sha,
+      buildState: summary.build_state,
+      captureSha256: sha256,
+      withheldReason,
+    });
+
+    return {
+      sha256,
+      url: redactedUrl,
+      withheld: withheldReason !== null,
+      withheldReason,
+      imageBase64: withheldReason === null ? base64 : null,
+    };
+  }
+
+  consoleLogs(): readonly RedactedConsoleEntry[] {
+    return [...this.#consoleLogs];
+  }
+
+  networkSummary(): readonly RedactedNetworkEntry[] {
+    return [...this.#networkMap.values()];
+  }
+
+  buildSummary(): BuildStateSummary {
+    return this.#buildTracker.summary();
+  }
+
+  captures(): readonly HarnessCapture[] {
+    return [...this.#captures];
+  }
+
+  replayManifest(): ReplayManifest {
+    return this.#replay.manifest();
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#browserContextId !== null) {
+      await this.#transport
+        .send("Target.disposeBrowserContext", { browserContextId: this.#browserContextId })
+        .catch(() => {});
+    }
+    await this.#transport.close();
+  }
+
+  #assertReady(): void {
+    if (this.#closed) throw new Error("Browser harness is closed");
+    if (!this.#started || this.#sessionId === null) {
+      throw new Error("Browser harness not started; call start() first");
+    }
+  }
+
+  async #evalValue<T>(expression: string): Promise<T | undefined> {
+    const res = await this.#transport.send(
+      "Runtime.evaluate",
+      { expression, returnByValue: true, awaitPromise: false },
+      this.#sessionId!,
+    );
+    const result = res.result as { value?: unknown } | undefined;
+    return result?.value as T | undefined;
+  }
+
+  /**
+   * Harvests newly written localStorage/cookie secrets into `Redactor` inside the
+   * harness process without ever exposing raw values to the agent.
+   */
+  async #refreshSessionSecrets(): Promise<void> {
+    if (this.#sessionId === null) return;
+    const localItems = await this.#evalValue<{ name: string; value: string }[]>(LOCAL_STORAGE_EXPR).catch(
+      () => undefined,
+    );
+    const cookieRes = await this.#transport
+      .send("Network.getCookies", { urls: [...this.allowedOrigins] }, this.#sessionId)
+      .catch(() => undefined);
+    const cookies = Array.isArray(cookieRes?.cookies)
+      ? (cookieRes.cookies as { value?: unknown }[])
+          .filter((c): c is { value: string } => typeof c.value === "string")
+          .map((c) => ({ value: c.value }))
+      : [];
+    const state: StoredState = {
+      cookies,
+      origins: [
+        {
+          localStorage: Array.isArray(localItems) ? localItems : [],
+        },
+      ],
+    };
+    this.#redactor.add(sessionSecrets(state));
+  }
+}

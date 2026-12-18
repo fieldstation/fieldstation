@@ -1,0 +1,279 @@
+// Raw CDP transport over Node 24's built-in WebSocket + local Chromium launcher.
+// Zero external runtime dependencies (compliant with pnpm-workspace.yaml guardrails).
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export type CdpEventListener = (
+  params: Record<string, unknown>,
+  sessionId?: string,
+) => void;
+
+/** Minimal CDP transport interface (mockable in-memory for deterministic tests). */
+export interface CdpTransport {
+  send(
+    method: string,
+    params?: Record<string, unknown>,
+    sessionId?: string,
+  ): Promise<Record<string, unknown>>;
+  on(method: string, listener: CdpEventListener, sessionId?: string): void;
+  close(): Promise<void>;
+}
+
+/** CDP methods that can expose raw session cookies or storage credentials (never exposed to agents). */
+export const BLOCKED_AGENT_CDP_METHODS = new Set([
+  "Network.getCookies",
+  "Network.getAllCookies",
+  "Storage.getCookies",
+  "Network.getRequestPostData",
+  "Fetch.getResponseBody",
+  "Target.createTarget",
+  "Browser.getVersion",
+]);
+
+/** Candidate Chromium/Chrome paths across macOS and Linux. */
+const CHROMIUM_CANDIDATES: readonly string[] = [
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  "/usr/bin/google-chrome",
+  "/usr/bin/google-chrome-stable",
+  "/usr/bin/chromium",
+  "/usr/bin/chromium-browser",
+];
+
+/** Locates a local Chrome/Chromium binary without triggering browser downloads. */
+export function findChromiumExecutable(
+  override?: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | null {
+  const candidates = [
+    override,
+    env.FIELDSTATION_CHROME_PATH,
+    env.CHROME_PATH,
+    ...CHROMIUM_CANDIDATES,
+  ];
+  for (const path of candidates) {
+    if (typeof path === "string" && path.trim() !== "" && existsSync(path)) {
+      return path;
+    }
+  }
+  return null;
+}
+
+export interface ChromeLaunchOptions {
+  readonly executablePath?: string;
+  readonly headless?: boolean;
+  readonly startupTimeoutMs?: number;
+}
+
+/** Raw CDP transport connected to a sandboxed local Chromium instance over Node's WebSocket. */
+export class ChromeCdpTransport implements CdpTransport {
+  readonly #ws: WebSocket;
+  readonly #proc: ChildProcess;
+  readonly #userDataDir: string;
+  #nextId = 1;
+  readonly #pending = new Map<
+    number,
+    {
+      readonly resolve: (value: Record<string, unknown>) => void;
+      readonly reject: (err: Error) => void;
+    }
+  >();
+  readonly #listeners = new Map<string, CdpEventListener[]>();
+  #closed = false;
+
+  private constructor(ws: WebSocket, proc: ChildProcess, userDataDir: string) {
+    this.#ws = ws;
+    this.#proc = proc;
+    this.#userDataDir = userDataDir;
+
+    this.#ws.addEventListener("message", (ev) => {
+      let msg: {
+        id?: number;
+        result?: Record<string, unknown>;
+        error?: { message?: string };
+        method?: string;
+        params?: Record<string, unknown>;
+        sessionId?: string;
+      };
+      try {
+        msg = JSON.parse(String(ev.data)) as typeof msg;
+      } catch {
+        return;
+      }
+      if (msg.id !== undefined) {
+        const entry = this.#pending.get(msg.id);
+        if (entry === undefined) return;
+        this.#pending.delete(msg.id);
+        if (msg.error !== undefined) {
+          entry.reject(new Error(msg.error.message ?? "CDP command failed"));
+        } else {
+          entry.resolve(msg.result ?? {});
+        }
+        return;
+      }
+      if (msg.method === undefined) return;
+      const params = msg.params ?? {};
+      const exactKey = `${msg.sessionId ?? ""}:${msg.method}`;
+      for (const fn of this.#listeners.get(exactKey) ?? []) {
+        fn(params, msg.sessionId);
+      }
+      for (const fn of this.#listeners.get(`*:${msg.method}`) ?? []) {
+        fn(params, msg.sessionId);
+      }
+    });
+
+    this.#ws.addEventListener("close", () => {
+      for (const entry of this.#pending.values()) {
+        entry.reject(new Error("CDP WebSocket closed"));
+      }
+      this.#pending.clear();
+    });
+  }
+
+  /** Launches a sandboxed local Chromium process and attaches over CDP WebSocket. */
+  static async launch(options: ChromeLaunchOptions = {}): Promise<ChromeCdpTransport> {
+    const executable = findChromiumExecutable(options.executablePath);
+    if (executable === null) {
+      throw new Error(
+        "No local Chrome or Chromium binary found; install Chrome/Chromium or set FIELDSTATION_CHROME_PATH",
+      );
+    }
+
+    const userDataDir = mkdtempSync(join(tmpdir(), "fieldstation-chrome-"));
+    const args = [
+      ...(options.headless === false ? [] : ["--headless=new"]),
+      "--remote-debugging-port=0",
+      `--user-data-dir=${userDataDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "about:blank",
+    ];
+    // Never pass `--no-sandbox`: browser opens untrusted pages with Chromium's sandbox enabled.
+    const proc = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const timeoutMs = options.startupTimeoutMs ?? 15_000;
+
+    let wsUrl: string;
+    try {
+      wsUrl = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Timed out waiting ${timeoutMs}ms for Chromium DevTools endpoint`));
+        }, timeoutMs);
+        let stderrBuf = "";
+        proc.stderr?.on("data", (chunk: Buffer) => {
+          stderrBuf += chunk.toString("utf8");
+          const match = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderrBuf);
+          if (match?.[1] !== undefined) {
+            clearTimeout(timer);
+            resolve(match[1]);
+          }
+        });
+        proc.once("error", (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        proc.once("exit", (code) => {
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `Chromium exited early (code ${String(code)}): ${stderrBuf.trim().slice(0, 300)}`,
+            ),
+          );
+        });
+      });
+
+      const ws = new WebSocket(wsUrl);
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("Timed out connecting to CDP WebSocket")), 5_000);
+        ws.addEventListener(
+          "open",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+        ws.addEventListener(
+          "error",
+          () => {
+            clearTimeout(timer);
+            reject(new Error("Failed to connect to Chromium CDP WebSocket"));
+          },
+          { once: true },
+        );
+      });
+
+      return new ChromeCdpTransport(ws, proc, userDataDir);
+    } catch (err) {
+      await terminateProcess(proc);
+      rmSync(userDataDir, { recursive: true, force: true });
+      throw err;
+    }
+  }
+
+  send(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+  ): Promise<Record<string, unknown>> {
+    if (this.#closed) {
+      return Promise.reject(new Error("CDP transport is closed"));
+    }
+    const id = this.#nextId++;
+    const payload =
+      sessionId === undefined ? { id, method, params } : { id, method, params, sessionId };
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+      this.#ws.send(JSON.stringify(payload));
+    });
+  }
+
+  on(method: string, listener: CdpEventListener, sessionId = "*"): void {
+    const key = `${sessionId}:${method}`;
+    const list = this.#listeners.get(key) ?? [];
+    list.push(listener);
+    this.#listeners.set(key, list);
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    try {
+      this.#ws.close();
+    } catch {
+      // ignore
+    }
+    await terminateProcess(this.#proc);
+    rmSync(this.#userDataDir, { recursive: true, force: true });
+  }
+}
+
+async function terminateProcess(proc: ChildProcess): Promise<void> {
+  if (proc.exitCode !== null || proc.killed) return;
+  await new Promise<void>((resolve) => {
+    const forceTimer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      resolve();
+    }, 3_000);
+    proc.once("exit", () => {
+      clearTimeout(forceTimer);
+      resolve();
+    });
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      clearTimeout(forceTimer);
+      resolve();
+    }
+  });
+}
