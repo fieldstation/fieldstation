@@ -30,6 +30,12 @@ import {
   type ReplayFrame,
   type ReplayManifest,
 } from "./harness/index.ts";
+import {
+  buildRunNotes,
+  resolveRunNotes,
+  sanitizeNoteText,
+  type RunNotesManifest,
+} from "./run-notes.ts";
 
 function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -48,6 +54,7 @@ export interface DeterministicRetestOptions {
   readonly newRunId: string;
   readonly priorBundle: VerificationEvidenceBundle;
   readonly priorReplay: ReplayManifest;
+  readonly priorNotes?: RunNotesManifest | null | undefined;
   readonly transport: CdpTransport;
   /** Optional target URL/origin override (preserves recorded paths on the new origin). */
   readonly targetUrlOverride?: string | undefined;
@@ -62,6 +69,7 @@ export interface DeterministicRetestOptions {
 export interface DeterministicRetestResult {
   readonly bundle: VerificationEvidenceBundle;
   readonly replay: ReplayManifest;
+  readonly notes: RunNotesManifest;
   readonly steps: readonly DeterministicRetestStepResult[];
   readonly retestOutcome: RetestOutcome;
   readonly demotion: RetestDemotion | null;
@@ -207,6 +215,14 @@ export async function runDeterministicRetest(
     const startedAt = now();
     const steps: DeterministicRetestStepResult[] = [];
     const limits: { id: string; summary_hash: string }[] = [];
+    const limitNotes: { id: string; summary: string }[] = [];
+    const pushLimit = (id: string, rawMsg: string) => {
+      const clean = sanitizeNoteText(rawMsg, {
+        redactText: harness ? (t) => harness!.redactText(t) : undefined,
+      });
+      limits.push({ id, summary_hash: sha256Hex(clean) });
+      limitNotes.push({ id, summary: clean });
+    };
     const seenCaptureHashes: string[] = [];
     let hadFailure = false;
     let hadBlock = false;
@@ -233,7 +249,7 @@ export async function runDeterministicRetest(
         if (hasRedactedPlaceholder(frame.url)) {
           hadBlock = true;
           const msg = `Step ${frame.seq} navigate URL contains redacted secret parameter and cannot be replayed deterministically`;
-          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          pushLimit(`lim-step-${frame.seq}`, msg);
           steps.push({ seq: frame.seq, action: "navigate", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
         }
@@ -255,7 +271,7 @@ export async function runDeterministicRetest(
         } catch (e) {
           hadBlock = true;
           const msg = harness.redactText(e instanceof Error ? e.message : String(e));
-          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          pushLimit(`lim-step-${frame.seq}`, msg);
           steps.push({ seq: frame.seq, action: "navigate", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
         }
@@ -265,7 +281,7 @@ export async function runDeterministicRetest(
       if (!navigatedOnce) {
         hadBlock = true;
         const msg = `Step ${frame.seq} (${frame.action}) occurred before any navigation frame`;
-        limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+        pushLimit(`lim-step-${frame.seq}`, msg);
         steps.push({ seq: frame.seq, action: frame.action, status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
         break;
       }
@@ -279,7 +295,7 @@ export async function runDeterministicRetest(
         ) {
           hadBlock = true;
           const msg = `Step ${frame.seq} type input or selector was redacted or missing and cannot be replayed deterministically`;
-          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          pushLimit(`lim-step-${frame.seq}`, msg);
           steps.push({ seq: frame.seq, action: "type", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
         }
@@ -299,7 +315,7 @@ export async function runDeterministicRetest(
         if (frame.target === null || hasRedactedPlaceholder(frame.target)) {
           hadBlock = true;
           const msg = `Step ${frame.seq} click selector was missing or redacted`;
-          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          pushLimit(`lim-step-${frame.seq}`, msg);
           steps.push({ seq: frame.seq, action: "click", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
         }
@@ -319,7 +335,7 @@ export async function runDeterministicRetest(
         if (frame.target === null || hasRedactedPlaceholder(frame.target)) {
           hadBlock = true;
           const msg = `Step ${frame.seq} press key was missing or redacted`;
-          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          pushLimit(`lim-step-${frame.seq}`, msg);
           steps.push({ seq: frame.seq, action: "press", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
         }
@@ -391,7 +407,7 @@ export async function runDeterministicRetest(
       } catch (e) {
         hadBlock = true;
         const msg = harness.redactText(e instanceof Error ? e.message : String(e));
-        limits.push({ id: "lim-retest-final-screenshot", summary_hash: sha256Hex(msg) });
+        pushLimit("lim-retest-final-screenshot", msg);
       }
     }
 
@@ -415,14 +431,12 @@ export async function runDeterministicRetest(
     });
 
     if (evaluation.demotion !== null) {
-      limits.push({
-        id: `lim-retest-${evaluation.demotion}`,
-        summary_hash: sha256Hex(
-          evaluation.demotion === "no-evidence" && hadWithheld
-            ? "All retest screenshots were withheld due to secret display"
-            : `Retest demoted from fixed to inconclusive (${evaluation.demotion})`,
-        ),
-      });
+      pushLimit(
+        `lim-retest-${evaluation.demotion}`,
+        evaluation.demotion === "no-evidence" && hadWithheld
+          ? "All retest screenshots were withheld due to secret display"
+          : `Retest demoted from fixed to inconclusive (${evaluation.demotion})`,
+      );
     }
 
     const replayCheckOutcome =
@@ -464,6 +478,7 @@ export async function runDeterministicRetest(
       ],
     }));
 
+    const replayCheckText = `Deterministic 0-token replay of ${options.priorBundle.run.id}`;
     const body: VerificationEvidenceBundleBody = {
       schema: EVIDENCE_BUNDLE_SCHEMA,
       exported_at: endedAt,
@@ -500,7 +515,7 @@ export async function runDeterministicRetest(
       checks: [
         {
           id: "chk-retest-replay",
-          text_hash: sha256Hex(`Deterministic 0-token replay of ${options.priorBundle.run.id}`),
+          text_hash: sha256Hex(replayCheckText),
           source: "ticket",
           outcome: replayCheckOutcome,
           basis: "seen",
@@ -515,9 +530,44 @@ export async function runDeterministicRetest(
     const bundle = sealEvidenceBundle(body, sha256Hex, true);
     const replay = harness.replayManifest();
 
+    const resolvedPriorNotes = resolveRunNotes(options.priorBundle, options.priorNotes);
+    const carriedFindingNotes: {
+      id: string;
+      title: string;
+      summary: string;
+      check_id: string | null;
+      evidence_hashes: readonly string[];
+    }[] = [];
+    for (const f of carriedFindings) {
+      const priorResolved = resolvedPriorNotes.findings.get(f.id);
+      if (priorResolved?.status === "verified") {
+        carriedFindingNotes.push({
+          id: f.id,
+          title: priorResolved.note.title,
+          summary: priorResolved.note.summary,
+          check_id: f.check_id,
+          evidence_hashes: f.evidence_hashes,
+        });
+      }
+    }
+    const notes = buildRunNotes({
+      runId: options.newRunId,
+      checks: [
+        {
+          id: "chk-retest-replay",
+          text: replayCheckText,
+          reason: `Replayed ${steps.length} step(s); outcome: ${evaluation.counted}`,
+        },
+      ],
+      limits: limitNotes,
+      findings: carriedFindingNotes,
+      redactText: (t) => harness!.redactText(t),
+    });
+
     return {
       bundle,
       replay,
+      notes,
       steps,
       retestOutcome: evaluation.counted,
       demotion: evaluation.demotion,

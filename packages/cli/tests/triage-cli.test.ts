@@ -11,7 +11,7 @@ import {
   type VerificationEvidenceBundle,
 } from "@fieldstation/core";
 import { openTenant, sha256Hex } from "@fieldstation/github";
-import { REPLAY_MANIFEST_SCHEMA } from "@fieldstation/verifier";
+import { REPLAY_MANIFEST_SCHEMA, buildRunNotes } from "@fieldstation/verifier";
 
 import { runCli } from "../src/main.ts";
 import { AGENT_TRIAGE_SCHEMA, type TriageRuntime } from "../src/triage-command.ts";
@@ -98,6 +98,25 @@ describe("fst triage CLI: ephemeral localhost review page and bundle re-sealing"
     );
     writeFileSync(join(runDir, "bundle.json"), JSON.stringify(bundle, null, 2));
     writeFileSync(
+      join(runDir, "notes.json"),
+      JSON.stringify(
+        buildRunNotes({
+          runId: "verify-triage-1",
+          checks: [{ id: "chk-1", text: "Check", reason: "Observed layout" }],
+          limits: [],
+          findings: [
+            {
+              id: "fnd-1",
+              title: "Button overlaps total on narrow viewport",
+              summary: "At 375px width the checkout button overlaps the price.",
+              check_id: "chk-1",
+              evidence_hashes: [pngHash],
+            },
+          ],
+        }),
+      ),
+    );
+    writeFileSync(
       join(runDir, "replay.json"),
       JSON.stringify({
         schema: REPLAY_MANIFEST_SCHEMA,
@@ -119,6 +138,13 @@ describe("fst triage CLI: ephemeral localhost review page and bundle re-sealing"
           onServerReady: async (handle) => {
             const page = await fetch(handle.url);
             assert.equal(page.status, 200);
+            const html = await page.text();
+            assert.match(html, /Button overlaps total on narrow viewport/);
+            assert.match(html, /At 375px width the checkout button overlaps the price/);
+            assert.match(
+              html,
+              /fst collect acme\/shop#9 --bundle .* &amp;&amp; fst publish acme\/shop#9 --run-by person --confirm --run verify-triage-1/,
+            );
             const save = await fetch(`${handle.origin}/api/decision`, {
               method: "POST",
               headers: {

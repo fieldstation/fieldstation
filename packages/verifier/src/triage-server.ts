@@ -26,6 +26,7 @@ import {
 
 import type { ReplayFrame, ReplayManifest } from "./harness/replay.ts";
 import { Redactor } from "./harness/secrets.ts";
+import { resolveRunNotes, type RunNotesManifest } from "./run-notes.ts";
 
 const MAX_BODY_BYTES = 128 * 1024;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -59,8 +60,14 @@ export interface TriageDecisionInput {
 export interface TriageServerOptions {
   readonly runDir: string;
   readonly bundlePath: string;
+  /** Optional display path (e.g. relative to cwd) for the copyable `fst collect --bundle` command. */
+  readonly bundleDisplayPath?: string;
+  /** Optional SHA-256 of this run if already ingested in the PR ledger (`bundle-<run-id>`). */
+  readonly ingestedBundleSha256?: string | null;
   readonly bundle: VerificationEvidenceBundle;
   readonly replay: ReplayManifest | null;
+  readonly notes?: RunNotesManifest | null;
+  readonly notesWarning?: string | null;
   readonly captures: readonly TriageCaptureItem[];
   readonly actorId: string;
   readonly now?: () => string;
@@ -159,6 +166,123 @@ function frameCaption(frame: ReplayFrame, prevFrame: ReplayFrame | undefined): s
   return parts.join(" · ");
 }
 
+function safeJsonScript(value: unknown): string {
+  return JSON.stringify(value).replaceAll("<", "\\u003c").replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
+}
+
+function shellQuotePath(path: string): string {
+  return /^[A-Za-z0-9._/@:-]+$/.test(path) ? path : `'${path.replaceAll("'", "'\\''")}'`;
+}
+
+function computeHandoffCommand(
+  bundle: VerificationEvidenceBundle,
+  bundleDisplayPath: string,
+  ingestedBundleSha256: string | null | undefined,
+): { readonly cmd: string; readonly ingested: boolean } | null {
+  if (bundle.change.host === "local") return null;
+  const prRef = `${bundle.change.repo}#${bundle.change.pr}`;
+  const publishOnly = `fst publish ${prRef} --run-by person --confirm --run ${bundle.run.id}`;
+  const ingested =
+    ingestedBundleSha256 !== null &&
+    ingestedBundleSha256 !== undefined &&
+    ingestedBundleSha256 === bundle.integrity.bundle_sha256;
+  if (ingested) {
+    return { cmd: publishOnly, ingested: true };
+  }
+  return {
+    cmd: `fst collect ${prRef} --bundle ${shellQuotePath(bundleDisplayPath)} && ${publishOnly}`,
+    ingested: false,
+  };
+}
+
+function humanBasisLabel(basis: string): string {
+  if (basis === "seen") return "Observed in browser";
+  if (basis === "inferred") return "Inferred";
+  if (basis === "own-tools") return "External tool";
+  return basis;
+}
+
+interface HumanVerdict {
+  readonly tone: "ok" | "warn" | "danger";
+  readonly badge: string;
+  readonly detail: string;
+}
+
+function humanVerdict(bundle: VerificationEvidenceBundle): HumanVerdict {
+  const grade = gradeEvidenceBundle(bundle, bundle.change.head_sha);
+  const checkedShort = bundle.change.checked_sha ? bundle.change.checked_sha.slice(0, 7) : null;
+  const headShort = bundle.change.head_sha ? bundle.change.head_sha.slice(0, 7) : null;
+  const undecidedCount = bundle.findings.filter((f) => f.human_decision === null).length;
+  const findingCount = bundle.findings.length;
+
+  if (bundle.change.build_state === "changed") {
+    return {
+      tone: "warn",
+      badge: "Build changed mid-run",
+      detail: "The app redeployed during this run. Re-verify on the latest commit before posting to the PR.",
+    };
+  }
+  if (
+    bundle.change.pr_head_served === false ||
+    (headShort !== null && checkedShort !== null && checkedShort !== headShort)
+  ) {
+    return {
+      tone: "warn",
+      badge: "Older commit tested",
+      detail:
+        checkedShort !== null && headShort !== null
+          ? `Tested commit ${checkedShort}, which does not match PR head ${headShort}.`
+          : "Could not confirm that the latest PR commit was served.",
+    };
+  }
+  if (grade.claim === "reported-failure") {
+    const commitNote = checkedShort !== null ? ` on ${checkedShort}` : "";
+    const undecidedNote = undecidedCount > 0 ? ` (${undecidedCount} undecided)` : "";
+    return {
+      tone: "danger",
+      badge: "Issues found",
+      detail:
+        findingCount > 0
+          ? `${findingCount} finding${findingCount === 1 ? "" : "s"} to review${undecidedNote}${commitNote}.`
+          : `One or more checks failed${commitNote}.`,
+    };
+  }
+  if (grade.claim === "reported-pass") {
+    const commitNote = checkedShort !== null ? ` on PR head ${checkedShort}` : "";
+    if (undecidedCount > 0) {
+      return {
+        tone: "warn",
+        badge: "Review needed",
+        detail: `${undecidedCount} finding${undecidedCount === 1 ? "" : "s"} still need your decision${commitNote}.`,
+      };
+    }
+    return {
+      tone: "ok",
+      badge: "Ready to review",
+      detail: `Observed checks passed${commitNote}. Review the screenshots below before posting.`,
+    };
+  }
+  const limitNote =
+    bundle.limits.length > 0
+      ? `${bundle.limits.length} unresolved limit${bundle.limits.length === 1 ? "" : "s"}`
+      : bundle.change.build_state === "unverified"
+        ? "Served build commit could not be verified"
+        : "Some checks could not be confirmed";
+  return {
+    tone: "warn",
+    badge: "Incomplete run",
+    detail: `${limitNote}. Review screenshots and findings below before sharing.`,
+  };
+}
+
+class TriageDecisionValidationError extends Error {
+  readonly findingId: string;
+  constructor(findingId: string, message: string) {
+    super(message);
+    this.findingId = findingId;
+  }
+}
+
 /**
  * Applies validated human triage decisions to `bundle`, re-seals canonical SHA-256,
  * and ensures zero secrets/PII and full `fieldstation-evidence/1` validity.
@@ -173,34 +297,46 @@ export function applyTriageDecisions(
   const byId = new Map<string, TriageDecisionInput>();
   for (const d of decisions) {
     if (d.validity !== null && !VALID_VALIDITY.has(d.validity)) {
-      throw new Error(`Invalid validity ${String(d.validity)} for finding ${d.findingId}`);
+      throw new TriageDecisionValidationError(d.findingId, `Invalid decision ${String(d.validity)} for finding ${d.findingId}`);
     }
     if (d.plan !== null && !VALID_PLAN.has(d.plan)) {
-      throw new Error(`Invalid plan ${String(d.plan)} for finding ${d.findingId}`);
+      throw new TriageDecisionValidationError(d.findingId, `Invalid next step ${String(d.plan)} for finding ${d.findingId}`);
     }
     if (d.severity !== null && !VALID_SEVERITY.has(d.severity)) {
-      throw new Error(`Invalid severity ${String(d.severity)} for finding ${d.findingId}`);
+      throw new TriageDecisionValidationError(d.findingId, `Invalid impact ${String(d.severity)} for finding ${d.findingId}`);
     }
     if (d.validity === null && (d.plan !== null || d.severity !== null)) {
-      throw new Error(`Finding ${d.findingId}: choose validity before setting severity or plan`);
+      throw new TriageDecisionValidationError(
+        d.findingId,
+        `Choose a decision before setting impact or next step`,
+      );
     }
     if (d.validity === "dismissed" && d.plan === "fix") {
-      throw new Error(`Finding ${d.findingId}: a dismissed finding cannot have plan "fix"`);
+      throw new TriageDecisionValidationError(
+        d.findingId,
+        `A dismissed finding cannot use "Fix before merge"`,
+      );
     }
     if (d.dismissalReason !== null && d.dismissalReason.trim() !== "") {
       if (d.validity !== "dismissed") {
-        throw new Error(`Finding ${d.findingId}: dismissalReason is only valid when validity is "dismissed"`);
+        throw new TriageDecisionValidationError(
+          d.findingId,
+          `Dismissal reason is only allowed when Decision is "Dismiss"`,
+        );
       }
       const reason = d.dismissalReason.trim();
       if (reason.length > 240) {
-        throw new Error("Dismissal reason must be <= 240 characters");
+        throw new TriageDecisionValidationError(d.findingId, "Dismissal reason must be 240 characters or fewer");
       }
       if (
         PERSONAL_DATA_RE.test(reason) ||
         redactor.holds(reason) ||
         EXTRA_SECRET_PATTERNS.some((p) => p.test(reason))
       ) {
-        throw new Error("Dismissal reason must not contain @-mentions, emails, or secrets");
+        throw new TriageDecisionValidationError(
+          d.findingId,
+          "Dismissal reason must not contain @-mentions, emails, or secrets",
+        );
       }
     }
     byId.set(d.findingId, d);
@@ -257,214 +393,884 @@ export function applyTriageDecisions(
   return { bundle: resealed, updatedCount };
 }
 
+interface LightboxCaptureItem {
+  readonly hash: string;
+  readonly shortHash: string;
+  readonly url: string;
+  readonly caption: string;
+}
+
 function renderTriageHtml(
   bundle: VerificationEvidenceBundle,
   replay: ReplayManifest | null,
+  notes: RunNotesManifest | null | undefined,
+  notesWarning: string | null | undefined,
+  bundleDisplayPath: string,
+  ingestedBundleSha256: string | null | undefined,
   allowedCaptureHashes: ReadonlySet<string>,
   token: string,
   nonce: string,
 ): string {
   const grade = gradeEvidenceBundle(bundle, bundle.change.head_sha);
+  const verdict = humanVerdict(bundle);
+  const resolvedNotes = resolveRunNotes(bundle, notes);
   const prLabel =
     bundle.change.host === "local"
       ? "Local URL run"
       : `${bundle.change.repo}#${bundle.change.pr}`;
-  const publishCmd =
-    bundle.change.host === "local"
-      ? null
-      : `fst publish ${bundle.change.repo}#${bundle.change.pr} --run-by person --confirm --run ${bundle.run.id}`;
+  const handoff = computeHandoffCommand(bundle, bundleDisplayPath, ingestedBundleSha256);
 
   const frames = replay?.frames ?? [];
   const screenshotFrames = frames
     .map((frame, idx) => ({ frame, prev: idx > 0 ? frames[idx - 1] : undefined }))
     .filter(({ frame }) => frame.action === "screenshot" || frame.capture_sha256 !== null);
 
+  // Build ordered list of viewable (non-withheld) captures for the lightbox.
+  const lightboxCaptures: LightboxCaptureItem[] = [];
+  const lightboxIndexByHash = new Map<string, number>();
+  const registerLightboxCapture = (hash: string, caption: string): number => {
+    const existing = lightboxIndexByHash.get(hash);
+    if (existing !== undefined) return existing;
+    const idx = lightboxCaptures.length;
+    lightboxCaptures.push({
+      hash,
+      shortHash: hash.slice(0, 12),
+      url: `/captures/${encodeURIComponent(hash)}?token=${encodeURIComponent(token)}`,
+      caption,
+    });
+    lightboxIndexByHash.set(hash, idx);
+    return idx;
+  };
+
+  let withheldCount = 0;
   const captureCardsHtml =
     screenshotFrames.length > 0
       ? screenshotFrames
           .map(({ frame, prev }) => {
-            const cap = escapeHtml(frameCaption(frame, prev));
+            const capText = frameCaption(frame, prev);
+            const cap = escapeHtml(capText);
             const hash = frame.capture_sha256;
             if (frame.withheld_reason !== null || hash === null || !allowedCaptureHashes.has(hash)) {
+              withheldCount++;
               const why = escapeHtml(frame.withheld_reason ?? "capture unavailable");
               return `<figure class="card withheld">
-                <div class="withheld-box">Screenshot withheld<br><span>${why}</span></div>
+                <div class="withheld-box">Screenshot withheld<br><span>Hidden automatically: ${why}</span></div>
                 <figcaption>${cap}</figcaption>
               </figure>`;
             }
+            const lbIdx = registerLightboxCapture(hash, capText);
             const imgUrl = `/captures/${encodeURIComponent(hash)}?token=${encodeURIComponent(token)}`;
             return `<figure class="card">
-              <img src="${imgUrl}" alt="Capture ${escapeHtml(hash.slice(0, 8))}" loading="lazy">
-              <figcaption>${cap} · <code>${escapeHtml(hash.slice(0, 12))}</code></figcaption>
+              <button type="button" class="capture-trigger" data-capture-index="${lbIdx}" aria-label="Zoom screenshot: ${cap}">
+                <img src="${imgUrl}" alt="Screenshot: ${cap}" loading="lazy">
+                <span class="zoom-hint" aria-hidden="true">Click to zoom</span>
+              </button>
+              <figcaption>${cap} · <code class="hash-code">${escapeHtml(hash.slice(0, 12))}</code></figcaption>
             </figure>`;
           })
           .join("\n")
       : allowedCaptureHashes.size > 0
         ? [...allowedCaptureHashes]
             .map((hash, idx) => {
+              const capText = `Screenshot #${idx + 1}`;
+              const lbIdx = registerLightboxCapture(hash, capText);
               const imgUrl = `/captures/${encodeURIComponent(hash)}?token=${encodeURIComponent(token)}`;
               return `<figure class="card">
-                <img src="${imgUrl}" alt="Capture ${escapeHtml(hash.slice(0, 8))}" loading="lazy">
-                <figcaption>Capture #${idx + 1} · <code>${escapeHtml(hash.slice(0, 12))}</code></figcaption>
+                <button type="button" class="capture-trigger" data-capture-index="${lbIdx}" aria-label="Zoom ${escapeHtml(capText)}">
+                  <img src="${imgUrl}" alt="${escapeHtml(capText)}" loading="lazy">
+                  <span class="zoom-hint" aria-hidden="true">Click to zoom</span>
+                </button>
+                <figcaption>${escapeHtml(capText)} · <code class="hash-code">${escapeHtml(hash.slice(0, 12))}</code></figcaption>
               </figure>`;
             })
             .join("\n")
         : `<p class="muted">No screenshots recorded in this run.</p>`;
 
+  // Ensure any non-withheld capture linked from a finding (even if absent from replay) is lightboxable.
+  for (const f of bundle.findings) {
+    for (const h of f.evidence_hashes) {
+      if (allowedCaptureHashes.has(h) && !lightboxIndexByHash.has(h)) {
+        registerLightboxCapture(h, `Screenshot ${h.slice(0, 12)}`);
+      }
+    }
+  }
+
+  const notesBannerParts: string[] = [];
+  if (notesWarning) notesBannerParts.push(notesWarning);
+  if (resolvedNotes.runMismatch) {
+    notesBannerParts.push("Local notes.json run ID does not match this bundle; showing hash-only fallback.");
+  }
+  const notesBannerHtml =
+    notesBannerParts.length > 0
+      ? `<p class="note-warn" role="status">${escapeHtml(notesBannerParts.join(" "))}</p>`
+      : "";
+
+  const limitsHtml =
+    bundle.limits.length === 0
+      ? ""
+      : `<section class="section">
+          <h2>What couldn't be verified</h2>
+          <ul class="limits-list">
+            ${bundle.limits
+              .map((l) => {
+                const resolved = resolvedNotes.limits.get(l.id);
+                if (resolved?.status === "verified") {
+                  return `<li>${escapeHtml(resolved.note.summary)} <code class="muted">${escapeHtml(l.id)}</code></li>`;
+                }
+                const mismatchBadge =
+                  resolved?.status === "mismatch"
+                    ? ` <span class="pill warn">note hash mismatch</span>`
+                    : "";
+                return `<li><strong><code>${escapeHtml(l.id)}</code></strong>${mismatchBadge} <span class="muted">(sealed hash <code>${escapeHtml(l.summary_hash.slice(0, 12))}</code>)</span></li>`;
+              })
+              .join("\n")}
+          </ul>
+        </section>`;
+
   const findingsHtml =
     bundle.findings.length === 0
-      ? `<p class="muted">No agent-reported findings in this run. Verify captures above, then use the human-gated publish command below.</p>`
+      ? `<div class="empty-state">No issues reported in this run. Inspect the screenshots above, then copy the command below when you're ready to post to GitHub.</div>`
       : bundle.findings
           .map((f) => {
             const hd = f.human_decision;
+            const resolved = resolvedNotes.findings.get(f.id);
+            const isDismissed = hd?.validity === "dismissed";
             const selOpt = (val: string, current: string | null, label: string) =>
               `<option value="${escapeHtml(val)}"${current === val ? " selected" : ""}>${escapeHtml(label)}</option>`;
             const retestsHtml =
               f.retests.length === 0
                 ? ""
-                : `<div class="muted">Retests: ${f.retests.map((r) => `<code>${escapeHtml(r.run_id)}</code>: ${escapeHtml(r.outcome)}`).join(", ")}</div>`;
-            return `<div class="finding" data-finding-id="${escapeHtml(f.id)}">
+                : `<div class="muted retest-line">Retests: ${f.retests.map((r) => `<code>${escapeHtml(r.run_id)}</code>: ${escapeHtml(r.outcome)}`).join(", ")}</div>`;
+            const titleHtml =
+              resolved?.status === "verified"
+                ? `<strong class="finding-title">${escapeHtml(resolved.note.title)}</strong> <code class="finding-id">${escapeHtml(f.id)}</code>`
+                : `<strong class="finding-title">Finding <code>${escapeHtml(f.id)}</code></strong>`;
+            const noteStatusHtml =
+              resolved?.status === "mismatch"
+                ? `<span class="pill warn">note hash mismatch</span>`
+                : "";
+            const summaryHtml =
+              resolved?.status === "verified" && resolved.note.summary !== ""
+                ? `<p class="finding-summary">${escapeHtml(resolved.note.summary)}</p>`
+                : "";
+            const linkedHashes = f.evidence_hashes.filter((h) => allowedCaptureHashes.has(h));
+            const linkedCapturesHtml =
+              linkedHashes.length === 0
+                ? ""
+                : `<div class="finding-thumbs">
+                    ${linkedHashes
+                      .map((hash) => {
+                        const lbIdx = lightboxIndexByHash.get(hash) ?? 0;
+                        const item = lightboxCaptures[lbIdx];
+                        const imgUrl = `/captures/${encodeURIComponent(hash)}?token=${encodeURIComponent(token)}`;
+                        const caption = item?.caption ?? `Screenshot ${hash.slice(0, 12)}`;
+                        return `<figure class="thumb-card">
+                          <button type="button" class="capture-trigger" data-capture-index="${lbIdx}" aria-label="Zoom linked screenshot: ${escapeHtml(caption)}">
+                            <img src="${imgUrl}" alt="${escapeHtml(caption)}" loading="lazy">
+                          </button>
+                          <figcaption>${escapeHtml(caption)}</figcaption>
+                        </figure>`;
+                      })
+                      .join("\n")}
+                  </div>`;
+            return `<article class="finding" data-finding-id="${escapeHtml(f.id)}">
               <div class="finding-head">
-                <strong><code>${escapeHtml(f.id)}</code></strong>
-                <span class="pill">${escapeHtml(f.basis)}</span>
-                ${f.withdrawn_by_agent ? '<span class="pill warn">withdrawn by agent</span>' : ""}
-                <span class="muted">title hash: <code>${escapeHtml(f.title_hash.slice(0, 12))}</code></span>
+                ${titleHtml}
+                <span class="pill">${escapeHtml(humanBasisLabel(f.basis))}</span>
+                ${f.withdrawn_by_agent ? '<span class="pill warn">Withdrawn by agent</span>' : ""}
+                ${noteStatusHtml}
               </div>
+              ${summaryHtml}
+              ${linkedCapturesHtml}
               ${retestsHtml}
               <div class="controls">
-                <label>Validity
-                  <select name="validity">
-                    ${selOpt("", hd?.validity ?? null, "— undecided —")}
-                    ${selOpt("confirmed", hd?.validity ?? null, "Confirmed")}
-                    ${selOpt("disputed", hd?.validity ?? null, "Disputed")}
-                    ${selOpt("dismissed", hd?.validity ?? null, "Dismissed")}
+                <label>Decision
+                  <select name="validity" aria-expanded="${isDismissed ? "true" : "false"}">
+                    ${selOpt("", hd?.validity ?? null, "Undecided")}
+                    ${selOpt("confirmed", hd?.validity ?? null, "Confirm bug")}
+                    ${selOpt("disputed", hd?.validity ?? null, "Needs discussion")}
+                    ${selOpt("dismissed", hd?.validity ?? null, "Dismiss")}
                   </select>
                 </label>
-                <label>Severity
+                <label>Impact
                   <select name="severity">
-                    ${selOpt("", hd?.severity ?? null, "— none —")}
+                    ${selOpt("", hd?.severity ?? null, "None")}
                     ${selOpt("critical", hd?.severity ?? null, "Critical")}
                     ${selOpt("high", hd?.severity ?? null, "High")}
                     ${selOpt("medium", hd?.severity ?? null, "Medium")}
                     ${selOpt("low", hd?.severity ?? null, "Low")}
                   </select>
                 </label>
-                <label>Plan
+                <label>Next step
                   <select name="plan">
-                    ${selOpt("", hd?.plan ?? null, "— none —")}
+                    ${selOpt("", hd?.plan ?? null, "None")}
                     ${selOpt("fix", hd?.plan ?? null, "Fix before merge")}
-                    ${selOpt("later", hd?.plan ?? null, "Follow-up later")}
+                    ${selOpt("later", hd?.plan ?? null, "Follow up later")}
                     ${selOpt("accept-risk", hd?.plan ?? null, "Accept risk")}
                     ${selOpt("wont-fix", hd?.plan ?? null, "Won't fix")}
                   </select>
                 </label>
-                <label>Dismissal note (no @mentions/emails/secrets)
-                  <input type="text" name="dismissalReason" maxlength="240" value="${escapeHtml(hd?.dismissal_reason ?? "")}" placeholder="Optional when dismissed">
+              </div>
+              <div class="dismissal-wrap"${isDismissed ? "" : " hidden"}>
+                <label>Why dismiss this? <span class="muted">(optional — no emails, @-mentions, or secrets)</span>
+                  <input type="text" name="dismissalReason" maxlength="240" value="${escapeHtml(hd?.dismissal_reason ?? "")}" placeholder="e.g. Expected behavior for feature flag">
                 </label>
               </div>
-            </div>`;
+              <p class="finding-error" role="alert" hidden></p>
+            </article>`;
           })
           .join("\n");
 
-  const checkedShort = bundle.change.checked_sha ? bundle.change.checked_sha.slice(0, 7) : "unknown";
-  const headShort = bundle.change.head_sha ? bundle.change.head_sha.slice(0, 7) : "unknown";
+  const checkedShort = bundle.change.checked_sha ? bundle.change.checked_sha.slice(0, 7) : null;
+  const headShort = bundle.change.head_sha ? bundle.change.head_sha.slice(0, 7) : null;
+  const commitPill =
+    bundle.change.build_state === "changed"
+      ? `Build changed mid-run`
+      : checkedShort !== null && headShort !== null && checkedShort === headShort && bundle.change.pr_head_served === true
+        ? `Matches PR head ${checkedShort}`
+        : checkedShort !== null
+          ? `Commit ${checkedShort}`
+          : `Build unverified`;
+
+  const screenshotSummaryPill =
+    withheldCount > 0
+      ? `${lightboxCaptures.length} screenshot${lightboxCaptures.length === 1 ? "" : "s"} · ${withheldCount} hidden for privacy`
+      : `${lightboxCaptures.length} screenshot${lightboxCaptures.length === 1 ? "" : "s"}`;
+
+  const checksAuditHtml =
+    bundle.checks.length === 0
+      ? ""
+      : `<h3>Checks (${bundle.checks.length})</h3>
+         <ul>
+           ${bundle.checks
+             .map((c) => {
+               const resolved = resolvedNotes.checks.get(c.id);
+               const desc =
+                 resolved?.status === "verified"
+                   ? `${escapeHtml(resolved.note.text)} — ${escapeHtml(resolved.note.reason)}`
+                   : `hash <code>${escapeHtml(c.text_hash.slice(0, 12))}</code>`;
+               return `<li><code>${escapeHtml(c.id)}</code> · <code>${escapeHtml(c.outcome ?? "unknown")}</code> (${escapeHtml(c.basis ?? "unknown")}): ${desc}</li>`;
+             })
+             .join("\n")}
+         </ul>`;
+
+  const findingHashesAuditHtml =
+    bundle.findings.length === 0
+      ? ""
+      : `<h3>Finding Hashes</h3>
+         <ul>
+           ${bundle.findings
+             .map(
+               (f) =>
+                 `<li><code>${escapeHtml(f.id)}</code> · basis <code>${escapeHtml(f.basis)}</code> · title_hash <code>${escapeHtml(f.title_hash.slice(0, 12))}</code></li>`,
+             )
+             .join("\n")}
+         </ul>`;
 
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fieldstation Triage — ${escapeHtml(bundle.run.id)}</title>
+  <meta name="color-scheme" content="light dark">
+  <title>Fieldstation Triage · ${escapeHtml(prLabel)}</title>
   <style nonce="${nonce}">
-    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
-    body { max-width: 1040px; margin: 0 auto; padding: 24px 20px 64px; line-height: 1.5; }
-    header { border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding-bottom: 16px; margin-bottom: 20px; }
-    h1 { margin: 0 0 8px; font-size: 1.4rem; }
-    h2 { margin: 28px 0 12px; font-size: 1.1rem; }
-    .meta { display: flex; flex-wrap: wrap; gap: 10px 18px; font-size: 0.92rem; }
-    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.8rem; border: 1px solid color-mix(in srgb, currentColor 25%, transparent); }
-    .pill.warn { border-color: #d97706; color: #d97706; }
-    .muted { opacity: 0.75; font-size: 0.9rem; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
-    .card { margin: 0; border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px; overflow: hidden; }
-    .card img { width: 100%; display: block; background: #111; }
-    .card figcaption { padding: 10px 12px; font-size: 0.85rem; }
-    .withheld-box { padding: 36px 16px; text-align: center; font-weight: 600; background: color-mix(in srgb, #d97706 12%, transparent); }
-    .withheld-box span { font-weight: 400; font-size: 0.85rem; }
-    .finding { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); border-radius: 8px; padding: 14px; margin-bottom: 12px; }
-    .finding-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
-    .controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 10px; }
-    .controls label { display: flex; flex-direction: column; gap: 4px; font-size: 0.84rem; }
-    select, input[type=text] { padding: 6px 8px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 28%, transparent); background: transparent; color: inherit; }
-    .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 20px; align-items: center; }
-    button { padding: 8px 16px; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); cursor: pointer; font-weight: 600; background: transparent; color: inherit; }
-    button.primary { background: #2563eb; color: #fff; border-color: #2563eb; }
-    pre.cmd { padding: 12px 14px; border-radius: 8px; background: color-mix(in srgb, currentColor 8%, transparent); overflow-x: auto; font-size: 0.88rem; }
+    :root {
+      color-scheme: light dark;
+      --bg-light: #ffffff;
+      --bg-dark: #0f1117;
+      --surface-light: #f6f8fa;
+      --surface-dark: #161b22;
+      --border-light: #d0d7de;
+      --border-dark: #30363d;
+      --text-light: #1f2328;
+      --text-dark: #e6edf3;
+      --muted-light: #59636e;
+      --muted-dark: #8b949e;
+      --accent-light: #1d4ed8;
+      --accent-dark: #3b82f6;
+      --ok-light: #15803d;
+      --ok-dark: #4ade80;
+      --warn-light: #b45309;
+      --warn-dark: #fbbf24;
+      --danger-light: #b91c1c;
+      --danger-dark: #f87171;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --border: var(--border-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --accent: var(--accent-light);
+      --ok: var(--ok-light);
+      --warn: var(--warn-light);
+      --danger: var(--danger-light);
+
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --border: var(--border-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --accent: var(--accent-dark);
+        --ok: var(--ok-dark);
+        --warn: var(--warn-dark);
+        --danger: var(--danger-dark);
+      }
+    }
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --ok: light-dark(var(--ok-light), var(--ok-dark));
+        --warn: light-dark(var(--warn-light), var(--warn-dark));
+        --danger: light-dark(var(--danger-light), var(--danger-dark));
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0 auto;
+      max-width: 1080px;
+      padding: 20px 18px 64px;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 16px;
+      margin-bottom: 22px;
+    }
+    .title-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 12px;
+      margin-bottom: 6px;
+    }
+    h1 { margin: 0; font-size: 1.35rem; font-weight: 700; }
+    h2 { margin: 0 0 12px; font-size: 1.08rem; font-weight: 650; }
+    h3 { margin: 14px 0 6px; font-size: 0.92rem; }
+    .section { margin-top: 26px; }
+    .verdict-detail { margin: 0 0 12px; font-size: 0.96rem; color: var(--text); }
+    .meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.85rem; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+    }
+    .pill.ok { border-color: var(--ok); color: var(--ok); }
+    .pill.warn { border-color: var(--warn); color: var(--warn); }
+    .pill.danger { border-color: var(--danger); color: var(--danger); }
+    .muted { color: var(--muted); font-size: 0.88rem; }
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    .note-warn {
+      margin: 12px 0 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--warn);
+      background: var(--surface);
+      font-size: 0.88rem;
+    }
+    .limits-list { margin: 0; padding-left: 20px; }
+    .limits-list li { margin-bottom: 6px; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      margin: 0;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+    }
+    .capture-trigger {
+      position: relative;
+      display: block;
+      width: 100%;
+      padding: 0;
+      border: 0;
+      background: #111;
+      cursor: zoom-in;
+      text-align: left;
+    }
+    .capture-trigger img { width: 100%; display: block; aspect-ratio: 16 / 10; object-fit: cover; }
+    .zoom-hint {
+      position: absolute;
+      right: 8px;
+      bottom: 8px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      background: rgba(0, 0, 0, 0.72);
+      color: #fff;
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+    .capture-trigger:hover .zoom-hint,
+    .capture-trigger:focus-visible .zoom-hint { opacity: 1; }
+    .card figcaption { padding: 10px 12px; font-size: 0.83rem; color: var(--muted); }
+    .hash-code { font-size: 0.78rem; }
+    .withheld-box {
+      aspect-ratio: 16 / 10;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      text-align: center;
+      font-weight: 600;
+      color: var(--warn);
+      background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+    }
+    .withheld-box span { display: inline-block; margin-top: 4px; font-weight: 400; font-size: 0.84rem; color: var(--text); }
+
+    .empty-state {
+      padding: 16px;
+      border-radius: 10px;
+      border: 1px dashed var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .finding {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 14px;
+      background: var(--surface);
+    }
+    .finding-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .finding-title { font-size: 1.02rem; }
+    .finding-id { font-size: 0.82rem; color: var(--muted); }
+    .finding-summary { margin: 0 0 12px; font-size: 0.94rem; }
+    .finding-thumbs { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+    .thumb-card {
+      margin: 0;
+      width: 176px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--bg);
+    }
+    .thumb-card .capture-trigger img { aspect-ratio: 16 / 10; height: 96px; }
+    .thumb-card figcaption { padding: 6px 8px; font-size: 0.76rem; color: var(--muted); }
+    .retest-line { margin-bottom: 10px; }
+
+    .controls {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .controls label,
+    .dismissal-wrap label {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.84rem;
+      font-weight: 500;
+    }
+    .dismissal-wrap { margin-top: 10px; }
+    select, input[type=text] {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.9rem;
+    }
+    .finding-error {
+      margin: 10px 0 0;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--danger);
+      color: var(--danger);
+      background: var(--bg);
+      font-size: 0.86rem;
+      font-weight: 500;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 18px;
+      align-items: center;
+    }
+    button {
+      padding: 8px 14px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.9rem;
+      font-weight: 600;
+      background: var(--surface);
+      color: var(--text);
+    }
+    button.primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    button:hover { filter: brightness(0.96); }
+    button:focus-visible,
+    select:focus-visible,
+    input:focus-visible,
+    summary:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
     #status { font-size: 0.9rem; font-weight: 500; }
+
+    .handoff-box {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      background: var(--surface);
+    }
+    .handoff-note { margin: 0 0 10px; font-size: 0.9rem; color: var(--muted); }
+    .cmd-row {
+      display: flex;
+      align-items: stretch;
+      gap: 10px;
+    }
+    pre.cmd {
+      margin: 0;
+      flex: 1;
+      padding: 10px 12px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      overflow-x: auto;
+      font-size: 0.85rem;
+      line-height: 1.45;
+    }
+
+    details.audit-details {
+      margin-top: 26px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      background: var(--surface);
+    }
+    details.audit-details summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .audit-body {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 0.85rem;
+    }
+    .audit-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px 16px;
+      margin: 0 0 8px;
+    }
+    .audit-grid > div { min-width: 0; }
+    .audit-full { grid-column: 1 / -1; }
+    .audit-body code { overflow-wrap: anywhere; }
+    .audit-body ul { margin: 4px 0 0; padding-left: 18px; }
+
+    dialog.lightbox {
+      width: min(94vw, 1180px);
+      max-height: 92vh;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg);
+      color: var(--text);
+      overflow: hidden;
+    }
+    dialog.lightbox:modal {
+      overscroll-behavior: contain;
+    }
+    dialog.lightbox::backdrop {
+      background-color: rgba(0, 0, 0, 0.75);
+      backdrop-filter: blur(2px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    .lightbox-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .lightbox-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.88rem;
+      min-width: 0;
+    }
+    .lightbox-controls { display: flex; flex-wrap: wrap; gap: 6px; }
+    .lightbox-controls button { padding: 5px 10px; font-size: 0.84rem; }
+    .lightbox-stage {
+      max-height: calc(92vh - 60px);
+      overflow: auto;
+      padding: 14px;
+      background: #0b0d12;
+      text-align: center;
+    }
+    .lightbox-stage img {
+      max-width: 100%;
+      max-height: calc(92vh - 96px);
+      width: auto;
+      height: auto;
+      border-radius: 4px;
+      cursor: zoom-in;
+    }
+    .lightbox-stage.zoomed img {
+      max-width: none;
+      max-height: none;
+      cursor: zoom-out;
+    }
+
+    @media (max-width: 640px) {
+      body { padding: 14px 12px 48px; }
+      .controls { grid-template-columns: 1fr; }
+      .grid { grid-template-columns: 1fr; }
+      .cmd-row { flex-direction: column; }
+      .actions { flex-direction: column; align-items: stretch; }
+      .thumb-card { width: 140px; }
+    }
   </style>
 </head>
 <body>
   <header>
-    <h1>Fieldstation Local Triage · ${escapeHtml(prLabel)}</h1>
-    <div class="meta">
-      <span><strong>Run:</strong> <code>${escapeHtml(bundle.run.id)}</code> (${escapeHtml(bundle.run.kind)})</span>
-      <span><strong>Build:</strong> <code>${escapeHtml(checkedShort)}</code> / head <code>${escapeHtml(headShort)}</code> (<code>${escapeHtml(bundle.change.build_state)}</code>)</span>
-      <span><strong>Claim:</strong> <code>${escapeHtml(grade.claim)}</code></span>
-      <span><strong>Provenance:</strong> <code>${escapeHtml(grade.provenance)}</code></span>
-      <span><strong>Sufficiency:</strong> <code>${escapeHtml(grade.sufficiency)}</code></span>
+    <div class="title-row">
+      <h1>Review · ${escapeHtml(prLabel)}</h1>
+      <span id="verdict-badge" class="pill ${verdict.tone}">${escapeHtml(verdict.badge)}</span>
     </div>
-    <p class="muted"><strong>Guarantees:</strong> ${escapeHtml(guaranteesLine(bundle.execution.guarantees))}</p>
+    <p id="verdict-detail" class="verdict-detail">${escapeHtml(verdict.detail)}</p>
+    <div class="meta">
+      <span class="pill">${escapeHtml(commitPill)}</span>
+      <span class="pill">${escapeHtml(screenshotSummaryPill)}</span>
+      <span class="pill">${bundle.findings.length === 0 ? "No findings" : `${bundle.findings.length} finding${bundle.findings.length === 1 ? "" : "s"}`}</span>
+      <span class="pill">Run <code>${escapeHtml(bundle.run.id)}</code></span>
+    </div>
+    ${notesBannerHtml}
   </header>
 
-  <section>
-    <h2>Captures (run order)</h2>
+  ${limitsHtml}
+
+  <section class="section">
+    <h2>Screenshots</h2>
     <div class="grid">${captureCardsHtml}</div>
   </section>
 
-  <section>
-    <h2>Findings (human decision required; models propose, humans decide)</h2>
+  <section class="section">
+    <h2>Findings</h2>
     ${findingsHtml}
     <div class="actions">
-      ${bundle.findings.length > 0 ? '<button id="save-btn" class="primary" type="button">Save Decisions & Re-Seal Bundle</button>' : ""}
-      <button id="finish-btn" type="button">Finish & Close Triage Server</button>
-      <span id="status" role="status"></span>
+      ${bundle.findings.length > 0 ? '<button id="save-btn" class="primary" type="button">Save decisions</button>' : ""}
+      <button id="finish-btn" type="button">Finish &amp; close</button>
+      <span id="dirty-pill" class="pill warn" hidden>Unsaved changes</span>
+      <span id="status" role="status" aria-live="polite"></span>
     </div>
   </section>
 
   ${
-    publishCmd !== null
-      ? `<section>
-          <h2>Human-Gated Publish Handoff</h2>
-          <p class="muted">Fieldstation never publishes autonomously. When satisfied, run:</p>
-          <pre class="cmd">${escapeHtml(publishCmd)}</pre>
+    handoff !== null
+      ? `<section class="section">
+          <h2>Post to GitHub (human-gated)</h2>
+          <div class="handoff-box">
+            <p id="handoff-note" class="handoff-note">${
+              handoff.ingested
+                ? "Fieldstation never posts automatically. Copy and run this command when you're ready:"
+                : "Fieldstation never posts automatically. Copy and run this command to record this run and publish to the PR:"
+            }</p>
+            <div class="cmd-row">
+              <pre id="handoff-cmd" class="cmd">${escapeHtml(handoff.cmd)}</pre>
+              <button id="copy-cmd-btn" type="button">Copy command</button>
+            </div>
+            <span id="copy-status" class="sr-only" aria-live="polite"></span>
+          </div>
         </section>`
       : ""
   }
 
+  <details class="audit-details">
+    <summary>Technical &amp; audit details</summary>
+    <div class="audit-body">
+      <div class="audit-grid">
+        <div><strong>Claim:</strong> <code id="audit-claim">${escapeHtml(grade.claim)}</code></div>
+        <div><strong>Provenance:</strong> <code id="audit-provenance">${escapeHtml(grade.provenance)}</code></div>
+        <div><strong>Sufficiency:</strong> <code id="audit-sufficiency">${escapeHtml(grade.sufficiency)}</code></div>
+        <div><strong>Build state:</strong> <code>${escapeHtml(bundle.change.build_state)}</code> (served: <code>${escapeHtml(String(bundle.change.pr_head_served))}</code>)</div>
+        <div><strong>Run kind:</strong> <code>${escapeHtml(bundle.run.kind)}</code></div>
+        <div><strong>Executor:</strong> <code>${escapeHtml(bundle.execution.executor_kind)}</code> (${escapeHtml(bundle.execution.confinement)})</div>
+        <div class="audit-full"><strong>Head SHA:</strong> <code>${escapeHtml(bundle.change.head_sha ?? "unknown")}</code></div>
+        <div class="audit-full"><strong>Checked SHA:</strong> <code>${escapeHtml(bundle.change.checked_sha ?? "unknown")}</code></div>
+        <div class="audit-full"><strong>Bundle SHA-256:</strong> <code id="audit-bundle-sha">${escapeHtml(bundle.integrity.bundle_sha256)}</code></div>
+      </div>
+      <p><strong>Guarantees:</strong> ${escapeHtml(guaranteesLine(bundle.execution.guarantees))}</p>
+      ${checksAuditHtml}
+      ${findingHashesAuditHtml}
+    </div>
+  </details>
+
+  <dialog id="lightbox" class="lightbox" closedby="any" aria-labelledby="lightbox-caption">
+    <div class="lightbox-bar">
+      <div class="lightbox-meta">
+        <strong id="lightbox-counter"></strong>
+        <span id="lightbox-caption"></span>
+        <code id="lightbox-hash" class="hash-code"></code>
+      </div>
+      <div class="lightbox-controls">
+        <button id="lb-prev" type="button" aria-label="Previous screenshot">← Prev</button>
+        <button id="lb-next" type="button" aria-label="Next screenshot">Next →</button>
+        <button id="lb-zoom" type="button" aria-pressed="false">100% zoom</button>
+        <button id="lb-close" type="button" aria-label="Close screenshot preview">Close ×</button>
+      </div>
+    </div>
+    <div id="lightbox-stage" class="lightbox-stage">
+      <img id="lightbox-img" alt="">
+    </div>
+  </dialog>
+
   <script nonce="${nonce}">
-    const TOKEN = ${JSON.stringify(token)};
+    const TOKEN = ${safeJsonScript(token)};
+    const CAPTURES = ${safeJsonScript(lightboxCaptures)};
     const statusEl = document.getElementById("status");
+    const dirtyPill = document.getElementById("dirty-pill");
     const saveBtn = document.getElementById("save-btn");
     const finishBtn = document.getElementById("finish-btn");
+    const copyBtn = document.getElementById("copy-cmd-btn");
+    const handoffCmdEl = document.getElementById("handoff-cmd");
+    const handoffNoteEl = document.getElementById("handoff-note");
+    const copyStatusEl = document.getElementById("copy-status");
+    const verdictBadgeEl = document.getElementById("verdict-badge");
+    const verdictDetailEl = document.getElementById("verdict-detail");
+    const auditClaimEl = document.getElementById("audit-claim");
+    const auditBundleShaEl = document.getElementById("audit-bundle-sha");
+
+    const cards = Array.from(document.querySelectorAll(".finding"));
+    let finishWarnedDirty = false;
+
+    function readCardDecision(card) {
+      const val = (name) => {
+        const el = card.querySelector('[name="' + name + '"]');
+        const v = el ? el.value.trim() : "";
+        return v === "" ? null : v;
+      };
+      const validity = val("validity");
+      return {
+        findingId: card.getAttribute("data-finding-id"),
+        validity,
+        severity: val("severity"),
+        plan: val("plan"),
+        dismissalReason: validity === "dismissed" ? val("dismissalReason") : null,
+      };
+    }
+
+    function snapshotDecisions() {
+      return JSON.stringify(cards.map(readCardDecision));
+    }
+
+    let savedSnapshot = snapshotDecisions();
+    function updateDirtyState() {
+      const dirty = snapshotDecisions() !== savedSnapshot;
+      if (dirtyPill) dirtyPill.hidden = !dirty;
+      if (!dirty) finishWarnedDirty = false;
+      return dirty;
+    }
+
+    function clearCardError(card) {
+      const errEl = card.querySelector(".finding-error");
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.hidden = true;
+      }
+    }
+
+    function showCardError(findingId, msg) {
+      const card = cards.find((c) => c.getAttribute("data-finding-id") === findingId);
+      if (!card) return;
+      const errEl = card.querySelector(".finding-error");
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.hidden = false;
+      }
+    }
+
+    // Conditional dismissal note visibility + dirty tracking
+    for (const card of cards) {
+      const validityEl = card.querySelector('select[name="validity"]');
+      const dismissWrap = card.querySelector(".dismissal-wrap");
+      const syncDismissal = () => {
+        const isDismissed = validityEl && validityEl.value === "dismissed";
+        if (dismissWrap) dismissWrap.hidden = !isDismissed;
+        if (validityEl) validityEl.setAttribute("aria-expanded", isDismissed ? "true" : "false");
+      };
+      syncDismissal();
+      card.addEventListener("change", () => {
+        syncDismissal();
+        clearCardError(card);
+        updateDirtyState();
+      });
+      card.addEventListener("input", () => {
+        clearCardError(card);
+        updateDirtyState();
+      });
+    }
 
     if (saveBtn) {
       saveBtn.addEventListener("click", async () => {
+        for (const c of cards) clearCardError(c);
         statusEl.textContent = "Saving...";
-        const cards = Array.from(document.querySelectorAll(".finding"));
-        const decisions = cards.map((card) => {
-          const val = (name) => {
-            const el = card.querySelector('[name="' + name + '"]');
-            const v = el ? el.value.trim() : "";
-            return v === "" ? null : v;
-          };
-          return {
-            findingId: card.getAttribute("data-finding-id"),
-            validity: val("validity"),
-            severity: val("severity"),
-            plan: val("plan"),
-            dismissalReason: val("dismissalReason"),
-          };
-        });
+        const decisions = cards.map(readCardDecision);
         try {
           const res = await fetch("/api/decision", {
             method: "POST",
@@ -473,10 +1279,32 @@ function renderTriageHtml(
           });
           const data = await res.json();
           if (!res.ok) {
-            statusEl.textContent = "Error: " + (data.error || res.statusText);
+            const msg = data.error || res.statusText;
+            if (data.findingId) showCardError(data.findingId, msg);
+            statusEl.textContent = "Could not save: " + msg;
             return;
           }
-          statusEl.textContent = "Saved (" + data.updatedCount + " finding(s) re-sealed; sha " + data.bundleSha256.slice(0, 12) + ").";
+          savedSnapshot = snapshotDecisions();
+          updateDirtyState();
+          if (data.handoffCmd && handoffCmdEl) {
+            handoffCmdEl.textContent = data.handoffCmd;
+          }
+          if (handoffNoteEl && typeof data.ingested === "boolean") {
+            handoffNoteEl.textContent = data.ingested
+              ? "Fieldstation never posts automatically. Copy and run this command when you're ready:"
+              : "Fieldstation never posts automatically. Copy and run this command to record this run and publish to the PR:";
+          }
+          if (data.verdict && verdictBadgeEl && verdictDetailEl) {
+            verdictBadgeEl.className = "pill " + data.verdict.tone;
+            verdictBadgeEl.textContent = data.verdict.badge;
+            verdictDetailEl.textContent = data.verdict.detail;
+          }
+          if (data.claim && auditClaimEl) auditClaimEl.textContent = data.claim;
+          if (data.bundleSha256 && auditBundleShaEl) auditBundleShaEl.textContent = data.bundleSha256;
+          statusEl.textContent =
+            data.updatedCount === 0
+              ? "No changes to save."
+              : "Saved " + data.updatedCount + " decision" + (data.updatedCount === 1 ? "" : "s") + ".";
         } catch (err) {
           statusEl.textContent = "Request failed: " + String(err);
         }
@@ -485,6 +1313,11 @@ function renderTriageHtml(
 
     if (finishBtn) {
       finishBtn.addEventListener("click", async () => {
+        if (updateDirtyState() && !finishWarnedDirty) {
+          finishWarnedDirty = true;
+          statusEl.textContent = "You have unsaved changes. Click Save decisions first, or click Finish & close again to discard.";
+          return;
+        }
         statusEl.textContent = "Closing triage server...";
         try {
           await fetch("/api/finish", {
@@ -497,6 +1330,114 @@ function renderTriageHtml(
           statusEl.textContent = "Closed.";
         }
       });
+    }
+
+    // One-click copy for human-gated publish command
+    if (copyBtn && handoffCmdEl) {
+      let copyTimer = null;
+      copyBtn.addEventListener("click", async () => {
+        const text = handoffCmdEl.textContent || "";
+        let copied = false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch {}
+        }
+        if (!copied) {
+          try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.setAttribute("readonly", "");
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            copied = document.execCommand("copy");
+            document.body.removeChild(ta);
+          } catch {}
+        }
+        copyBtn.textContent = copied ? "Copied!" : "Select & copy";
+        if (copyStatusEl) copyStatusEl.textContent = copied ? "Publish command copied to clipboard." : "Could not access clipboard automatically.";
+        if (copyTimer) clearTimeout(copyTimer);
+        copyTimer = setTimeout(() => {
+          copyBtn.textContent = "Copy command";
+        }, 2000);
+      });
+    }
+
+    // Accessible native <dialog> screenshot lightbox with Safari light-dismiss fallback
+    const lightbox = document.getElementById("lightbox");
+    const lbImg = document.getElementById("lightbox-img");
+    const lbCaption = document.getElementById("lightbox-caption");
+    const lbCounter = document.getElementById("lightbox-counter");
+    const lbHash = document.getElementById("lightbox-hash");
+    const lbStage = document.getElementById("lightbox-stage");
+    const lbPrev = document.getElementById("lb-prev");
+    const lbNext = document.getElementById("lb-next");
+    const lbZoom = document.getElementById("lb-zoom");
+    const lbClose = document.getElementById("lb-close");
+    let currentCaptureIdx = 0;
+
+    function setZoom(zoomed) {
+      if (!lbStage || !lbZoom) return;
+      lbStage.classList.toggle("zoomed", zoomed);
+      lbZoom.setAttribute("aria-pressed", zoomed ? "true" : "false");
+      lbZoom.textContent = zoomed ? "Fit to screen" : "100% zoom";
+    }
+
+    function showCapture(idx) {
+      if (!CAPTURES.length || !lbImg) return;
+      currentCaptureIdx = ((idx % CAPTURES.length) + CAPTURES.length) % CAPTURES.length;
+      const item = CAPTURES[currentCaptureIdx];
+      lbImg.src = item.url;
+      lbImg.alt = item.caption;
+      if (lbCaption) lbCaption.textContent = item.caption;
+      if (lbCounter) lbCounter.textContent = (currentCaptureIdx + 1) + " / " + CAPTURES.length;
+      if (lbHash) lbHash.textContent = item.shortHash;
+      if (lbPrev) lbPrev.disabled = CAPTURES.length <= 1;
+      if (lbNext) lbNext.disabled = CAPTURES.length <= 1;
+      setZoom(false);
+    }
+
+    if (lightbox && CAPTURES.length > 0) {
+      document.addEventListener("click", (event) => {
+        const trigger = event.target instanceof Element ? event.target.closest(".capture-trigger") : null;
+        if (!trigger) return;
+        const idx = Number(trigger.getAttribute("data-capture-index") || "0");
+        showCapture(Number.isFinite(idx) ? idx : 0);
+        if (!lightbox.open) lightbox.showModal();
+      });
+
+      if (lbPrev) lbPrev.addEventListener("click", () => showCapture(currentCaptureIdx - 1));
+      if (lbNext) lbNext.addEventListener("click", () => showCapture(currentCaptureIdx + 1));
+      if (lbZoom) lbZoom.addEventListener("click", () => setZoom(!lbStage.classList.contains("zoomed")));
+      if (lbImg) lbImg.addEventListener("click", () => setZoom(!lbStage.classList.contains("zoomed")));
+      if (lbClose) lbClose.addEventListener("click", () => lightbox.close());
+
+      lightbox.addEventListener("keydown", (event) => {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          showCapture(currentCaptureIdx - 1);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          showCapture(currentCaptureIdx + 1);
+        }
+      });
+
+      // Fallback for browsers without <dialog closedby="any"> support (e.g. Safari)
+      if (!("closedBy" in HTMLDialogElement.prototype)) {
+        lightbox.addEventListener("click", (event) => {
+          if (event.target !== lightbox) return;
+          const rect = lightbox.getBoundingClientRect();
+          const inside =
+            rect.top <= event.clientY &&
+            event.clientY <= rect.top + rect.height &&
+            rect.left <= event.clientX &&
+            event.clientX <= rect.left + rect.width;
+          if (!inside) lightbox.close();
+        });
+      }
     }
   </script>
 </body>
@@ -593,6 +1534,10 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
         const html = renderTriageHtml(
           currentBundle,
           options.replay,
+          options.notes,
+          options.notesWarning,
+          options.bundleDisplayPath ?? options.bundlePath,
+          options.ingestedBundleSha256,
           new Set(captureMap.keys()),
           token,
           nonce,
@@ -693,11 +1638,21 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
             decisionsUpdated += applied.updatedCount;
           }
           if (!res.destroyed && !res.writableEnded) {
+            const nextHandoff = computeHandoffCommand(
+              currentBundle,
+              options.bundleDisplayPath ?? options.bundlePath,
+              options.ingestedBundleSha256,
+            );
+            const nextGrade = gradeEvidenceBundle(currentBundle, currentBundle.change.head_sha);
             res.writeHead(200, { "content-type": "application/json" }).end(
               JSON.stringify({
                 ok: true,
                 updatedCount: applied.updatedCount,
                 bundleSha256: currentBundle.integrity.bundle_sha256,
+                handoffCmd: nextHandoff?.cmd ?? null,
+                ingested: nextHandoff?.ingested ?? false,
+                verdict: humanVerdict(currentBundle),
+                claim: nextGrade.claim,
               }),
             );
           }
@@ -705,7 +1660,10 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
         mutationChain = mutationChain.then(runMutation).catch((e) => {
           if (!res.destroyed && !res.writableEnded) {
             const msg = e instanceof Error ? e.message : String(e);
-            res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: msg }));
+            const findingId = e instanceof TriageDecisionValidationError ? e.findingId : undefined;
+            res.writeHead(400, { "content-type": "application/json" }).end(
+              JSON.stringify({ error: msg, ...(findingId !== undefined ? { findingId } : {}) }),
+            );
           }
         });
         return;

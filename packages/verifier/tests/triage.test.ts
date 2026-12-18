@@ -13,7 +13,12 @@ import {
   type VerificationEvidenceBundle,
 } from "@fieldstation/core";
 
-import { REPLAY_MANIFEST_SCHEMA, startTriageServer, type ReplayManifest } from "../src/index.ts";
+import {
+  REPLAY_MANIFEST_SCHEMA,
+  buildRunNotes,
+  startTriageServer,
+  type ReplayManifest,
+} from "../src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "fieldstation-triage-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -246,6 +251,206 @@ describe("ephemeral localhost human triage server (triage-server.ts)", () => {
       assert.equal(grade.sufficiency, "unknown");
     } finally {
       await handle.close();
+    }
+  });
+
+  test("renders verified plain-English notes, limits, and linked thumbnails, and falls back on tampered hash", async () => {
+    const runDir = join(dir, "run-triage-notes");
+    mkdirSync(join(runDir, "captures"), { recursive: true });
+    const cleanBytes = "clean-thumb-png";
+    const cleanHash = sha256(cleanBytes);
+    const cleanPath = join(runDir, "captures", "01-thumb.png");
+    writeFileSync(cleanPath, cleanBytes);
+
+    const bundle = sealEvidenceBundle(
+      {
+        schema: EVIDENCE_BUNDLE_SCHEMA,
+        exported_at: "2026-12-18T10:00:00Z",
+        change: {
+          host: "github.com",
+          repo: "acme/shop",
+          pr: 14,
+          head_sha: HEAD_SHA,
+          checked_sha: HEAD_SHA,
+          build_state: "known",
+          pr_head_served: true,
+        },
+        run: {
+          id: "run-triage-notes",
+          kind: "review",
+          follows: null,
+          started_at: "2026-12-18T09:58:00Z",
+          ended_at: "2026-12-18T10:00:00Z",
+          end: "completed",
+          change_verified: false,
+        },
+        execution: {
+          executor_kind: "claude-code",
+          model: "claude-sonnet-4-6",
+          confinement: "agent-settings",
+          guarantees: {
+            confined: false,
+            fenced: true,
+            captures_by_fieldstation: 1,
+            passwords_hidden_count: 1,
+            own_agent: false,
+          },
+          initiated_by: { actor_id: "act-123456789abc", github_login_hash: null, is_pr_author: null },
+        },
+        risk_and_scope: { depth: "standard", tier: "standard", matched_areas: [], skipped_reason: null },
+        checks: [],
+        limits: [{ id: "lim-mfa", summary_hash: sha256("Admin refund flow blocked by MFA") }],
+        findings: [
+          {
+            id: "fnd-1",
+            title_hash: sha256("Discount total drops below zero"),
+            check_id: null,
+            basis: "seen",
+            withdrawn_by_agent: false,
+            evidence_hashes: [cleanHash],
+            retests: [],
+            human_decision: null,
+          },
+        ],
+        human_post: null,
+      },
+      sha256,
+      true,
+    );
+    const bundlePath = join(runDir, "bundle.json");
+    writeFileSync(bundlePath, JSON.stringify(bundle, null, 2));
+
+    const validNotes = buildRunNotes({
+      runId: "run-triage-notes",
+      checks: [],
+      limits: [{ id: "lim-mfa", summary: "Admin refund flow blocked by MFA" }],
+      findings: [
+        {
+          id: "fnd-1",
+          title: "Discount total drops below zero",
+          summary: "Applying SAVE50 twice rendered -$10.00 in the checkout summary.",
+          check_id: null,
+          evidence_hashes: [cleanHash],
+        },
+      ],
+    });
+
+    const handle = await startTriageServer({
+      runDir,
+      bundlePath,
+      bundleDisplayPath: ".fieldstation/runs/run-triage-notes/bundle.json",
+      ingestedBundleSha256: bundle.integrity.bundle_sha256,
+      bundle,
+      replay: null,
+      notes: validNotes,
+      captures: [{ sha256: cleanHash, filePath: cleanPath, mediaType: "image/png" }],
+      actorId: "act-reviewer01",
+    });
+    try {
+      const html = await (await fetch(handle.url)).text();
+      // Inline <script> must be syntactically valid JS and include the Safari closedBy fallback
+      const scriptMatch = /<script nonce="[0-9a-f]+">([\s\S]*?)<\/script>/.exec(html);
+      assert.ok(scriptMatch !== null, "expected nonce-protected inline script");
+      assert.doesNotThrow(() => new Function(scriptMatch[1]!));
+      assert.match(scriptMatch[1]!, /"closedBy" in HTMLDialogElement\.prototype/);
+      // Plain-English notes, limits, linked lightbox thumbnails, and modern dialog/dark-mode markup
+      assert.match(html, /Discount total drops below zero/);
+      assert.match(html, /Applying SAVE50 twice rendered -\$10\.00/);
+      assert.match(html, /Admin refund flow blocked by MFA/);
+      assert.match(html, /class="finding-thumbs"/);
+      assert.match(html, new RegExp(`/captures/${cleanHash}`));
+      assert.match(html, /<meta name="color-scheme" content="light dark">/);
+      assert.match(html, /<dialog id="lightbox" class="lightbox" closedby="any"/);
+      assert.match(html, /overscroll-behavior:\s*contain/);
+      assert.match(html, /id="copy-cmd-btn"/);
+      // Conditional dismissal note is hidden by default when finding is undecided
+      assert.match(html, /<div class="dismissal-wrap" hidden>/);
+
+      // Default visible screen (outside <details> and <script>) has zero raw ledger jargon
+      const visibleHtml = html
+        .replace(/<details[\s\S]*?<\/details>/g, "")
+        .replace(/<script[\s\S]*?<\/script>/g, "")
+        .replace(/<style[\s\S]*?<\/style>/g, "");
+      assert.equal(visibleHtml.includes("Claim:"), false);
+      assert.equal(visibleHtml.includes("Provenance:"), false);
+      assert.equal(visibleHtml.includes("Sufficiency:"), false);
+      assert.equal(visibleHtml.includes("title_hash"), false);
+      assert.equal(visibleHtml.includes(">Validity<"), false);
+      // Audit metadata remains inside <details>
+      assert.match(html, /<details class="audit-details">[\s\S]*Claim:[\s\S]*Provenance:[\s\S]*Sufficiency:[\s\S]*<\/details>/);
+
+      // Already ingested bundle renders plain `fst publish` without chained `fst collect`
+      assert.match(
+        html,
+        /<pre id="handoff-cmd" class="cmd">fst publish acme\/shop#14 --run-by person --confirm --run run-triage-notes<\/pre>/,
+      );
+
+      // Saving a new decision re-seals the bundle so `/api/decision` switches handoffCmd to chained `fst collect && fst publish`
+      const saveRes = await fetch(`${handle.origin}/api/decision`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({
+          decisions: [
+            { findingId: "fnd-1", validity: "dismissed", severity: null, plan: null, dismissalReason: "Expected rounding" },
+          ],
+        }),
+      });
+      assert.equal(saveRes.status, 200);
+      const savePayload = (await saveRes.json()) as {
+        ok: boolean;
+        ingested: boolean;
+        handoffCmd: string;
+        verdict: { badge: string };
+      };
+      assert.equal(savePayload.ok, true);
+      assert.equal(savePayload.ingested, false);
+      assert.equal(
+        savePayload.handoffCmd,
+        "fst collect acme/shop#14 --bundle .fieldstation/runs/run-triage-notes/bundle.json && fst publish acme/shop#14 --run-by person --confirm --run run-triage-notes",
+      );
+
+      // After saving dismissed, reloading page shows the dismissal note input unhidden
+      const reloadedHtml = await (await fetch(handle.url)).text();
+      assert.match(reloadedHtml, /<div class="dismissal-wrap">/);
+      assert.match(reloadedHtml, /value="Expected rounding"/);
+
+      // Validation error includes findingId for inline per-finding error rendering
+      const badRes = await fetch(`${handle.origin}/api/decision`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({
+          decisions: [
+            { findingId: "fnd-1", validity: "dismissed", severity: null, plan: "fix", dismissalReason: null },
+          ],
+        }),
+      });
+      assert.equal(badRes.status, 400);
+      const badPayload = (await badRes.json()) as { error: string; findingId?: string };
+      assert.equal(badPayload.findingId, "fnd-1");
+    } finally {
+      await handle.close();
+    }
+
+    // Tampered notes must never render untrusted title text
+    const tamperedNotes = {
+      ...validNotes,
+      findings: [{ ...validNotes.findings[0]!, title: "Spoofed benign title" }],
+    };
+    const tamperedHandle = await startTriageServer({
+      runDir,
+      bundlePath,
+      bundle,
+      replay: null,
+      notes: tamperedNotes,
+      captures: [{ sha256: cleanHash, filePath: cleanPath, mediaType: "image/png" }],
+      actorId: "act-reviewer01",
+    });
+    try {
+      const html = await (await fetch(tamperedHandle.url)).text();
+      assert.equal(html.includes("Spoofed benign title"), false);
+      assert.match(html, /note hash mismatch/);
+    } finally {
+      await tamperedHandle.close();
     }
   });
 });

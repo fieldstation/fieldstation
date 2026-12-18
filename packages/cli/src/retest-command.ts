@@ -46,12 +46,15 @@ import {
   createSecretStore,
   loadAccessFromKeyring,
   normalizeOrigin,
+  readOptionalRunNotes,
   replayManifestOrigins,
   runDeterministicRetest,
   validateReplayManifest,
+  writeRunNotesAtomic,
   type AccessSettings,
   type CdpTransport,
   type ReplayManifest,
+  type RunNotesManifest,
   type SecretStore,
 } from "@fieldstation/verifier";
 
@@ -275,6 +278,7 @@ export async function runRetestCommand(
 
   let priorRun: ReturnType<typeof readLocalRun>;
   let priorReplay: ReplayManifest;
+  let priorNotes: RunNotesManifest | null = null;
   try {
     priorRun = readLocalRun(tenantRoot, args.priorRunId);
     priorReplay = readPriorReplaySafe(priorRun.runDir);
@@ -283,6 +287,7 @@ export async function runRetestCommand(
         `Replay manifest run_id (${priorReplay.run_id}) does not match prior bundle run.id (${priorRun.bundle.run.id})`,
       );
     }
+    priorNotes = readOptionalRunNotes(priorRun.runDir).notes;
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
@@ -429,6 +434,7 @@ export async function runRetestCommand(
       newRunId,
       priorBundle: priorRun.bundle,
       priorReplay,
+      priorNotes,
       transport,
       targetUrlOverride: args.targetUrl,
       expectedHeadSha,
@@ -471,6 +477,12 @@ export async function runRetestCommand(
   const replayPath = join(runDir, "replay.json");
   const bundlePath = join(runDir, "bundle.json");
   writeFileSync(replayPath, `${replayJson}\n`, { mode: 0o600 });
+  try {
+    writeRunNotesAtomic(runDir, result.notes);
+  } catch (e) {
+    rmSync(runDir, { recursive: true, force: true });
+    return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+  }
   writeFileSync(bundlePath, `${bundleJson}\n`, { mode: 0o600 });
 
   // 6. Optional ledger ingestion (acquires exclusive tenant lock cleanly)

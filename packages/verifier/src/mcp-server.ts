@@ -29,6 +29,7 @@ import {
 } from "@fieldstation/core";
 
 import type { BrowserDriver } from "./harness/browser-harness.ts";
+import { buildRunNotes, sanitizeNoteText, type RunNotesManifest } from "./run-notes.ts";
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_SERVER_NAME = "fieldstation";
@@ -262,6 +263,26 @@ export class FieldstationMcpServer {
 
   findings(): readonly RecordedFinding[] {
     return [...this.#findings.values()];
+  }
+
+  /**
+   * Builds a strictly local-only redacted `fieldstation-notes/1` sidecar whose
+   * plain-English titles/texts/summaries match the hashes sealed in `bundle.json`.
+   */
+  buildNotes(): RunNotesManifest {
+    return buildRunNotes({
+      runId: this.#driver.runId,
+      checks: this.checks().map((c) => ({ id: c.id, text: c.text, reason: c.reason })),
+      limits: this.limits().map((l) => ({ id: l.id, summary: l.summary })),
+      findings: this.findings().map((f) => ({
+        id: f.id,
+        title: f.title,
+        summary: f.summary,
+        check_id: f.check_id,
+        evidence_hashes: f.evidence_hashes,
+      })),
+      redactText: this.#driver.redactText ? (t) => this.#driver.redactText!(t) : undefined,
+    });
   }
 
   /** Handles one MCP JSON-RPC 2.0 request. Returns `null` for notifications (no `id`). */
@@ -549,15 +570,19 @@ export class FieldstationMcpServer {
       );
     }
 
+    const redactText = this.#driver.redactText ? (t: string) => this.#driver.redactText!(t) : undefined;
+    const cleanText = sanitizeNoteText(text, { redactText, maxChars: 300 });
+    const cleanReason = sanitizeNoteText(reason, { redactText, maxChars: 2_000 });
+
     this.#checks.set(id, {
       id,
-      text,
-      text_hash: sha256Hex(text),
+      text: cleanText,
+      text_hash: sha256Hex(cleanText),
       source: source as RecordedCheck["source"],
       outcome: outcome as BundleCheckOutcome,
       basis: basis as BundleEvidenceBasis,
       evidence_hashes: evidenceHashes,
-      reason,
+      reason: cleanReason,
     });
     return { recorded: true, id };
   }
@@ -565,7 +590,9 @@ export class FieldstationMcpServer {
   #recordLimit(args: Record<string, unknown>): { readonly recorded: true; readonly id: string } {
     const id = requireSafeId(args.id, "id");
     const summary = requireString(args.summary, "summary");
-    this.#limits.set(id, { id, summary, summary_hash: sha256Hex(summary) });
+    const redactText = this.#driver.redactText ? (t: string) => this.#driver.redactText!(t) : undefined;
+    const cleanSummary = sanitizeNoteText(summary, { redactText, maxChars: 2_000 });
+    this.#limits.set(id, { id, summary: cleanSummary, summary_hash: sha256Hex(cleanSummary) });
     return { recorded: true, id };
   }
 
@@ -582,15 +609,18 @@ export class FieldstationMcpServer {
         ? requireSafeId(args.check_id, "check_id")
         : null;
     const evidenceHashes = this.#validateEvidenceHashes(args.evidence_hashes);
+    const redactText = this.#driver.redactText ? (t: string) => this.#driver.redactText!(t) : undefined;
+    const cleanTitle = sanitizeNoteText(title, { redactText, maxChars: 300 });
+    const cleanSummary = sanitizeNoteText(summary, { redactText, maxChars: 2_000 });
 
     this.#findings.set(id, {
       id,
-      title,
-      title_hash: sha256Hex(title),
+      title: cleanTitle,
+      title_hash: sha256Hex(cleanTitle),
       check_id: checkId,
       basis: basis as BundleEvidenceBasis,
       evidence_hashes: evidenceHashes,
-      summary,
+      summary: cleanSummary,
     });
     return { recorded: true, id };
   }
