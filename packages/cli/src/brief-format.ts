@@ -34,6 +34,7 @@ import { sanitizeGitHubMentions, type OutputTier } from "./output.ts";
 export const AGENT_BRIEF_SCHEMA = "fieldstation-brief/1" as const;
 
 export const DEFAULT_AGENT_BOUNDS = {
+  maxAttention: 50,
   maxChecks: 50,
   maxObligations: 50,
   maxNotKnown: 50,
@@ -42,6 +43,7 @@ export const DEFAULT_AGENT_BOUNDS = {
 } as const;
 
 export interface AgentBounds {
+  readonly maxAttention?: number;
   readonly maxChecks?: number;
   readonly maxObligations?: number;
   readonly maxNotKnown?: number;
@@ -83,6 +85,7 @@ export interface AgentStaleApproval {
 }
 
 export interface AgentTruncated {
+  readonly attention?: number;
   readonly checks?: number;
   readonly obligations?: number;
   readonly notKnown?: number;
@@ -136,10 +139,38 @@ export interface FormattedOutput {
   readonly text: string;
 }
 
+const MAX_DETAILS_TIMELINE = 25;
+const MAX_DETAILS_UNKNOWN = 25;
+const MAX_DETAILS_REVISIONS = 20;
+const MAX_DETAILS_EXTRA_FLAGS = 10;
+
 const typed = (ledger: Ledger) => ledger.entries as unknown as readonly TypedEntry[];
 const isMerged = (ledger: Ledger) => typed(ledger).some((e) => e.kind === "merge");
 const shortSha = (sha: string) => sha.slice(0, 7);
-const code = (s: string) => (s.includes("`") ? `\`\` ${s} \`\`` : `\`${s}\``);
+
+/**
+ * Safely wraps arbitrary untrusted text in a CommonMark inline code span:
+ * folds newlines/control chars into spaces and picks a backtick fence strictly
+ * longer than any consecutive backtick run in `raw`, preventing code-span
+ * breakout and HTML comment injection (`<!--`).
+ */
+function code(raw: string): string {
+  // eslint-disable-next-line no-control-regex
+  const s = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ");
+  let maxRun = 0;
+  let run = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "`") {
+      run++;
+      if (run > maxRun) maxRun = run;
+    } else {
+      run = 0;
+    }
+  }
+  const fence = "`".repeat(maxRun + 1);
+  const pad = s.startsWith("`") || s.endsWith("`") || (s.startsWith(" ") && s.endsWith(" ") && s.trim() !== "") ? " " : "";
+  return `${fence}${pad}${s}${pad}${fence}`;
+}
 
 type EvidenceRanOn =
   | { readonly basis: "platform-reported" | "poster-stated"; readonly sha: string }
@@ -380,20 +411,26 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
     for (const g of list) allGaps.set(g.request, g.result);
   }
 
-  const attention: AgentAttention[] = [
+  const allAttention: AgentAttention[] = [
     ...report.flags.map((f): AgentAttention => ({ id: f.id, state: f.state, review: f.review })),
     ...(allGaps.size > 0 ? [{ id: "unread-sources", count: allGaps.size }] : []),
     ...(landed?.relation === "differs-established" ? [{ id: "landed-differs", state: "raised" as const }] : []),
   ];
+  const cappedAttention = cap(allAttention, bounds.maxAttention);
 
-  // Checks on mergedHead
+  // Checks on mergedHead, grouped by check identity (suite+name for check runs, context for statuses, else id)
   const evFacts = report.answers.evidenceAtApproval.status === "stated" ? report.answers.evidenceAtApproval.facts : null;
   const checkMap = new Map<string, { name: string; source: string; latest: CheckOutcome; failed: boolean; attempts: number }>();
   if (evFacts !== null && head !== null) {
     for (const ev of evFacts.evidence) {
       const evSha = ranOnSha(ev.ranOn);
       if (evSha === null || evSha !== head) continue;
-      const key = `${ev.run.source}\0${ev.name}`;
+      const key =
+        ev.run.source === "actions" || ev.run.source === "app-check-run"
+          ? `${ev.run.source}\0${ev.run.suite ?? ev.id}\0${ev.name}`
+          : ev.run.source === "status"
+            ? `status\0${ev.run.context}`
+            : `none\0${ev.id}`;
       const outcome: CheckOutcome = ev.run.source === "status" && ev.run.state === "pending" ? "pending" : ev.outcome;
       const prev = checkMap.get(key);
       if (prev === undefined) {
@@ -453,12 +490,19 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
 
   const approvals = report.answers.approvals.status === "stated" ? report.answers.approvals.facts.approvals : [];
   const staleApprovals: AgentStaleApproval[] = approvals
-    .filter((a) => !a.stands || (head !== null && a.revision !== head))
+    .filter((a) => !a.stands || (head !== null && a.revision !== head) || !a.commitPresence.established)
     .map((a) => ({
       review: a.review,
       commit: a.revision,
       stands: a.stands,
-      forHead: head === null ? ("unknown" as const) : a.revision === head && a.stands ? ("yes" as const) : ("no" as const),
+      forHead:
+        head === null
+          ? ("unknown" as const)
+          : !a.stands || a.revision !== head
+            ? ("no" as const)
+            : a.commitPresence.established
+              ? ("yes" as const)
+              : ("unknown" as const),
     }))
     .sort((a, b) => a.review.localeCompare(b.review));
   const cappedStaleApprovals = cap(staleApprovals, bounds.maxStaleApprovals);
@@ -482,6 +526,7 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
   const cappedSuperseded = cap(supersededCommits, bounds.maxSupersededCommits);
 
   const truncated: Record<string, number> = {};
+  if (cappedAttention.omitted > 0) truncated.attention = cappedAttention.omitted;
   if (cappedChecks.omitted > 0) truncated.checks = cappedChecks.omitted;
   if (cappedObligations.omitted > 0) truncated.obligations = cappedObligations.omitted;
   if (cappedNotKnown.omitted > 0) truncated.notKnown = cappedNotKnown.omitted;
@@ -495,7 +540,7 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
     head,
     landed,
     ledgerHead: report.ledgerHead,
-    attention,
+    attention: cappedAttention.items,
     ci: {
       status: evFacts !== null && head !== null ? "stated" : "unknown",
       ...ciTally,
@@ -525,6 +570,7 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
 /** Builds the compact, bounded, deterministic agent JSON brief (`--json`). */
 export function buildAgentBrief(ledger: Ledger & { readonly errors?: readonly LedgerError[] }, bounds?: AgentBounds): AgentBrief {
   const effective: Required<AgentBounds> = {
+    maxAttention: bounds?.maxAttention ?? DEFAULT_AGENT_BOUNDS.maxAttention,
     maxChecks: bounds?.maxChecks ?? DEFAULT_AGENT_BOUNDS.maxChecks,
     maxObligations: bounds?.maxObligations ?? DEFAULT_AGENT_BOUNDS.maxObligations,
     maxNotKnown: bounds?.maxNotKnown ?? DEFAULT_AGENT_BOUNDS.maxNotKnown,
@@ -619,10 +665,12 @@ function renderHumanOpenBrief(report: HandoffReport, brief: HandoffBrief, names:
 
   const approvals = report.answers.approvals.status === "stated" ? report.answers.approvals.facts.approvals : [];
   const standingForHead = approvals.filter((a) => a.forHead.value === "yes");
-  const staleApprovals = approvals.filter((a) => a.forHead.value === "no");
+  const staleOnEarlier = approvals.filter((a) => a.forHead.value === "no" && brief.head !== null && a.revision !== brief.head);
+  const withdrawnOnHead = approvals.filter((a) => a.forHead.value === "no" && (brief.head === null || a.revision === brief.head));
   const unknownApprovals = approvals.filter((a) => a.forHead.value === "unknown");
   const approvalParts = [`${standingForHead.length} standing for ${headShort}`];
-  if (staleApprovals.length > 0) approvalParts.push(`${staleApprovals.length} stale on earlier commit(s)`);
+  if (staleOnEarlier.length > 0) approvalParts.push(`${staleOnEarlier.length} stale on earlier commit(s)`);
+  if (withdrawnOnHead.length > 0) approvalParts.push(`${withdrawnOnHead.length} withdrawn on ${headShort}`);
   if (unknownApprovals.length > 0) approvalParts.push(`${unknownApprovals.length} commit timing unknown`);
   out.push(`- **Approvals:** ${approvalParts.join(" · ")}`);
 
@@ -650,7 +698,11 @@ function renderHumanOpenBrief(report: HandoffReport, brief: HandoffBrief, names:
   if (brief.timeline.events.length > 0) {
     out.push("");
     out.push("### Timeline (GitHub clock)");
-    for (const e of brief.timeline.events) {
+    const cappedEvents = brief.timeline.events.slice(-MAX_DETAILS_TIMELINE);
+    if (brief.timeline.events.length > cappedEvents.length) {
+      out.push(`- …${brief.timeline.events.length - cappedEvents.length} earlier event(s) omitted (run \`--full\` for complete timeline).`);
+    }
+    for (const e of cappedEvents) {
       if (e.kind === "commit") {
         out.push(`- ${formatSourceTime(e.firstSeen.at)} · commit ${code(shortSha(e.sha))} (${summarizeCiLine(e.checks)})`);
       } else {
@@ -663,9 +715,13 @@ function renderHumanOpenBrief(report: HandoffReport, brief: HandoffBrief, names:
   if (brief.notKnown.length > 0) {
     out.push("");
     out.push("### Not known");
-    for (const n of brief.notKnown) {
+    const cappedUnknown = brief.notKnown.slice(0, MAX_DETAILS_UNKNOWN);
+    for (const n of cappedUnknown) {
       const compact = compactNotKnown(n);
       out.push(`- ${code(compact.kind)}: ${compact.detail}`);
+    }
+    if (brief.notKnown.length > cappedUnknown.length) {
+      out.push(`- …and ${brief.notKnown.length - cappedUnknown.length} more unknown(s) (run \`--full\`).`);
     }
   }
   if (logLine !== null) {
@@ -698,7 +754,7 @@ function renderHumanMergedBrief(report: AuditorReport, names: BriefNames): strin
   } else {
     const visible = report.flags.slice(0, 6);
     for (const f of visible) {
-      out.push(`- **${code(f.id)}** (${f.state}): ${f.why.replace(/\s*\n\s*/g, " ")}`);
+      out.push(`- **${code(f.id)}** (${f.state}): ${f.why.replace(/\s+/g, " ").trim()}`);
     }
     if (report.flags.length > visible.length) {
       out.push(`- …and ${report.flags.length - visible.length} more flag(s) in Details below.`);
@@ -709,15 +765,14 @@ function renderHumanMergedBrief(report: AuditorReport, names: BriefNames): strin
   if (changed !== null) {
     out.push(`- **Merged by:** ${formatActor(changed.mergedBy, names)} · ${formatSourceTime(changed.mergedAt)}`);
   }
-  const evFacts = report.answers.evidenceAtApproval.status === "stated" ? report.answers.evidenceAtApproval.facts : null;
-  const headEvidence =
-    evFacts === null || changed === null
-      ? []
-      : evFacts.evidence.filter((e) => ranOnSha(e.ranOn) === changed.mergedHead);
-  const evPassed = headEvidence.filter((e) => e.outcome === "success").length;
-  const evFailed = headEvidence.filter((e) => e.outcome === "failure").length;
+  // Collapse check attempts to latest result per check (matching open brief & agent JSON).
+  const mergedBrief = buildMergedAgentBrief(report, DEFAULT_AGENT_BOUNDS);
   out.push(
-    `- **Checks (${headShort}):** ${headEvidence.length === 0 ? "None recorded" : `${evPassed}/${headEvidence.length} passed${evFailed > 0 ? ` · ${evFailed} failed` : ""}`}`,
+    `- **Checks (${headShort}):** ${
+      mergedBrief.ci.total === 0
+        ? "None recorded"
+        : `${mergedBrief.ci.passed}/${mergedBrief.ci.total} passed${mergedBrief.ci.failed > 0 ? ` · ${mergedBrief.ci.failed} failed` : ""}${mergedBrief.ci.pending > 0 ? ` · ${mergedBrief.ci.pending} pending` : ""}`
+    }`,
   );
   const approvals = report.answers.approvals.status === "stated" ? report.answers.approvals.facts.approvals : [];
   const standing = approvals.filter((a) => a.stands);
@@ -732,15 +787,21 @@ function renderHumanMergedBrief(report: AuditorReport, names: BriefNames): strin
   if (changed !== null) {
     out.push(`- **Merged head SHA:** ${code(changed.mergedHead)}`);
     out.push(`- **Landed commit SHA:** ${code(changed.landed.sha)} (method: ${code(changed.landed.method)}, relation: ${code(changed.landed.relation)})`);
-    out.push(`- **Revisions recorded:** ${changed.revisions.map((r) => code(shortSha(r.sha))).join(", ")}`);
+    const cappedRevs = changed.revisions.slice(-MAX_DETAILS_REVISIONS);
+    const revSuffix = changed.revisions.length > cappedRevs.length ? ` (+${changed.revisions.length - cappedRevs.length} earlier)` : "";
+    out.push(`- **Revisions recorded:** ${cappedRevs.map((r) => code(shortSha(r.sha))).join(", ")}${revSuffix}`);
   }
   out.push(`- **Ledger head:** seq ${report.ledgerHead.seq} (${code(report.ledgerHead.hash)})`);
   out.push(`- **Notices:** ${report.notices.map((n) => code(n.id)).join(", ") || "none"}`);
   if (report.flags.length > 6) {
     out.push("");
     out.push("### Additional flags");
-    for (const f of report.flags.slice(6)) {
-      out.push(`- **${code(f.id)}** (${f.state}): ${f.why.replace(/\s*\n\s*/g, " ")}`);
+    const extraFlags = report.flags.slice(6, 6 + MAX_DETAILS_EXTRA_FLAGS);
+    for (const f of extraFlags) {
+      out.push(`- **${code(f.id)}** (${f.state}): ${f.why.replace(/\s+/g, " ").trim()}`);
+    }
+    if (report.flags.length > 6 + MAX_DETAILS_EXTRA_FLAGS) {
+      out.push(`- …and ${report.flags.length - 6 - MAX_DETAILS_EXTRA_FLAGS} more flag(s) (run \`--full\`).`);
     }
   }
   out.push("");
@@ -768,13 +829,13 @@ export function formatLedgerOutput(
 
   if (options.tier === "full") {
     if (merged) {
-      return { kind: "auditor", tier: "full", text: renderAuditorReport(auditorReport(ledger)) };
+      return { kind: "auditor", tier: "full", text: sanitizeGitHubMentions(renderAuditorReport(auditorReport(ledger))) };
     }
     const base = renderHandoffReport(handoffReport(ledger));
     return {
       kind: "handoff",
       tier: "full",
-      text: logLine === null ? base : `${base}\n${logLine}\n`,
+      text: sanitizeGitHubMentions(logLine === null ? base : `${base}\n${logLine}\n`),
     };
   }
 

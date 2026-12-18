@@ -245,4 +245,37 @@ describe('governed roster, erasure, and refusals', () => {
     assert.match(r.ledger.reason!, /cut or changed since/);
     assert.deepEqual(net.sent, []);
   });
+
+  test('adding a new policy to governance matches already-recorded changed-paths on the next collect', async () => {
+    const t = newTenant();
+    // First collect with no policies: records changed-paths (src/checkout.ts)
+    const r1 = await collect(CHANGE, t, undefined, 'tok', createDeps(createNetwork(buildRecording('open')).fetchFn, 0));
+    assert.equal(r1.ledger.outcome, 'created');
+    const before = readLedgerFile(ledgerPath(t, CHANGE)).entries as unknown as readonly TypedEntry[];
+    assert.equal(before.some((e) => e.kind === 'policy-match'), false);
+
+    // Second collect adds a policy matching src/checkout.ts
+    const govWithPolicy: Governance = {
+      ...noGovernedInputs,
+      version: 'with-checkout-policy',
+      policies: [
+        {
+          id: 'checkout-guard',
+          version: 'v1',
+          selector: { paths: ['src/checkout.ts'] },
+          text: 'Verify checkout edge cases',
+        },
+      ],
+    };
+    const r2 = await collect(CHANGE, t, govWithPolicy, 'tok', createDeps(createNetwork(buildRecording('open')).fetchFn, 100));
+    assert.equal(r2.ledger.outcome, 'appended');
+    assert.deepEqual(r2.problems, []);
+
+    const after = readLedgerFile(ledgerPath(t, CHANGE)).entries as unknown as readonly TypedEntry[];
+    const matches = after.filter((e): e is TypedEntry<'policy-match'> => e.kind === 'policy-match');
+    const obligations = after.filter((e): e is TypedEntry<'obligation'> => e.kind === 'obligation');
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0]!.policy.id, 'checkout-guard');
+    assert.equal(obligations.length, 1);
+  });
 });

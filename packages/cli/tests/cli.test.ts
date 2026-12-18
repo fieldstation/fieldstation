@@ -256,10 +256,14 @@ describe("output helpers", () => {
     assert.equal(parseOutputTier(["--full"]), "full");
   });
 
-  test("sanitizeGitHubMentions wraps @login and @app[bot] in backticks without mangling emails", () => {
+  test("sanitizeGitHubMentions wraps @login and @app[bot] in backticks without mangling emails or code spans", () => {
     assert.equal(
       sanitizeGitHubMentions("Posted by @zhongruige and @coderabbitai[bot] (contact user@example.com)"),
       "Posted by `zhongruige` and `coderabbitai[bot]` (contact user@example.com)",
+    );
+    assert.equal(
+      sanitizeGitHubMentions("Italic _@alice_ and adjacent `x`@victim and inline `keep @bob`"),
+      "Italic _`alice`_ and adjacent `x` `victim` and inline `keep @bob`",
     );
   });
 
@@ -390,6 +394,21 @@ describe("fst collect + fst brief end-to-end (C1 -> C2 staleness + squash merge)
     const tampered = await runCli(["brief", "acme/shop#1", "--tenant", tenantDir]);
     assert.equal(tampered.code, 1);
     assert.match(tampered.stderr, /cut or changed since/);
+  });
+
+  test("fst collect --json emits valid JSON when merged PR awaits merge diff", async () => {
+    const tenantDir = join(dir, "awaits-merge-tenant");
+    const responses = buildPrResponses("squash-merged");
+    responses.set(`${ROOT}/compare/${FIRST_PARENT_SHA}...${SQUASH_SHA}`, { status: 502, body: null });
+    const res = await runCli(
+      ["collect", "acme/shop#1", "--tenant", tenantDir, "--tenant-id", "acme", "--json"],
+      { ...makeRuntime(responses, "2026-12-17T12:15:00Z", 500), cwd: dir },
+    );
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout) as { schema: string; state: string; note: string };
+    assert.equal(parsed.schema, "fieldstation-brief/1");
+    assert.equal(parsed.state, "awaiting-merge");
+    assert.match(parsed.note, /^No report\./);
   });
 
   test("CI/brief CLI modules never import @fieldstation/verifier (AGENTS.md DAG)", () => {

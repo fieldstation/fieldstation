@@ -8,7 +8,7 @@ import type { ChangeId } from '@fieldstation/core';
 
 export type GhTokenReader = () => string;
 
-const SEGMENT = /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
+const SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const PR_REF = /^([^/\s]+)\/([^#\s]+)#([1-9]\d{0,14})$/;
 
 /**

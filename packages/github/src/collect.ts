@@ -14,7 +14,7 @@ import { appendToLedger, buildLedger, type ChangeId, type CollectedInput, type C
 import { actorDiffersUnrecorded, appendRunToLog, readCollectionLogFile, type LedgerOutcome, type RunRecord, type Source, type Unrecorded } from './collection-log.ts';
 import { mapResponses, requestsNeeded, resultOf, type ActorFor, type GitHubResponse } from './github-mapping.ts';
 import { sendGet, type Fetch } from './github-request.ts';
-import { lookupSource, resolveRoster, rosterLookups } from './governed-file.ts';
+import { lookupSource, noGovernedInputs, resolveRoster, rosterLookups } from './governed-file.ts';
 import { sha256Hex } from './hash.ts';
 import { namedActorsOnly, resolver, updatedMap, writeIdentityMap, type IdentityMap } from './identity-map.ts';
 import { appendEntriesToLedgerFile, readLedgerFile, writeNewLedgerFile } from './ledger-file.ts';
@@ -49,7 +49,15 @@ export type CollectResult = {
  * One collection run for `change`, with the tenant directory's lock already held.
  * Returns what the run did. Throws only when the run can't be logged at all.
  */
-export async function collect(change: ChangeId, tenant: TenantDir, governedInput: string | Governance | undefined, token: string, deps: CollectDeps, full = false): Promise<CollectResult> {
+export async function collect(
+  change: ChangeId,
+  tenant: TenantDir,
+  governedInput: string | Governance | undefined,
+  token: string,
+  deps: CollectDeps,
+  full = false,
+  skipReport = false,
+): Promise<CollectResult> {
   const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
   if (log.errors.length > 0) {
     throw new Error(`${tenant.collectionLog} reports ${log.errors.length} read error(s), the first at line ${log.errors[0]!.line} (${log.errors[0]!.kind}), so no run can be logged. Nothing was sent.`);
@@ -112,8 +120,21 @@ export async function collect(change: ChangeId, tenant: TenantDir, governedInput
   try {
     let input: CollectedInput = { change, tenant: { id: tenant.id, governed }, steps: [step] };
     if (read !== null) {
-      const changed = !pins(inForce(read.entries), governed);
-      if (changed) input = { ...input, steps: [{ kind: 'governance', id: `gov-${runId.slice('run-'.length)}`, at: start, governed }, step] };
+      const currentGov = inForce(read.entries);
+      const changed = !pins(currentGov, governed);
+      if (changed) {
+        const priorGoverned: Governance = {
+          ...noGovernedInputs,
+          version: currentGov.version,
+          approval: currentGov.approval,
+          policies: currentGov.policies,
+        };
+        input = {
+          change,
+          tenant: { id: tenant.id, governed: priorGoverned },
+          steps: [{ kind: 'governance', id: `gov-${runId.slice('run-'.length)}`, at: start, governed }, step],
+        };
+      }
       try {
         ({ input, actorDiffers } = newSteps(read.entries, input, sha256Hex));
       } catch (e) {
@@ -151,9 +172,16 @@ export async function collect(change: ChangeId, tenant: TenantDir, governedInput
   const logged = logRun(found.sources, [...found.unrecorded, ...actorDiffers.map(actorDiffersUnrecorded)], outcome, problems);
   const after = readLedgerFile(path);
   const done = { ledgerPath: path, runId, ledger: outcome, problems };
+  const latestLogLine = logged !== null ? logLine(logged) : null;
+  if (skipReport) {
+    if (awaitsMerge(after)) {
+      return { ...done, markdown: null, logLine: null, note: `No report. The latest run (${runId}) found the PR merged but couldn't read what the merge is built from.` };
+    }
+    return { ...done, markdown: null, logLine: latestLogLine, note: null };
+  }
   try {
     const rendered = renderReport(after, tenantView(tenant.identityMap, after, full, (p) => problems.push(p)));
-    return { ...done, markdown: rendered.markdown, logLine: rendered.kind === 'handoff' && logged !== null ? logLine(logged) : null, note: null };
+    return { ...done, markdown: rendered.markdown, logLine: rendered.kind === 'handoff' ? latestLogLine : null, note: null };
   } catch (e) {
     if (awaitsMerge(after)) return { ...done, markdown: null, logLine: null, note: `No report. ${message(e)}` };
     problems.push(`the ledger was written, but no report can be made from it: ${message(e)}`);

@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
 import {
   parseActionCommand,
   parseBriefCommand,
@@ -28,7 +31,7 @@ export const USAGE = [
   "  fst judge <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --value human-confirmed-in-scope|needs-review|insufficient --scope <text> --reason <text> [--evidence <id>]... [--covers-whole-criterion] [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst accept-risk <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --scope <text> --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst retract <owner>/<repo>#<pr> <item-id> --run-by person|agent --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
-  "  fst publish <owner>/<repo>#<pr> --run-by person --confirm [--tenant <dir>] [--artifact-name <name>] [--attach <file[#alt]>]... [--no-artifact] [--no-comment] [--no-status] [--json]",
+  "  fst publish <owner>/<repo>#<pr> (--run-by person --confirm | --ci) [--tenant <dir>] [--artifact-name <name>] [--attach <file[#alt]>]... [--no-artifact] [--no-comment] [--no-status] [--json]",
   "  fst verify <pr-or-url>                            Run local credential-blind behavioral verification",
   "  fst triage <run-id>                               Open ephemeral localhost review page for human-gated publish",
   "",
@@ -93,7 +96,17 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
   return { code: 1, stdout: "", stderr: `Unknown command: ${command}\n\n${USAGE}\n` };
 }
 
-if (import.meta.main) {
+function isMainEntry(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return pathToFileURL(realpathSync(entry)).href === import.meta.url;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
   const res = await runCli(process.argv.slice(2));
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);

@@ -74,6 +74,7 @@ export async function act(
   token: string,
   deps: CollectDeps,
   full = false,
+  skipReport = false,
 ): Promise<ActionResult> {
   const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
   if (log.errors.length > 0) {
@@ -147,9 +148,12 @@ export async function act(
   logAction(outcome, items, problems);
   const notes = collectNotes(done.found, runBy, typed(done.read), done.operator);
   const result = { ledgerPath: ledger.path, actionId, ledger: outcome, items, problems, notes };
+  const latestRun = log.entries.findLast((e): e is RunEntry => e.kind === 'run' && sameChange(e.change, change)) ?? null;
+  if (skipReport) {
+    return { ...result, markdown: null, logLine: logLine(latestRun) };
+  }
   try {
     const rendered = renderReport(after, tenantView(tenant.identityMap, after, full, (p) => problems.push(p)));
-    const latestRun = log.entries.findLast((e): e is RunEntry => e.kind === 'run' && sameChange(e.change, change)) ?? null;
     return { ...result, markdown: rendered.markdown, logLine: rendered.kind === 'handoff' ? logLine(latestRun) : null };
   } catch (e) {
     problems.push(`the action was recorded, but no report can be made from the ledger: ${message(e)}`);
@@ -168,9 +172,12 @@ export async function act(
 /** Operator-facing notes for recorded confirmations/authorizations that core will not count. */
 function collectNotes(found: readonly CollectedItem[], runBy: RunBy, entries: readonly TypedEntry[], operator: string): string[] {
   const notes: string[] = [];
-  const dependent = entries.some(
+  const latestParticipants = new Map<string, TypedEntry<'participant'>>();
+  for (const e of entries) {
+    if (e.kind === 'participant') latestParticipants.set(e.id, e);
+  }
+  const dependent = [...latestParticipants.values()].some(
     (e) =>
-      e.kind === 'participant' &&
       e.actor === operator &&
       (e.role === 'author' || (e.role === 'prompter' && e.knownBy === 'governed-source')),
   );

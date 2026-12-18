@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -9,6 +9,7 @@ import { handoffReport, type Governance, type TypedEntry } from '@fieldstation/c
 import {
   acceptRisk,
   act,
+  authorize,
   collect,
   compileConfigToGovernance,
   judge,
@@ -22,7 +23,7 @@ import {
   tokenUser,
   type TenantDir,
 } from '../src/index.ts';
-import { AUTHOR, buildRecording, CHANGE, createDeps, createNetwork, REVIEWER } from './fixtures.ts';
+import { AUTHOR, buildRecording, CHANGE, createDeps, createNetwork, REVIEWER, ROOT } from './fixtures.ts';
 
 const base = mkdtempSync(join(tmpdir(), 'fieldstation-act-'));
 after(() => rmSync(base, { recursive: true, force: true }));
@@ -257,5 +258,120 @@ describe('operator commands: link, judge, accept-risk, retract, split', () => {
     );
     assert.equal(agentSplit.ledger.outcome, 'refused');
     assert.match(agentSplit.ledger.reason!, /only a person splits/);
+
+    // Person split succeeds and produces pt-* split part IDs
+    const personSplit = await act(
+      split(obligationId, ['Part one', 'Part two']),
+      'person',
+      CHANGE,
+      tenant,
+      governanceWithRoster,
+      'tok',
+      createDeps(networkWithUser(REVIEWER).fetchFn, 400),
+    );
+    assert.equal(personSplit.ledger.outcome, 'appended');
+    const splitParts = personSplit.items.filter((i) => i.startsWith('pt-'));
+    assert.equal(splitParts.length, 2);
+
+    // Authorize under agent emits note; under person counts cleanly
+    const agentAuth = await act(
+      authorize(splitParts[0]!),
+      'agent',
+      CHANGE,
+      tenant,
+      governanceWithRoster,
+      'tok',
+      createDeps(networkWithUser(REVIEWER).fetchFn, 500),
+    );
+    assert.equal(agentAuth.ledger.outcome, 'appended');
+    assert.ok(agentAuth.notes.some((n) => /authorization counts only when --run-by person/i.test(n)));
+  });
+
+  test('does not leak untrusted secret/PII unknown IDs into collection-log.jsonl and enforces head/governance/token/coverage checks', async () => {
+    const { tenant, obligationId } = await setupPrWithPolicyObligation();
+
+    // Unknown target containing a secret & @-mention must NOT land in collection-log.jsonl
+    const secretId = 'ghp_1234567890abcdefghij1234567890-@alice';
+    const badRetract = await act(
+      retract(secretId, 'Removing stale entry'),
+      'person',
+      CHANGE,
+      tenant,
+      governanceWithRoster,
+      'tok',
+      createDeps(networkWithUser(REVIEWER).fetchFn, 100),
+    );
+    assert.equal(badRetract.ledger.outcome, 'refused');
+    const rawLog = readFileSync(tenant.collectionLog, 'utf8');
+    assert.equal(rawLog.includes('ghp_1234567890'), false);
+    assert.equal(rawLog.includes('@alice'), false);
+
+    // Stale live head refusal
+    const stalePr = createNetwork(buildRecording('open'), (req) => {
+      if (req === tokenUser) return { status: 200, body: REVIEWER };
+      if (req === `${ROOT}/pulls/${CHANGE.number}`) {
+        const basePr = buildRecording('open').get(req)!.body as Record<string, unknown>;
+        return { status: 200, body: { ...basePr, head: { sha: 'f'.repeat(40) } } };
+      }
+      return undefined;
+    });
+    const stale = await act(
+      link('cr-5001', obligationId),
+      'person',
+      CHANGE,
+      tenant,
+      governanceWithRoster,
+      'tok',
+      createDeps(stalePr.fetchFn, 200),
+    );
+    assert.equal(stale.ledger.outcome, 'refused');
+    assert.match(stale.ledger.reason!, /PR's head is/);
+
+    // Governance mismatch refusal
+    const govMismatch = await act(
+      link('cr-5001', obligationId),
+      'person',
+      CHANGE,
+      tenant,
+      { ...governanceWithRoster, version: 'other-gov' },
+      'tok',
+      createDeps(networkWithUser(REVIEWER).fetchFn, 300),
+    );
+    assert.equal(govMismatch.ledger.outcome, 'refused');
+    assert.match(govMismatch.ledger.reason!, /differ from the set in force/);
+
+    // Installation token (GET /user returns 403) refused
+    const noUser = createNetwork(buildRecording('open'), (req) => (req === tokenUser ? { status: 403, body: { message: 'Forbidden' } } : undefined));
+    const appTok = await act(
+      link('cr-5001', obligationId),
+      'person',
+      CHANGE,
+      tenant,
+      governanceWithRoster,
+      'tok',
+      createDeps(noUser.fetchFn, 400),
+    );
+    assert.equal(appTok.ledger.outcome, 'refused');
+    assert.match(appTok.ledger.reason!, /GET \/user/);
+
+    // coversWholeCriterion: false produces visible note and does not grant human-confirmed-in-scope
+    const partial = await act(
+      judge({
+        obligation: obligationId,
+        value: 'human-confirmed-in-scope',
+        scope: 'Checked happy path only',
+        reason: 'Partial verification',
+        evidence: [],
+        coversWholeCriterion: false,
+      }),
+      'person',
+      CHANGE,
+      tenant,
+      governanceWithRoster,
+      'tok',
+      createDeps(networkWithUser(REVIEWER).fetchFn, 500),
+    );
+    assert.equal(partial.ledger.outcome, 'appended');
+    assert.ok(partial.notes.some((n) => /--covers-whole-criterion/i.test(n)));
   });
 });

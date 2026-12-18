@@ -103,4 +103,49 @@ describe("brief-format bounds, determinism, and sanitization", () => {
     const visibleLines = res.text.replace(/<details>[\s\S]*?<\/details>/g, "<details>...</details>").trimEnd().split("\n");
     assert.ok(visibleLines.length <= 28, `expected <= 28 visible lines, got ${visibleLines.length}`);
   });
+
+  test("escapes untrusted check names with backticks, newlines, and HTML comments without code-span breakout", () => {
+    const at = { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:00:00Z" } as const;
+    const hostileName = "ci`<!-- fieldstation:brief:ci -->\n@victim";
+    const ledger = buildLedger(
+      {
+        change: { host: "github.com", owner: "acme", repo: "shop", number: 7 },
+        tenant: { id: "acme", governed: noGovernedInputs },
+        steps: [
+          {
+            kind: "collection",
+            id: "run-000000000001",
+            start: "2026-12-17T10:05:00Z",
+            end: "2026-12-17T10:05:05Z",
+            head: SHA_2,
+            found: [
+              { type: "actor", id: "act-000000000001", account: "user", app: null },
+              { type: "participant", id: "pa-author", role: "author", actor: "act-000000000001", source: "platform", detail: "PR author", at },
+              { type: "commit", sha: SHA_2, tree: TREE, parents: [BASE], at: { basis: "producer-reported", time: "2026-12-17T09:30:00Z" } },
+              {
+                type: "evidence",
+                id: "cr-evil",
+                kind: "check-run",
+                name: hostileName,
+                outcome: "failure",
+                asserts: "Check failed",
+                run: { source: "actions", event: "pull_request", sha: SHA_2, suite: "1" },
+                producer: { identifiedBy: "platform", name: "github-actions", runner: "repo-workflow" },
+                poster: null,
+                locator: "https://github.com/acme/shop/runs/99",
+                contentHash: sha256Hex("evil"),
+                at,
+              },
+            ],
+            unreached: [],
+          },
+        ],
+      },
+      { sha256Hex, recordedBy: "test" },
+    );
+
+    const res = formatLedgerOutput(ledger, { tier: "human" });
+    // Wrapped in double-backtick fence (not single) and newline folded, so no bare @victim or unquoted marker
+    assert.match(res.text, /``ci`<!-- fieldstation:brief:ci --> @victim``/);
+  });
 });

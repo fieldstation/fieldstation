@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import { validateCollectedInput, type Governance } from '@fieldstation/core';
 
 import { userLookup, type Source } from './collection-log.ts';
+import { containsPersonalData, containsSecret } from './config.ts';
 import { resultOf, type ActorFor, type GitHubResponse } from './github-mapping.ts';
 
 /** A GitHub login: letters, digits, and hyphens, up to 39, or an app's bot account (`name[bot]`). */
@@ -34,10 +35,33 @@ export function validateGovernedInputs(governed: unknown, label = 'governed inpu
   const checked = validateCollectedInput({ change: { host: 'github.com', owner: 'o', repo: 'r', number: 1 }, tenant: { id: 't', governed }, steps: [] });
   const problems = checked.ok ? [] : checked.problems.map((p) => p.replace(/^tenant\.governed\.?/, ''));
   // Core's problems already cover a roster that isn't well formed; only its string actors are checked as logins.
-  const roster = (governed as { roster?: unknown } | null)?.roster;
+  const obj = (typeof governed === 'object' && governed !== null && !Array.isArray(governed)) ? (governed as Record<string, unknown>) : null;
+  const roster = obj?.roster;
   for (const [i, r] of (Array.isArray(roster) ? roster : []).entries()) {
     const actor = (r as { actor?: unknown } | null)?.actor;
     if (typeof actor === 'string' && !loginPattern.test(actor)) problems.push(`roster[${i}].actor ${JSON.stringify(actor)} is not a GitHub login`);
+  }
+  // Scan non-roster text fields that reach immutable ledgers for secrets and @-mentions/emails.
+  if (obj !== null) {
+    if (typeof obj.version === 'string' && (containsSecret(obj.version) || containsPersonalData(obj.version))) {
+      problems.push('version: must not contain secrets, @-mentions, or emails');
+    }
+    if (Array.isArray(obj.policies)) {
+      obj.policies.forEach((p, i) => {
+        const text = (p as { text?: unknown } | null)?.text;
+        if (typeof text === 'string' && (containsSecret(text) || containsPersonalData(text))) {
+          problems.push(`policies[${i}].text: must not contain secrets, @-mentions, or emails`);
+        }
+      });
+    }
+    if (Array.isArray(obj.trustRules)) {
+      obj.trustRules.forEach((r, i) => {
+        const stmt = (r as { statement?: unknown } | null)?.statement;
+        if (typeof stmt === 'string' && (containsSecret(stmt) || containsPersonalData(stmt))) {
+          problems.push(`trustRules[${i}].statement: must not contain secrets, @-mentions, or emails`);
+        }
+      });
+    }
   }
   if (problems.length > 0) throw new Error(`${label} is not a governed file:\n${problems.join('\n')}`);
   return governed as Governance;

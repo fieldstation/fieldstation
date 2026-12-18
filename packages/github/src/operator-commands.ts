@@ -20,8 +20,8 @@ export function link(evidence: string, obligation: string): Command {
     name: 'link',
     freeText: [],
     record: ({ entries, operator, hex, at }) => {
-      if (!entries.some((e) => e.kind === 'evidence' && e.id === evidence)) throw new Stop(`no evidence ${evidence} is recorded`);
-      if (!entries.some((e) => e.kind === 'obligation' && e.id === obligation)) throw new Stop(`no obligation ${obligation} is recorded`);
+      if (!entries.some((e) => e.kind === 'evidence' && e.id === evidence)) throw new Stop('the named evidence is not recorded in the ledger', `no evidence ${evidence} is recorded`);
+      if (!entries.some((e) => e.kind === 'obligation' && e.id === obligation)) throw new Stop('the named obligation is not recorded in the ledger', `no obligation ${obligation} is recorded`);
       const already = entries.find(
         (e): e is TypedEntry<'link'> => e.kind === 'link' && e.subject.kind === 'evidence' && e.subject.evidence.id === evidence && e.subject.obligation.id === obligation && !retracted(entries, e.id),
       );
@@ -43,8 +43,8 @@ export function judge(j: Pick<SufficiencyItem, 'obligation' | 'value' | 'scope' 
     name: 'judge',
     freeText: [j.scope, j.reason],
     record: ({ entries, operator, hex, at, head, runBy }) => {
-      if (!entries.some((e) => e.kind === 'obligation' && e.id === j.obligation)) throw new Stop(`no obligation ${j.obligation} is recorded`);
-      for (const ev of j.evidence) if (!entries.some((e) => e.kind === 'evidence' && e.id === ev)) throw new Stop(`no evidence ${ev} is recorded`);
+      if (!entries.some((e) => e.kind === 'obligation' && e.id === j.obligation)) throw new Stop('the named obligation is not recorded in the ledger', `no obligation ${j.obligation} is recorded`);
+      for (const ev of j.evidence) if (!entries.some((e) => e.kind === 'evidence' && e.id === ev)) throw new Stop('the named evidence is not recorded in the ledger', `no evidence ${ev} is recorded`);
       const latest = entries.findLast(
         (e): e is TypedEntry<'sufficiency'> => e.kind === 'sufficiency' && e.actor === operator && e.obligation === j.obligation && e.revision === head && !retracted(entries, e.id),
       );
@@ -71,7 +71,7 @@ export function acceptRisk(r: { readonly obligation: string; readonly scope: str
     name: 'accept-risk',
     freeText: [r.scope, r.reason],
     record: ({ entries, operator, hex, at, runBy }) => {
-      if (!entries.some((e) => e.kind === 'obligation' && e.id === r.obligation)) throw new Stop(`no obligation ${r.obligation} is recorded`);
+      if (!entries.some((e) => e.kind === 'obligation' && e.id === r.obligation)) throw new Stop('the named obligation is not recorded in the ledger', `no obligation ${r.obligation} is recorded`);
       const latest = entries.findLast((e): e is TypedEntry<'risk-accepted'> => e.kind === 'risk-accepted' && e.actor === operator && e.obligation === r.obligation && !retracted(entries, e.id));
       if (latest !== undefined && declaredAs(latest, runBy) && latest.scope === r.scope && latest.reason === r.reason) {
         throw new Stop(`${latest.id} already records this acceptance of ${r.obligation}'s risk, so it would record nothing new`);
@@ -88,7 +88,7 @@ export function retract(target: string, reason: string): Command {
     freeText: [reason],
     record: ({ entries, operator, hex, at }) => {
       const item = entries.find((e) => 'id' in e && e.id === target);
-      if (item === undefined) throw new Stop(`no item ${target} is recorded`);
+      if (item === undefined) throw new Stop('the named item is not recorded in the ledger', `no item ${target} is recorded`);
       const takes =
         (item.kind === 'link' && item.subject.kind === 'evidence') ||
         item.kind === 'evidence' ||
@@ -109,7 +109,7 @@ export function retract(target: string, reason: string): Command {
 
 function inForce(entries: readonly TypedEntry[], id: string): TypedEntry<'obligation'> {
   const o = entries.find((e): e is TypedEntry<'obligation'> => e.kind === 'obligation' && e.id === id);
-  if (o === undefined) throw new Stop(`no obligation ${id} is recorded`);
+  if (o === undefined) throw new Stop('the named obligation is not recorded in the ledger', `no obligation ${id} is recorded`);
   const supersededBy = (of: string) => entries.find((e): e is TypedEntry<'obligation'> => e.kind === 'obligation' && e.supersedes?.id === of);
   const later = supersededBy(o.parent?.id ?? id);
   if (later !== undefined) throw new Stop(`${o.parent === null ? id : `${id}'s parent ${o.parent.id}`} is superseded by ${later.id}, so ${id} doesn't apply at the head`);

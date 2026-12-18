@@ -5,9 +5,11 @@ on:
     branches:
       - main
   pull_request:
+  pull_request_review:
+    types: [submitted, dismissed]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -16,10 +18,13 @@ permissions:
 jobs:
   check:
     name: Typecheck & Tests
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -38,17 +43,21 @@ jobs:
 
   fieldstation-brief:
     name: Fieldstation PR Referee & Brief
-    if: github.event_name == 'pull_request'
-    needs: check
+    if: github.event_name == 'pull_request' || github.event_name == 'pull_request_review'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
+      checks: read
       contents: read
+      issues: read
       pull-requests: write
       statuses: write
-      checks: read
     steps:
-      - name: Checkout repository
+      - name: Checkout trusted base branch
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

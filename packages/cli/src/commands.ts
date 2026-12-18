@@ -1,14 +1,16 @@
-// Implementation of `fst collect`, `fst brief`, and operator commands (`fst link`,
-// `fst judge`, `fst accept-risk`, `fst retract`) wired to `@fieldstation/github`
-// and `@fieldstation/core`. Never imports browser/verifier packages.
+// Implementation of `fst collect`, `fst brief`, `fst publish`, and operator commands
+// (`fst link`, `fst judge`, `fst accept-risk`, `fst retract`) wired to
+// `@fieldstation/github` and `@fieldstation/core`. Never imports browser/verifier packages.
 
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { runByValues, type BriefNames, type ChangeId, type Governance, type RunBy } from "@fieldstation/core";
 import {
   acceptRisk,
   act,
+  apiRoot,
+  apiVersion,
   briefNames,
   collect,
   compileConfigToGovernance,
@@ -36,11 +38,11 @@ import {
   retract,
   sameChange,
   sendGet,
-  tokenUser,
   utcNow,
   type ArtifactAttachment,
   type CollectDeps,
   type Command,
+  type CommentAuthorMatch,
   type GhExec,
   type LogError,
   type PublishFetch,
@@ -48,7 +50,7 @@ import {
   type RunEntry,
 } from "@fieldstation/github";
 
-import { formatLedgerOutput } from "./brief-format.ts";
+import { AGENT_BRIEF_SCHEMA, formatLedgerOutput } from "./brief-format.ts";
 import type { OutputTier } from "./output.ts";
 
 export interface CliResult {
@@ -133,7 +135,7 @@ function resolveGovernanceInput(
   cwd: string,
 ): string | Governance | undefined {
   const autoConfig =
-    configFlag === undefined && governedFlag === undefined && existsSync(join(cwd, DEFAULT_CONFIG_FILE))
+    configFlag === undefined && existsSync(join(cwd, DEFAULT_CONFIG_FILE))
       ? join(cwd, DEFAULT_CONFIG_FILE)
       : undefined;
   const configPath = configFlag ?? autoConfig;
@@ -265,7 +267,13 @@ export function parsePublishCommand(argv: readonly string[]): PublishCommandArgs
     runBy = checked;
   }
 
-  if (!ci) {
+  if (ci) {
+    if (rawRunBy !== undefined || confirmed) {
+      return {
+        error: "Cannot combine --ci with --run-by or --confirm; use --ci alone in GitHub Actions or --run-by person --confirm locally",
+      };
+    }
+  } else {
     if (runBy === "agent") {
       return { error: "Publishing to GitHub is strictly human-gated: --run-by agent is refused" };
     }
@@ -472,7 +480,7 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
 
   try {
     const deps: CollectDeps = runtime.collectDeps ?? { now: utcNow, random: randomHex12 };
-    const r = await collect(args.change, tenant, governedInput, token, deps, args.tier === "full");
+    const r = await collect(args.change, tenant, governedInput, token, deps, args.tier === "full", true);
     const { outcome, entries, reason } = r.ledger;
     warn(
       `${r.ledgerPath}: ${outcome}, ${entries} entr${entries === 1 ? "y" : "ies"} written (${r.runId})${reason === null ? "" : `: ${reason}`}`,
@@ -483,8 +491,22 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
     if (outcome === "refused") {
       return { code: 1, stdout: "", stderr: `${errLines.join("\n")}\n` };
     }
-    if (r.markdown === null) {
-      return { code: r.problems.length > 0 ? 1 : 0, stdout: "", stderr: `${errLines.join("\n")}\n` };
+    if (r.note !== null) {
+      const stdout =
+        args.tier === "agent"
+          ? `${JSON.stringify(
+              {
+                schema: AGENT_BRIEF_SCHEMA,
+                pr: `${args.change.owner}/${args.change.repo}#${args.change.number}`,
+                state: "awaiting-merge",
+                note: r.note,
+                ledger: r.ledger,
+              },
+              null,
+              2,
+            )}\n`
+          : "";
+      return { code: r.problems.length > 0 ? 1 : 0, stdout, stderr: `${errLines.join("\n")}\n` };
     }
 
     const ledger = readLedgerFile(r.ledgerPath);
@@ -536,7 +558,7 @@ export async function runActionCommand(args: ActionCommandArgs, runtime: CliRunt
 
   try {
     const deps: CollectDeps = runtime.collectDeps ?? { now: utcNow, random: randomHex12 };
-    const r = await act(args.command, args.runBy, args.change, tenant, governedInput, token, deps, args.tier === "full");
+    const r = await act(args.command, args.runBy, args.change, tenant, governedInput, token, deps, args.tier === "full", true);
     const { outcome, entries, reason } = r.ledger;
     warn(
       `${r.ledgerPath}: ${args.command.name} ${outcome}, ${entries} entr${entries === 1 ? "y" : "ies"} written (${r.actionId})${reason === null ? `: recorded ${r.items.join(", ")}` : `: ${reason}`}`,
@@ -546,9 +568,6 @@ export async function runActionCommand(args: ActionCommandArgs, runtime: CliRunt
 
     if (outcome === "refused") {
       return { code: 1, stdout: "", stderr: `${errLines.join("\n")}\n` };
-    }
-    if (r.markdown === null) {
-      return { code: r.problems.length > 0 ? 1 : 0, stdout: "", stderr: `${errLines.join("\n")}\n` };
     }
 
     const ledger = readLedgerFile(r.ledgerPath);
@@ -588,16 +607,16 @@ export function runBriefCommand(args: BriefCommandArgs, runtime: CliRuntime = {}
   try {
     const tenant = openTenant(root, undefined);
     const path = ledgerFile(tenant, args.change);
+    const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
+    const deleted = deletionOf(log.entries, args.change);
+    if (deleted !== undefined) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `The ledger for ${pr} in tenant ${tenant.id} was deleted by ${deleted.action.id} at ${deleted.action.at} (${deleted.reason}).\n`,
+      };
+    }
     if (!existsSync(path)) {
-      const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : null;
-      const d = log === null ? undefined : deletionOf(log.entries, args.change);
-      if (d !== undefined) {
-        return {
-          code: 1,
-          stdout: "",
-          stderr: `The ledger for ${pr} in tenant ${tenant.id} was deleted by ${d.action.id} at ${d.action.at} (${d.reason}).\n`,
-        };
-      }
       return {
         code: 1,
         stdout: "",
@@ -610,7 +629,6 @@ export function runBriefCommand(args: BriefCommandArgs, runtime: CliRuntime = {}
     }
 
     const read = readLedgerFile(path);
-    const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
     let latestLine: string;
     if (log.errors.length > 0) {
       warn(`${tenant.collectionLog} ${formatLogErrors(log.errors)}, so ledger truncation check was skipped.`);
@@ -640,20 +658,77 @@ export function runBriefCommand(args: BriefCommandArgs, runtime: CliRuntime = {}
   }
 }
 
+async function publishApiGet(
+  path: string,
+  token: string,
+  runtime: CliRuntime,
+): Promise<{ readonly status: number | null; readonly body: unknown }> {
+  if (runtime.collectDeps?.fetchFn !== undefined) {
+    return sendGet(`GET ${path}`, token, runtime.collectDeps.fetchFn);
+  }
+  if (runtime.publishFetch !== undefined) {
+    try {
+      const res = await runtime.publishFetch(`${apiRoot}${path}`, {
+        method: "GET",
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${token}`,
+          "X-GitHub-Api-Version": apiVersion,
+          "User-Agent": "fieldstation-github",
+        },
+        redirect: "manual",
+      });
+      const text = (await res.text()).trim();
+      if (text === "") return { status: res.status, body: null };
+      try {
+        return { status: res.status, body: JSON.parse(text) as unknown };
+      } catch {
+        return { status: res.status, body: text };
+      }
+    } catch {
+      return { status: null, body: null };
+    }
+  }
+  return sendGet(`GET ${path}`, token);
+}
+
 export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRuntime = {}): Promise<CliResult> {
   const env = runtime.env ?? process.env;
+  const cwd = runtime.cwd ?? process.cwd();
   const errLines: string[] = [];
   const warn = (line: string) => errLines.push(line);
 
   let gate: PublishGate;
+  let token: string;
   if (args.ci) {
-    if (env.GITHUB_ACTIONS !== "true") {
+    if (args.runBy !== undefined || args.confirmed) {
       return {
         code: 2,
         stdout: "",
-        stderr: "--ci publishing is only permitted inside GitHub Actions (GITHUB_ACTIONS=true); locally pass --run-by person --confirm.\n",
+        stderr: "Cannot combine --ci with --run-by or --confirm; use --ci alone in GitHub Actions or --run-by person --confirm locally.\n",
       };
     }
+    const expectedRepo = `${args.change.owner}/${args.change.repo}`;
+    if (
+      env.GITHUB_ACTIONS !== "true" ||
+      !env.GITHUB_RUN_ID?.trim() ||
+      env.GITHUB_REPOSITORY?.trim() !== expectedRepo
+    ) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr: `--ci publishing requires GitHub Actions context (GITHUB_ACTIONS=true, GITHUB_RUN_ID, and GITHUB_REPOSITORY=${expectedRepo}); locally pass --run-by person --confirm.\n`,
+      };
+    }
+    const ciToken = env.GITHUB_TOKEN?.trim();
+    if (!ciToken) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr: "--ci publishing requires GITHUB_TOKEN in the environment (never falls back to personal gh auth token).\n",
+      };
+    }
+    token = ciToken;
     gate = { kind: "ci", workflow: env.GITHUB_WORKFLOW?.trim() || "github-actions" };
   } else {
     if (args.runBy !== "person" || !args.confirmed) {
@@ -662,6 +737,11 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
         stdout: "",
         stderr: "Local publishing is strictly human-gated: pass --run-by person --confirm.\n",
       };
+    }
+    try {
+      token = (runtime.resolveToken ?? resolveGitHubToken)(env);
+    } catch (e) {
+      return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
     }
     gate = { kind: "human", runBy: "person", confirmed: true };
   }
@@ -672,48 +752,128 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
     return { code: 1, stdout: "", stderr: `${root} has no tenant.json; run \`fst collect ${pr}\` first.\n` };
   }
 
-  let token: string;
-  try {
-    token = (runtime.resolveToken ?? resolveGitHubToken)(env);
-  } catch (e) {
-    return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
-  }
-
   try {
     const tenant = openTenant(root, undefined);
+    if (existsSync(lockPath(tenant))) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `${lockPath(tenant)} exists: a collection or operator run is writing to the tenant directory; refusing to publish.\n`,
+      };
+    }
+
     const path = ledgerFile(tenant, args.change);
+    const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
+    const deleted = deletionOf(log.entries, args.change);
+    if (deleted !== undefined) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `The ledger for ${pr} in tenant ${tenant.id} was deleted by ${deleted.action.id} at ${deleted.action.at} (${deleted.reason}); refusing to publish.\n`,
+      };
+    }
     if (!existsSync(path)) {
       return { code: 1, stdout: "", stderr: `No ledger for ${pr} in tenant ${tenant.id} (${path}); run \`fst collect ${pr}\` first.\n` };
     }
+    if (log.errors.length > 0) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `${tenant.collectionLog} ${formatLogErrors(log.errors)}; refusing to publish without integrity verification.\n`,
+      };
+    }
 
     const read = readLedgerFile(path);
-    const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
-    let latestLine: string | null = null;
-    if (log.errors.length === 0) {
-      const cut = headsNotInLedger(log.entries, args.change, read.entries)[0];
-      if (cut !== undefined) {
+    if (read.errors.length > 0) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `${path} reports ${read.errors.length} integrity error(s); refusing to publish from a corrupted ledger.\n`,
+      };
+    }
+    const cut = headsNotInLedger(log.entries, args.change, read.entries)[0];
+    if (cut !== undefined) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `${path} doesn't hold entry ${cut.ledger.head!.seq} as ${cut.kind} ${logEntryId(cut)} left it: refusing to publish from a modified ledger.\n`,
+      };
+    }
+    const latestRun = log.entries.findLast((e): e is RunEntry => e.kind === "run" && sameChange(e.change, args.change)) ?? null;
+    const latestLine = logLine(latestRun);
+
+    // Block attaching any file inside the tenant directory (contains identity-map.json PII).
+    const tenantRootResolved = existsSync(tenant.root) ? realpathSync(tenant.root) : resolve(tenant.root);
+    for (const att of args.attachments) {
+      const resolved = resolve(cwd, att.filePath);
+      const target = existsSync(resolved) ? realpathSync(resolved) : resolved;
+      const rel = relative(tenantRootResolved, target);
+      if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
         return {
           code: 1,
           stdout: "",
-          stderr: `${path} doesn't hold entry ${cut.ledger.head!.seq} as ${cut.kind} ${logEntryId(cut)} left it: refusing to publish from a modified ledger.\n`,
+          stderr: `Refusing to attach file inside tenant directory (${att.filePath}): tenant directories contain private identity maps.\n`,
         };
       }
-      const latestRun = log.entries.findLast((e): e is RunEntry => e.kind === "run" && sameChange(e.change, args.change)) ?? null;
-      latestLine = logLine(latestRun);
     }
 
     const computed = computeCommitStatus(read);
+
+    // For open PRs, verify the live GitHub head still matches the ledger head before publishing.
+    const isMerged = read.entries.some((e) => e.kind === "merge");
+    if (!isMerged) {
+      const prRes = await publishApiGet(
+        `/repos/${args.change.owner}/${args.change.repo}/pulls/${args.change.number}`,
+        token,
+        runtime,
+      );
+      const liveSha = (prRes.body as { head?: { sha?: unknown } } | null)?.head?.sha;
+      if (
+        prRes.status === null ||
+        prRes.status < 200 ||
+        prRes.status > 299 ||
+        typeof liveSha !== "string" ||
+        !/^[0-9a-f]{40}$/.test(liveSha)
+      ) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Could not verify live PR head for ${pr} (${prRes.status === null ? "no response" : `HTTP ${prRes.status}`}): refusing to publish.\n`,
+        };
+      }
+      if (liveSha !== computed.sha) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Live PR head ${liveSha} differs from ledger head ${computed.sha}: run \`fst collect ${pr}\` before publishing.\n`,
+        };
+      }
+    }
+
     const names = readNamesSafe(tenant.identityMap, read, warn);
     const brief = formatLedgerOutput(read, { tier: "human", names, logLine: latestLine });
 
-    // Scope comment upsert per actor (CI vs GitHub numeric user ID) with zero login PII in marker.
-    let commentKey = args.ci ? "ci" : "local";
+    // Scope comment upsert per actor (CI bot vs GitHub numeric user ID) with zero login PII in marker.
+    let commentKey = "ci";
+    let expectedCommentAuthor: CommentAuthorMatch | undefined = { login: "github-actions[bot]" };
     if (!args.ci && !args.skipComment) {
-      const userRes = await sendGet(tokenUser, token, runtime.collectDeps?.fetchFn);
+      const userRes = await publishApiGet("/user", token, runtime);
       const id = (userRes.body as { id?: unknown } | null)?.id;
-      if (userRes.status !== null && userRes.status >= 200 && userRes.status <= 299 && typeof id === "number" && Number.isSafeInteger(id)) {
-        commentKey = `user-${id}`;
+      if (
+        userRes.status === null ||
+        userRes.status < 200 ||
+        userRes.status > 299 ||
+        typeof id !== "number" ||
+        !Number.isSafeInteger(id)
+      ) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Could not identify the GitHub account behind the token (GET /user returned ${userRes.status === null ? "no response" : `HTTP ${userRes.status}`}): refusing to publish a local PR comment.\n`,
+        };
       }
+      commentKey = `user-${id}`;
+      expectedCommentAuthor = { id };
     }
 
     const published = await publishPrBrief({
@@ -724,6 +884,7 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
       gate,
       token,
       commentKey,
+      ...(expectedCommentAuthor !== undefined ? { expectedCommentAuthor } : {}),
       ...(args.artifactName !== undefined ? { artifactName: args.artifactName } : {}),
       ...(args.attachments.length > 0 ? { attachments: args.attachments } : {}),
       skipArtifact: args.skipArtifact,

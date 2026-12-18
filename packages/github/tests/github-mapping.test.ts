@@ -392,4 +392,114 @@ describe('unreached gap handling (unknown is first-class)', () => {
       [],
     );
   });
+
+  test('excludes Fieldstation own commit status to prevent self-feedback loops', () => {
+    const withOwnStatus = edit(
+      page1(`commits/${HEAD_SHA}/statuses`),
+      (statuses) => [
+        ...statuses,
+        {
+          id: 6001,
+          context: 'ci/lint',
+          state: 'success',
+          created_at: '2026-12-10T10:14:00Z',
+          url: `https://api.github.com/repos/acme/shop/statuses/${HEAD_SHA}`,
+          target_url: 'https://ci.example.com/lint/1',
+          creator: BOT_USER,
+        },
+        {
+          id: 9999,
+          context: 'Fieldstation',
+          state: 'pending',
+          created_at: '2026-12-10T10:15:00Z',
+          url: `https://api.github.com/repos/acme/shop/statuses/${HEAD_SHA}`,
+          target_url: 'https://github.com/acme/shop/pull/12',
+          creator: BOT_USER,
+        },
+      ],
+      200,
+      'open',
+    );
+    const f = map(withOwnStatus);
+    assert.equal(f.found.some((i) => 'id' in i && i.id === 'st-9999'), false);
+    assert.ok(f.found.some((i) => 'id' in i && i.id === 'st-6001'));
+  });
+
+  test('strips userinfo, query string, and fragment from commit status target_url', () => {
+    const withTokenUrl = edit(
+      page1(`commits/${HEAD_SHA}/statuses`),
+      () => [
+        {
+          id: 7001,
+          context: 'ci/preview',
+          state: 'success',
+          created_at: '2026-12-10T10:15:00Z',
+          url: `https://api.github.com/repos/acme/shop/statuses/${HEAD_SHA}`,
+          target_url: 'https://user:secret@ci.example.com/builds/42?token=ghp_1234567890abcdefghij1234567890#frag',
+          creator: BOT_USER,
+        },
+        {
+          id: 7002,
+          context: 'ci/bad-url',
+          state: 'success',
+          created_at: '2026-12-10T10:16:00Z',
+          url: `https://api.github.com/repos/acme/shop/statuses/${HEAD_SHA}`,
+          target_url: 'javascript:alert(1)',
+          creator: BOT_USER,
+        },
+      ],
+      200,
+      'open',
+    );
+    const f = map(withTokenUrl);
+    const s1 = byId(f, 'st-7001') as Extract<CollectedItem, { type: 'evidence' }>;
+    const s2 = byId(f, 'st-7002') as Extract<CollectedItem, { type: 'evidence' }>;
+    assert.equal(s1.locator, 'https://ci.example.com/builds/42');
+    assert.equal(s2.locator, `https://api.github.com/repos/acme/shop/statuses/${HEAD_SHA}`);
+  });
+
+  test('trailers parses CRLF commit messages and runs in linear time on pathological whitespace', () => {
+    const crlfMsg = 'Fix checkout\r\n\r\nCo-authored-by: Pair <pair@example.com>\r\n';
+    assert.deepEqual(trailers(crlfMsg), [{ name: 'Pair', email: 'pair@example.com' }]);
+
+    const hostile = `Subject\n\nCo-authored-by:${' '.repeat(50_000)}Name <a@b.com>\n`;
+    const started = performance.now();
+    const parsed = trailers(hostile);
+    const elapsedMs = performance.now() - started;
+    assert.equal(parsed.length, 1);
+    assert.ok(elapsedMs < 200, `expected linear-time trailer parsing, took ${elapsedMs}ms`);
+  });
+
+  test('bounds pagination to maxPages and records a cut-off gap', () => {
+    const r = buildRecording('open');
+    const fullPage = Array.from({ length: 100 }, (_, i) => ({ filename: `src/f${i}.ts`, previous_filename: null }));
+    for (let page = 1; page <= 30; page++) {
+      r.set(`${ROOT}/pulls/${CHANGE.number}/files?per_page=100&page=${page}`, { status: 200, body: fullPage });
+    }
+    // Must stop asking for page 31 once maxPages (30) is reached
+    assert.equal(
+      requestsNeeded(CHANGE, r).some((req) => req.includes('/files?per_page=100&page=31')),
+      false,
+    );
+    const f = map(r);
+    const cp = ofType(f, 'changed-paths')[0];
+    assert.ok(cp !== undefined);
+    assert.equal(cp.complete, false);
+
+    // For check-runs, hitting maxPages records a too-large gap
+    const rChecks = buildRecording('open');
+    const fullRuns = Array.from({ length: 100 }, (_, i) => ({ ...checkRun, id: 10_000 + i }));
+    for (let page = 1; page <= 30; page++) {
+      rChecks.set(`${ROOT}/commits/${HEAD_SHA}/check-runs?filter=all&per_page=100&page=${page}`, {
+        status: 200,
+        body: { check_runs: fullRuns },
+      });
+    }
+    assert.equal(
+      requestsNeeded(CHANGE, rChecks).some((req) => req.includes('/check-runs?filter=all&per_page=100&page=31')),
+      false,
+    );
+    const fChecks = map(rChecks);
+    assert.ok(fChecks.unreached.some((u) => u.affects.kind === 'evidence' && u.result === 'too-large'));
+  });
 });

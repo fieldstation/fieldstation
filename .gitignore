@@ -3,6 +3,7 @@ node_modules/
 .env
 .env.*
 *.log
+.fieldstation/
 .fieldstation-local/
 dist/
 coverage/

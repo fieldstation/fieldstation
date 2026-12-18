@@ -75,8 +75,11 @@ export const isDiffRequest = (request: string): boolean => /^GET \/repos\/[^/\s]
 const perPage = 100;
 /** The commit endpoint lists at most 300 files on its first page. */
 const commitFilesMax = 300;
-/** The PR files endpoint lists at most 3000 files: 30 full pages. */
-const filesMaxPages = 30;
+/** Upper page bound for paginated REST endpoints (30 pages = 3,000 items max). */
+const maxListPages = 30;
+/** Commit status context published by Fieldstation itself; excluded from collection to prevent self-feedback loops. */
+const fieldstationStatusContext = 'Fieldstation';
+const fullSha = /^[0-9a-f]{40}$/;
 
 const conclusions: { readonly [c: string]: EvidenceItem['outcome'] } = {
   success: 'success',
@@ -108,6 +111,7 @@ const shape = (where: string): never => {
 const obj = (x: unknown, where: string): Json => (typeof x === 'object' && x !== null && !Array.isArray(x) ? (x as Json) : shape(where));
 const arr = (x: unknown, where: string): unknown[] => (Array.isArray(x) ? x : shape(where));
 const str = (x: unknown, where: string): string => (typeof x === 'string' && x !== '' ? x : shape(where));
+const shaStr = (x: unknown, where: string): string => (typeof x === 'string' && fullSha.test(x) ? x : shape(where));
 const int = (x: unknown, where: string): number => (Number.isSafeInteger(x) ? (x as number) : shape(where));
 const github = (time: unknown, where: string): SourceTime => ({ basis: 'platform-recorded', clock: 'github', time: str(time, where) });
 
@@ -133,8 +137,8 @@ function walk(change: ChangeId, responses: Responses) {
     if (!isOk(r.status)) return void failed.set(request, { request, result: resultOf(r.status), status: r.status, affects });
     return r.body;
   };
-  /** Every page of a list, or undefined until all are read or when one failed. */
-  const list = (base: string, affects: Affects, items: (body: unknown, where: string) => unknown[], maxPages = Infinity) => {
+  /** Every page of a list up to `maxPages`, or undefined until all are read or when one failed. */
+  const list = (base: string, affects: Affects, items: (body: unknown, where: string) => unknown[], maxPages = maxListPages) => {
     const all: unknown[] = [];
     for (let page = 1; ; page++) {
       const request = `${base}${base.includes('?') ? '&' : '?'}per_page=${perPage}&page=${page}`;
@@ -142,7 +146,7 @@ function walk(change: ChangeId, responses: Responses) {
       if (body === undefined) return undefined;
       const these = items(body, request);
       all.push(...these);
-      if (these.length < perPage || page === maxPages) return { items: all, last: request };
+      if (these.length < perPage || page === maxPages) return { items: all, last: request, truncated: these.length >= perPage && page === maxPages };
     }
   };
   const plain = (body: unknown, where: string) => arr(body, where);
@@ -168,37 +172,50 @@ function walk(change: ChangeId, responses: Responses) {
   if (prBody === undefined) return done(null);
   const pr = obj(prBody, 'pull request');
 
-  const head = str(obj(pr.head, 'head').sha, 'head.sha');
-  const base = str(obj(pr.base, 'base').sha, 'base.sha');
-  const landed = pr.merged === true ? str(pr.merge_commit_sha, 'merge_commit_sha') : null;
+  const head = shaStr(obj(pr.head, 'head').sha, 'head.sha');
+  const base = shaStr(obj(pr.base, 'base').sha, 'base.sha');
+  const landed = pr.merged === true ? shaStr(pr.merge_commit_sha, 'merge_commit_sha') : null;
   const prBase = `${root}/pulls/${change.number}`;
 
-  const reviews = list(`${prBase}/reviews`, { kind: 'reviews' }, plain)?.items.map((r, i) => obj(r, `reviews[${i}]`));
+  const reviewsList = list(`${prBase}/reviews`, { kind: 'reviews' }, plain);
+  if (reviewsList?.truncated) {
+    cutOff.add(reviewsList.last);
+    failed.set(reviewsList.last, { request: reviewsList.last, result: 'too-large', status: responses.get(reviewsList.last)!.status, affects: { kind: 'reviews' } });
+  }
+  const reviews = reviewsList?.items.map((r, i) => obj(r, `reviews[${i}]`));
   const commits = list(`${prBase}/commits`, { kind: 'participants' }, plain);
-  if (commits !== undefined && commits.items.length < int(pr.commits, 'commits')) {
+  if (commits !== undefined && (commits.truncated || commits.items.length < int(pr.commits, 'commits'))) {
     // The endpoint lists at most 250 commits: trailers in the rest weren't read.
     cutOff.add(commits.last);
     failed.set(commits.last, { request: commits.last, result: 'too-large', status: responses.get(commits.last)!.status, affects: { kind: 'participants' } });
   }
-  const files = list(`${prBase}/files`, { kind: 'changed-paths', sha: head }, plain, filesMaxPages);
+  const files = list(`${prBase}/files`, { kind: 'changed-paths', sha: head }, plain, maxListPages);
   const changedFiles = int(pr.changed_files, 'changed_files');
-  if (files !== undefined && (files.items.length !== changedFiles || files.items.length >= filesMaxPages * perPage)) cutOff.add(files.last);
+  if (files !== undefined && (files.items.length !== changedFiles || files.items.length >= maxListPages * perPage)) cutOff.add(files.last);
   // Without the merge base, the landed relation can't be read either, so the merge waits for it.
   const landsElsewhere = landed !== null && landed !== head;
   const compare = get(`${root}/compare/${base}...${head}?per_page=1`, landsElsewhere ? { kind: 'merge' } : { kind: 'changed-paths', sha: head });
-  const mergeBase = compare === undefined ? null : str(obj(obj(compare, 'compare').merge_base_commit, 'merge_base_commit').sha, 'merge_base_commit.sha');
+  const mergeBase = compare === undefined ? null : shaStr(obj(obj(compare, 'compare').merge_base_commit, 'merge_base_commit').sha, 'merge_base_commit.sha');
 
   const submitted = (reviews ?? []).filter((r) => r.state !== 'PENDING');
   const timeline = submitted.some((r) => r.state === 'DISMISSED') ? list(`${root}/issues/${change.number}/timeline`, { kind: 'reviews' }, plain) : null;
+  if (timeline?.truncated) {
+    cutOff.add(timeline.last);
+    failed.set(timeline.last, { request: timeline.last, result: 'too-large', status: responses.get(timeline.last)!.status, affects: { kind: 'reviews' } });
+  }
 
   // Evidence is read for the head, each commit a review names, and the landed commit.
-  const reviewed = submitted.flatMap((r) => (typeof r.commit_id === 'string' ? [r.commit_id] : []));
+  const reviewed = submitted.flatMap((r) => (typeof r.commit_id === 'string' && fullSha.test(r.commit_id) ? [r.commit_id] : []));
   const evidenceShas = [...new Set([head, ...reviewed, ...(landed === null ? [] : [landed])])];
   const checkRuns: { sha: string; run: Json; event: string | null }[] = [];
   const statuses: { sha: string; status: Json }[] = [];
   for (const sha of evidenceShas) {
     const affects: Affects = { kind: 'evidence', sha };
     const runs = list(`${root}/commits/${sha}/check-runs?filter=all`, affects, (b, w) => arr(obj(b, w).check_runs, `${w} check_runs`));
+    if (runs?.truncated) {
+      cutOff.add(runs.last);
+      failed.set(runs.last, { request: runs.last, result: 'too-large', status: responses.get(runs.last)!.status, affects });
+    }
     for (const [i, x] of (runs?.items ?? []).entries()) {
       const run = obj(x, `check run ${i} on ${sha}`);
       let event: string | null = null;
@@ -213,6 +230,10 @@ function walk(change: ChangeId, responses: Responses) {
       checkRuns.push({ sha, run, event });
     }
     const posts = list(`${root}/commits/${sha}/statuses`, affects, plain);
+    if (posts?.truncated) {
+      cutOff.add(posts.last);
+      failed.set(posts.last, { request: posts.last, result: 'too-large', status: responses.get(posts.last)!.status, affects });
+    }
     for (const [i, x] of (posts?.items ?? []).entries()) statuses.push({ sha, status: obj(x, `status ${i} on ${sha}`) });
   }
 
@@ -226,7 +247,7 @@ function walk(change: ChangeId, responses: Responses) {
   let changes: Read['changes'];
   const landedCommit = landsElsewhere ? commitsRead.get(landed) : undefined;
   if (landedCommit !== undefined && mergeBase !== null && arr(landedCommit.parents, 'parents').length > 0) {
-    const first = str(obj(arr(landedCommit.parents, 'parents')[0], 'parents[0]').sha, 'parents[0].sha');
+    const first = shaStr(obj(arr(landedCommit.parents, 'parents')[0], 'parents[0]').sha, 'parents[0].sha');
     const listed = arr(landedCommit.files, 'files').length;
     const headChange = diff(`${root}/compare/${mergeBase}...${head}`, changedFiles);
     const landedChange = diff(`${root}/compare/${first}...${landed}`, listed < commitFilesMax ? listed : null);
@@ -401,10 +422,13 @@ export function mapResponses(change: ChangeId, responses: Responses, actorFor: A
     const state = String(status.state) as StatusState;
     if (!statusStates.includes(state)) shape(`status ${id} state ${state}`);
     const context = str(status.context, `status ${id} context`);
+    // Never ingest Fieldstation's own published commit status as input evidence: doing so would create a self-poisoning feedback loop.
+    if (context === fieldstationStatusContext) continue;
     const poster = status.creator === null ? null : account(status.creator, `status ${id} creator`);
-    const locator = typeof status.target_url === 'string' && status.target_url !== '' ? status.target_url : str(status.url, `status ${id} url`);
+    const rawTarget = typeof status.target_url === 'string' && status.target_url !== '' ? sanitizeLocatorUrl(status.target_url) : null;
+    const locator = rawTarget ?? sanitizeLocatorUrl(str(status.url, `status ${id} url`)) ?? str(status.url, `status ${id} url`);
     // The poster is left out of the hash and the assertion: its pseudonym changes when the identity map does.
-    const hashed = { id, sha, state, context, target_url: status.target_url, created_at: status.created_at };
+    const hashed = { id, sha, state, context, target_url: rawTarget, created_at: status.created_at };
     evidence.push({
       type: 'evidence',
       id: `st-${id}`,
@@ -453,12 +477,38 @@ function landing(w: Read, commits: number): { method: MergeMethod; relation: Lan
 
 const timeOf = (at: SourceTime) => (at.basis === 'unknown' ? '' : at.time);
 
-/** The `Co-Authored-By` trailers in a commit message's last paragraph, as git reads trailers. */
+/** Strips userinfo, query parameters, and fragments from a URL before recording in the immutable ledger (Hard Invariant #5). */
+function sanitizeLocatorUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    u.username = '';
+    u.password = '';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** The `Co-Authored-By` trailers in a commit message's last paragraph, as git reads trailers. Linear-time and CRLF-safe. */
 export function trailers(message: string): { name: string; email: string | null }[] {
-  const last = message.trimEnd().split(/\n[ \t]*\n/).at(-1) ?? '';
-  return last.split('\n').flatMap((line) => {
-    const m = /^co-authored-by:[ \t]*(.*?)[ \t]*(?:<([^<>]*)>)?[ \t]*$/i.exec(line);
-    if (m === null || m[1] === '') return [];
-    return [{ name: m[1]!, email: m[2] === undefined || m[2] === '' ? null : m[2].toLowerCase() }];
-  });
+  const normalized = message.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd();
+  const last = normalized.split(/\n[ \t]*\n/).at(-1) ?? '';
+  const out: { name: string; email: string | null }[] = [];
+  for (const line of last.split('\n')) {
+    if (!/^co-authored-by:/i.test(line)) continue;
+    const value = line.slice('co-authored-by:'.length).trim();
+    if (value === '') continue;
+    const lt = value.lastIndexOf('<');
+    if (lt >= 0 && value.endsWith('>') && !value.slice(lt + 1, -1).includes('<')) {
+      const name = value.slice(0, lt).trim();
+      const rawEmail = value.slice(lt + 1, -1).trim();
+      if (name !== '') out.push({ name, email: rawEmail === '' ? null : rawEmail.toLowerCase() });
+    } else {
+      out.push({ name: value, email: null });
+    }
+  }
+  return out;
 }

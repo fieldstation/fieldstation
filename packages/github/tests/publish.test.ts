@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
 
 import { buildLedger, type CollectedInput } from "@fieldstation/core";
 
@@ -16,7 +19,10 @@ import {
   upsertPrComment,
   type PublishFetch,
 } from "../src/index.ts";
-import { CHANGE, HEAD_SHA, MERGE_BASE_SHA, TREE_SHA } from "./fixtures.ts";
+import { CHANGE, HEAD_SHA, LANDED_SHA, MERGE_BASE_SHA, TREE_SHA } from "./fixtures.ts";
+
+const tmp = mkdtempSync(join(tmpdir(), "fieldstation-publish-test-"));
+after(() => rmSync(tmp, { recursive: true, force: true }));
 
 describe("human-gating and commit status computation", () => {
   test("assertPublishGate enforces human confirmation or CI workflow gate", () => {
@@ -79,6 +85,118 @@ describe("human-gating and commit status computation", () => {
     // Status description is always capped at GitHub's 140-char limit.
     const longDesc = fitStatusDescription("x".repeat(200));
     assert.equal(longDesc.length, PR_STATUS_MAX_LENGTH);
+  });
+
+  test("computeCommitStatus throws on corrupted ledger, holds pending on pending/other checks, and covers merged PR states", () => {
+    const at = { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:00:00Z" } as const;
+    const baseLedger = buildLedger(
+      {
+        change: CHANGE,
+        tenant: {
+          id: "acme",
+          governed: {
+            ...noGovernedInputs,
+            prompterSources: ["commit-trailer"],
+            ciConfig: [{ id: "gha", covers: { source: "actions" }, paths: [".github/workflows/**"] }],
+            roster: [
+              { actor: "act-000000000001", human: "yes", ai: "no", roles: ["engineer"] },
+              { actor: "act-000000000002", human: "yes", ai: "no", roles: ["maintainer"] },
+            ],
+          },
+        },
+        steps: [
+          {
+            kind: "collection",
+            id: "run-000000000001",
+            start: "2026-12-17T10:05:00Z",
+            end: "2026-12-17T10:05:05Z",
+            head: HEAD_SHA,
+            found: [
+              { type: "actor", id: "act-000000000001", account: "user", app: null },
+              { type: "actor", id: "act-000000000002", account: "user", app: null },
+              { type: "participant", id: "pa-author", role: "author", actor: "act-000000000001", source: "platform", detail: "PR author", at },
+              { type: "participant", id: "pa-prompter", role: "prompter", actor: "act-000000000001", source: "commit-trailer", detail: "Prompter", at },
+              { type: "commit", sha: HEAD_SHA, tree: TREE_SHA, parents: [MERGE_BASE_SHA], at: { basis: "producer-reported", time: "2026-12-17T09:50:00Z" } },
+              {
+                type: "changed-paths",
+                id: "cp-1",
+                revision: HEAD_SHA,
+                mergeBase: MERGE_BASE_SHA,
+                source: "platform-api",
+                complete: true,
+                paths: [{ path: "src/app.ts", previous: null }],
+                at,
+              },
+              { type: "review", id: "rv-1", reviewer: "act-000000000002", commit: HEAD_SHA, state: "approved", dismisses: null, dismissedBy: null, at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:02:00Z" } },
+              {
+                type: "evidence",
+                id: "cr-pending",
+                kind: "check-run",
+                name: "e2e",
+                outcome: "other",
+                asserts: "Check in progress",
+                run: { source: "actions", event: "pull_request", sha: HEAD_SHA, suite: "1" },
+                producer: { identifiedBy: "platform", name: "github-actions", runner: "repo-workflow" },
+                poster: null,
+                locator: "https://github.com/acme/shop/runs/2",
+                contentHash: sha256Hex("other"),
+                at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T09:55:00Z" },
+              },
+            ],
+            unreached: [],
+          },
+        ],
+      },
+      { sha256Hex, recordedBy: "test" },
+    );
+
+    // Corrupted ledger throws rather than returning a status
+    assert.throws(
+      () => computeCommitStatus({ ...baseLedger, errors: [{ line: 1, seq: null, kind: "invalid-json", message: "bad" }] }),
+      /read error/,
+    );
+
+    // Approved open PR with a pending/other check must stay pending, never success
+    const withPendingCheck = computeCommitStatus(baseLedger);
+    assert.equal(withPendingCheck.state, "pending");
+    assert.match(withPendingCheck.description, /pending|incomplete/);
+
+    // Merged PR with differs-established landed commit -> failure
+    const mergedDiffers = buildLedger(
+      {
+        change: CHANGE,
+        tenant: { id: "acme", governed: noGovernedInputs },
+        steps: [
+          {
+            kind: "collection",
+            id: "run-000000000001",
+            start: "2026-12-17T10:05:00Z",
+            end: "2026-12-17T10:05:05Z",
+            head: HEAD_SHA,
+            found: [
+              { type: "actor", id: "act-000000000001", account: "user", app: null },
+              { type: "participant", id: "pa-author", role: "author", actor: "act-000000000001", source: "platform", detail: "PR author", at },
+              { type: "commit", sha: HEAD_SHA, tree: TREE_SHA, parents: [MERGE_BASE_SHA], at: { basis: "producer-reported", time: "2026-12-17T09:50:00Z" } },
+              {
+                type: "merge",
+                id: "mg-12",
+                by: "act-000000000001",
+                method: "squash",
+                headAtMerge: HEAD_SHA,
+                landed: LANDED_SHA,
+                relation: "differs-established",
+                at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:04:00Z" },
+              },
+            ],
+            unreached: [],
+          },
+        ],
+      },
+      { sha256Hex, recordedBy: "test" },
+    );
+    const mergedStatus = computeCommitStatus(mergedDiffers);
+    assert.equal(mergedStatus.state, "failure");
+    assert.match(mergedStatus.description, /differs from merged head/);
   });
 });
 
@@ -174,5 +292,108 @@ describe("PR comment upsert and full publishPrBrief orchestration", () => {
     assert.equal(withoutArtifact.comment.status, "created");
     assert.equal(withoutArtifact.commitStatus.status, "published");
     assert.equal(statusPayloads[1]!.target_url, "https://github.com/acme/shop/pull/12#issuecomment-777");
+  });
+
+  test("upsertPrComment throws on non-2xx GET and ignores third-party spoofed marker comments", async () => {
+    const failingGet: PublishFetch = async () => ({ status: 500, text: async () => "Internal Server Error" });
+    await assert.rejects(upsertPrComment(CHANGE, "Brief", "tok", "user-101", failingGet), /HTTP 500/);
+
+    const patchedIds: number[] = [];
+    let createdCount = 0;
+    const spoofedFetch: PublishFetch = async (url, init) => {
+      if (init.method === "GET" && url.includes("/comments")) {
+        return {
+          status: 200,
+          text: async () =>
+            JSON.stringify([
+              {
+                id: 999,
+                body: `Spoofed\n\n${commentMarker("user-101")}\n`,
+                html_url: "https://github.com/acme/shop/pull/12#issuecomment-999",
+                user: { id: 666, login: "attacker" },
+              },
+            ]),
+        };
+      }
+      if (init.method === "PATCH") {
+        patchedIds.push(999);
+        return { status: 403, text: async () => "Forbidden" };
+      }
+      if (init.method === "POST" && url.endsWith("/comments")) {
+        createdCount++;
+        return {
+          status: 201,
+          text: async () => JSON.stringify({ id: 502, html_url: "https://github.com/acme/shop/pull/12#issuecomment-502" }),
+        };
+      }
+      return { status: 404, text: async () => "{}" };
+    };
+    const res = await upsertPrComment(CHANGE, "Real brief", "tok", "user-101", spoofedFetch, { id: 101 });
+    assert.equal(res.status, "created");
+    assert.equal(res.id, "502");
+    assert.deepEqual(patchedIds, []);
+    assert.equal(createdCount, 1);
+  });
+
+  test("publishPrBrief blocks secrets in status description or markdownPath and reports partial publish URLs on failure", async () => {
+    const secretFile = join(tmp, "secret-brief.md");
+    writeFileSync(secretFile, "Leaked ghp_1234567890abcdefghij1234567890\n");
+
+    await assert.rejects(
+      publishPrBrief({
+        change: CHANGE,
+        commitSha: HEAD_SHA,
+        status: { state: "pending", description: "Token ghp_1234567890abcdefghij1234567890" },
+        briefMarkdown: "# Clean brief\n",
+        gate: { kind: "ci", workflow: "CI" },
+        token: "tok",
+        skipArtifact: true,
+        skipComment: true,
+      }),
+      /secret or credential/,
+    );
+
+    await assert.rejects(
+      publishPrBrief({
+        change: CHANGE,
+        commitSha: HEAD_SHA,
+        status: { state: "pending", description: "Clean status" },
+        briefMarkdown: "# Clean brief\n",
+        markdownPath: secretFile,
+        gate: { kind: "ci", workflow: "CI" },
+        token: "tok",
+        skipComment: true,
+        skipStatus: true,
+      }),
+      /secret or credential/,
+    );
+
+    // Partial failure: comment succeeds, status POST returns 500 -> error mentions comment URL
+    const partialFetch: PublishFetch = async (url, init) => {
+      if (init.method === "GET" && url.includes("/comments")) return { status: 200, text: async () => "[]" };
+      if (init.method === "POST" && url.endsWith("/comments")) {
+        return {
+          status: 201,
+          text: async () => JSON.stringify({ id: 321, html_url: "https://github.com/acme/shop/pull/12#issuecomment-321" }),
+        };
+      }
+      if (init.method === "POST" && url.includes("/statuses/")) {
+        return { status: 500, text: async () => "Server error" };
+      }
+      return { status: 404, text: async () => "{}" };
+    };
+    await assert.rejects(
+      publishPrBrief({
+        change: CHANGE,
+        commitSha: HEAD_SHA,
+        status: { state: "pending", description: "Clean status" },
+        briefMarkdown: "# Clean brief\n",
+        gate: { kind: "ci", workflow: "CI" },
+        token: "tok",
+        skipArtifact: true,
+        fetchFn: partialFetch,
+      }),
+      /issuecomment-321/,
+    );
   });
 });

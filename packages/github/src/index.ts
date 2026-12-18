@@ -167,6 +167,7 @@ export {
   publishCommitStatus,
   publishPrBrief,
   upsertPrComment,
+  type CommentAuthorMatch,
   type ComputedCommitStatus,
   type PrStatusState,
   type PublishBriefInput,

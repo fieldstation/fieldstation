@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -108,6 +108,20 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     const fakeCi = await runCli(["publish", "acme/shop#9", "--ci"], { env: {} });
     assert.equal(fakeCi.code, 2);
     assert.match(fakeCi.stderr, /GITHUB_ACTIONS=true/);
+
+    const mixedCi = await runCli(["publish", "acme/shop#9", "--ci", "--run-by", "agent"], {
+      env: { GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "123", GITHUB_REPOSITORY: "acme/shop", GITHUB_TOKEN: "tok" },
+    });
+    assert.equal(mixedCi.code, 2);
+    assert.match(mixedCi.stderr, /Cannot combine --ci/);
+
+    // --ci must require GITHUB_TOKEN directly (never fall back to personal gh auth token)
+    const noCiToken = await runCli(["publish", "acme/shop#9", "--ci"], {
+      env: { GITHUB_ACTIONS: "true", GITHUB_RUN_ID: "123", GITHUB_REPOSITORY: "acme/shop" },
+      resolveToken: () => "personal-gh-token",
+    });
+    assert.equal(noCiToken.code, 2);
+    assert.match(noCiToken.stderr, /GITHUB_TOKEN/);
   });
 
   test("publishes SHA-bound commit status, sanitized upserted comment, and Markdown PR Artifact (with graceful fallback)", async () => {
@@ -147,6 +161,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     };
 
     // 1. Human-confirmed local publish with missing gh-pr-artifact -> degrades gracefully and succeeds!
+    let capturedLocalGhArgs: readonly string[] = [];
     const localPub = await runCli(
       ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--attach", "./shot.png#Login screen", "--json"],
       {
@@ -155,10 +170,15 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
         resolveToken: () => "tok",
         collectDeps: { now: () => "2026-12-17T10:05:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
-        execGh: () => ({ status: 1, stdout: "", stderr: 'unknown command "pr-artifact" for "gh"' }),
+        execGh: (args) => {
+          capturedLocalGhArgs = args;
+          return { status: 1, stdout: "", stderr: 'unknown command "pr-artifact" for "gh"' };
+        },
       },
     );
     assert.equal(localPub.code, 0, localPub.stderr);
+    assert.ok(capturedLocalGhArgs.includes("--attach"));
+    assert.ok(capturedLocalGhArgs.includes("./shot.png#Login screen"));
     assert.match(localPub.stderr, /Notice:.*gh-pr-artifact/);
     const localResult = JSON.parse(localPub.stdout) as PublishBriefResult;
     assert.equal(localResult.commitSha, HEAD_SHA);
@@ -174,10 +194,17 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     // 2. CI publish with PR Artifact enabled succeeds and deep-links commit status to artifact URL
     const ciPub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--ci"], {
       cwd: dir,
-      env: { GITHUB_TOKEN: "tok", GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: "CI" },
-      resolveToken: () => "tok",
+      env: {
+        GITHUB_TOKEN: "tok",
+        GITHUB_ACTIONS: "true",
+        GITHUB_WORKFLOW: "CI",
+        GITHUB_RUN_ID: "424242",
+        GITHUB_REPOSITORY: "acme/shop",
+      },
+      collectDeps: { now: () => "2026-12-17T10:06:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
       publishFetch,
-      execGh: (args) => {
+      execGh: (args, ghOpts) => {
+        assert.equal(ghOpts?.token, "tok");
         assert.ok(args.includes("--type"));
         assert.ok(args.includes("generic"));
         assert.ok(args.includes(HEAD_SHA));
@@ -188,5 +215,86 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     assert.equal(ciPub.code, 0, ciPub.stderr);
     assert.match(ciPub.stdout, /PR Artifact: published \(https:\/\/github\.com\/acme\/shop\/pull\/9\/artifacts\/55\)/);
     assert.equal(postedStatuses[1]!.body.target_url, "https://github.com/acme/shop/pull/9/artifacts/55");
+
+    // 3. Refuses attaching files inside tenant directory (protects identity-map.json PII)
+    const piiAttach = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--attach", join(tenantDir, "identity-map.json")],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:07:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+      },
+    );
+    assert.equal(piiAttach.code, 1);
+    assert.match(piiAttach.stderr, /inside tenant directory/);
+
+    // 4. Refuses publishing when live PR head has moved past the ledger head
+    const staleHeadFetch: Fetch = async (url) => {
+      const req = `GET ${url.slice(apiRoot.length)}`;
+      if (req === `${ROOT}/pulls/9`) {
+        const base = responses.get(req)!.body as Record<string, unknown>;
+        return {
+          status: 200,
+          headers: { get: () => null },
+          text: async () => JSON.stringify({ ...base, head: { sha: "e".repeat(40) } }),
+        };
+      }
+      const r = responses.get(req) ?? { status: 404, body: {} };
+      return { status: r.status ?? 500, headers: { get: () => null }, text: async () => JSON.stringify(r.body) };
+    };
+    const stalePub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "tok" },
+      resolveToken: () => "tok",
+      collectDeps: { now: () => "2026-12-17T10:08:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: staleHeadFetch },
+      publishFetch,
+    });
+    assert.equal(stalePub.code, 1);
+    assert.match(stalePub.stderr, /Live PR head .* differs from ledger head/);
+
+    // 5. Refuses local publish when GET /user fails (no fallback to shared "local" marker)
+    const badUserFetch: Fetch = async (url) => {
+      const req = `GET ${url.slice(apiRoot.length)}`;
+      if (req === tokenUser) return { status: 403, headers: { get: () => null }, text: async () => "{}" };
+      const r = responses.get(req) ?? { status: 404, body: {} };
+      return { status: r.status ?? 500, headers: { get: () => null }, text: async () => JSON.stringify(r.body) };
+    };
+    const noUserPub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "tok" },
+      resolveToken: () => "tok",
+      collectDeps: { now: () => "2026-12-17T10:09:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: badUserFetch },
+      publishFetch,
+    });
+    assert.equal(noUserPub.code, 1);
+    assert.match(noUserPub.stderr, /GET \/user/);
+
+    // 6. Refuses publishing when tenant lock file exists or ledger/log is corrupted
+    const lockFile = join(tenantDir, "lock");
+    writeFileSync(lockFile, "locked");
+    const lockedPub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "tok" },
+      resolveToken: () => "tok",
+      collectDeps: { now: () => "2026-12-17T10:10:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+      publishFetch,
+    });
+    rmSync(lockFile, { force: true });
+    assert.equal(lockedPub.code, 1);
+    assert.match(lockedPub.stderr, /lock.*exists/);
+
+    const logFile = join(tenantDir, "collection-log.jsonl");
+    writeFileSync(logFile, `${readFileSync(logFile, "utf8")}{not-valid-json\n`);
+    const badLogPub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "tok" },
+      resolveToken: () => "tok",
+      collectDeps: { now: () => "2026-12-17T10:11:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+      publishFetch,
+    });
+    assert.equal(badLogPub.code, 1);
+    assert.match(badLogPub.stderr, /refusing to publish without integrity verification/);
   });
 });

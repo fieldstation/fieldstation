@@ -14,6 +14,7 @@ import {
   parseFieldstationConfig,
   readFieldstationConfig,
 } from '../src/index.ts';
+import { validateGovernedInputs } from '../src/governed-file.ts';
 
 const dir = mkdtempSync(join(tmpdir(), 'fieldstation-config-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -148,6 +149,62 @@ describe('unified .fieldstation.json config schema', () => {
       /invalid \.fieldstation\.json/,
     );
   });
+
+  test('allows scoped package path globs (@scope), rejects prototype pollution keys, and gives external --governed precedence', () => {
+    const scoped = parseFieldstationConfig({
+      ...validRaw,
+      policies: [{ id: 'scoped-pkg', risk: 'standard', paths: ['packages/@acme/**'], text: 'Check scoped package changes' }],
+      ciConfig: [{ id: 'gha', covers: { source: 'actions' }, paths: ['packages/@acme/**'] }],
+    });
+    assert.deepEqual(scoped.policies[0]!.paths, ['packages/@acme/**']);
+
+    // Prototype-polluting profile key via JSON.parse
+    const protoRaw = JSON.parse(
+      JSON.stringify({ ...validRaw, profiles: { staging: { origin: 'https://staging.example.com' } } }).replace(
+        '"staging"',
+        '"__proto__"',
+      ),
+    );
+    assert.throws(() => parseFieldstationConfig(protoRaw), /reserved property name/);
+
+    // External --governed overrides repo .fieldstation.json on matching policy & ciConfig IDs
+    const cfg = parseFieldstationConfig(validRaw);
+    const external = {
+      ...noGovernedInputs,
+      version: 'tenant-strict-v2',
+      policies: [
+        {
+          id: 'payments-risk',
+          version: 'strict-2',
+          selector: { paths: ['src/payments/**', 'src/billing/**'] },
+          text: 'Strict external tenant payment verification policy',
+        },
+      ],
+      ciConfig: [{ id: 'gha', covers: { source: 'status' as const, contextPrefix: 'ci/strict/' }, paths: ['.github/workflows/**'] }],
+    };
+    const merged = mergeGovernedWithConfig(cfg, external);
+    assert.equal(merged.policies.length, 1);
+    assert.equal(merged.policies[0]!.version, 'strict-2');
+    assert.equal(merged.policies[0]!.text, 'Strict external tenant payment verification policy');
+    assert.equal(merged.ciConfig.length, 1);
+    assert.deepEqual(merged.ciConfig[0]!.covers, { source: 'status', contextPrefix: 'ci/strict/' });
+  });
+
+  test('validateGovernedInputs rejects secrets and @-mentions in external --governed policy/trust text', () => {
+    const withPii = {
+      ...noGovernedInputs,
+      version: 'v1',
+      policies: [{ id: 'p1', version: 'v1', selector: { paths: ['src/**'] }, text: 'Ping @alice before merging' }],
+    };
+    assert.throws(() => validateGovernedInputs(withPii, 'governed.json'), /secrets, @-mentions, or emails/);
+
+    const withSecret = {
+      ...noGovernedInputs,
+      version: 'v1',
+      trustRules: [{ id: 't1', statement: 'Use ghp_1234567890abcdefghij1234567890 for CI' }],
+    };
+    assert.throws(() => validateGovernedInputs(withSecret, 'governed.json'), /secrets, @-mentions, or emails/);
+  });
 });
 
 describe('free-text PII and secret guard', () => {
@@ -157,15 +214,19 @@ describe('free-text PII and secret guard', () => {
     assert.equal(containsSecret('Checked error handling for invalid inputs'), false);
   });
 
-  test('rejects @-mentions, emails, and secrets', () => {
+  test('rejects @-mentions, emails, and secrets including JWTs, AWS ASIA keys, and cookies', () => {
     for (const pii of ['Checked with @alice', 'Reviewed by @coderabbitai[bot]', 'Contact bob@example.com']) {
       assert.match(freeTextProblem(pii) ?? '', /@ before a letter or digit/, pii);
     }
     for (const secret of [
       'Token ghp_1234567890abcdefghij1234567890',
       'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+      'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123',
       'Key sk-proj-abcdefghijklmnopqrstuvwxyz1234',
       'AWS AKIAIOSFODNN7EXAMPLE',
+      'AWS temp ASIAIOSFODNN7EXAMPLE',
+      'Cookie: session=supersecretvalue',
+      'Set-Cookie: sid=xyz123; HttpOnly',
       'api_key=supersecretvalue',
       'Visit https://staging.example.com?token=secret123',
       '-----BEGIN RSA PRIVATE KEY-----',

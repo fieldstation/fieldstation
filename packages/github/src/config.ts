@@ -62,10 +62,12 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   /\bsk-(?:live|test|proj|ant-api\d+)?-[A-Za-z0-9_-]{16,}\b/,
   /\bsk-[A-Za-z0-9]{20,}\b/,
   /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/,
-  /\bAKIA[0-9A-Z]{16}\b/,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
+  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/i,
   /\bBasic\s+[A-Za-z0-9+/]{12,}={0,2}/i,
+  /\b(?:Set-)?Cookie:\s*[^\r\n]{8,}/i,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,
   /https?:\/\/[^/\s:@]+:[^/\s@]+@/,
   /[?&](?:token|api[_-]?key|secret|password|passwd|auth|access[_-]?token|session)=[^&\s]+/i,
@@ -141,18 +143,26 @@ function validateOrigin(raw: unknown, at: string, problems: string[]): string {
   return parsed.origin;
 }
 
-function scanStringsForSecrets(value: unknown, path: string, problems: string[]): void {
+const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function scanStringsForSecrets(value: unknown, path: string, problems: string[], allowAtPaths = false): void {
   if (typeof value === 'string') {
     if (containsSecret(value)) problems.push(`${path}: appears to contain a secret or credential`);
-    if (containsPersonalData(value)) problems.push(`${path}: contains an @-mention or email address; keep personal data out of .fieldstation.json`);
+    if (!allowAtPaths && containsPersonalData(value)) {
+      problems.push(`${path}: contains an @-mention or email address; keep personal data out of .fieldstation.json`);
+    }
     return;
   }
   if (Array.isArray(value)) {
-    value.forEach((v, i) => scanStringsForSecrets(v, `${path}[${i}]`, problems));
+    value.forEach((v, i) => scanStringsForSecrets(v, `${path}[${i}]`, problems, allowAtPaths));
     return;
   }
   if (isObject(value)) {
-    for (const [k, v] of Object.entries(value)) scanStringsForSecrets(v, `${path}.${k}`, problems);
+    for (const [k, v] of Object.entries(value)) {
+      // Allow `@` in repo path globs (e.g. `packages/@scope/**`, `app/@modal/**`), while still scanning them for secrets.
+      const isGlobPathField = k === 'paths' && (path.startsWith('config.policies[') || path.startsWith('config.ciConfig['));
+      scanStringsForSecrets(v, `${path}.${k}`, problems, isGlobPathField);
+    }
   }
 }
 
@@ -232,10 +242,13 @@ export function parseFieldstationConfig(raw: unknown): FieldstationConfig {
     if (!isObject(raw.profiles)) {
       problems.push('profiles: expected an object mapping profile names to settings');
     } else {
-      profiles = {};
+      profiles = Object.create(null) as Record<string, LocalVerifyProfile>;
       for (const [name, p] of Object.entries(raw.profiles)) {
         const at = `profiles.${name}`;
-        if (!/^[A-Za-z0-9._-]+$/.test(name)) problems.push(`${at}: profile name must be letters, digits, '.', '_', or '-'`);
+        if (RESERVED_KEYS.has(name) || !/^[A-Za-z0-9._-]+$/.test(name)) {
+          problems.push(`${at}: profile name must be letters, digits, '.', '_', or '-' and not a reserved property name`);
+          continue;
+        }
         if (!isObject(p)) {
           problems.push(`${at}: expected an object`);
           continue;
@@ -352,8 +365,8 @@ export function compileConfigToGovernance(
 /**
  * Merges a repo `.fieldstation.json` config with an external `--governed` file
  * (which carries the tenant's personal `roster` and optional tenant-wide rules).
- * Deduplicates rules/policies by ID (repo config takes precedence on matching IDs
- * except `roster`, which always comes exclusively from `external`).
+ * External `--governed` rules take precedence on matching IDs so a repo PR
+ * cannot shadow or weaken externally mandated tenant governance.
  */
 export function mergeGovernedWithConfig(config: FieldstationConfig, external: Governance): Governance {
   const fromConfig = compileConfigToGovernance(config, external.roster);
@@ -362,19 +375,19 @@ export function mergeGovernedWithConfig(config: FieldstationConfig, external: Go
     return [...primary, ...secondary.filter((x) => !seen.has(x.id))];
   };
   const mergeStrings = (a: readonly string[], b: readonly string[]) => [...new Set([...a, ...b])];
-  const claims = fromConfig.claims ?? external.claims;
+  const claims = external.claims ?? fromConfig.claims;
   return {
     version: external.version === noGovernedInputs.version ? fromConfig.version : `${fromConfig.version}+${external.version}`,
     approval: 'operator-supplied',
     roster: external.roster,
-    aiApps: mergeStrings(fromConfig.aiApps, external.aiApps),
-    automationApps: mergeStrings(fromConfig.automationApps, external.automationApps),
-    prompterSources: mergeStrings(fromConfig.prompterSources, external.prompterSources),
-    authorizationRules: mergeById(fromConfig.authorizationRules, external.authorizationRules),
-    sufficiencyRules: mergeById(fromConfig.sufficiencyRules, external.sufficiencyRules),
-    policies: mergeById(fromConfig.policies, external.policies),
-    trustRules: mergeById(fromConfig.trustRules, external.trustRules),
-    ciConfig: mergeById(fromConfig.ciConfig, external.ciConfig),
+    aiApps: mergeStrings(external.aiApps, fromConfig.aiApps),
+    automationApps: mergeStrings(external.automationApps, fromConfig.automationApps),
+    prompterSources: mergeStrings(external.prompterSources, fromConfig.prompterSources),
+    authorizationRules: mergeById(external.authorizationRules, fromConfig.authorizationRules),
+    sufficiencyRules: mergeById(external.sufficiencyRules, fromConfig.sufficiencyRules),
+    policies: mergeById(external.policies, fromConfig.policies),
+    trustRules: mergeById(external.trustRules, fromConfig.trustRules),
+    ciConfig: mergeById(external.ciConfig, fromConfig.ciConfig),
     ...(claims !== undefined ? { claims } : {}),
   };
 }

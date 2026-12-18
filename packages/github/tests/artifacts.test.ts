@@ -78,3 +78,69 @@ test("publishMarkdownPrArtifact degrades gracefully when gh or gh-pr-artifact or
   assert.equal(noPreview.status, "skipped");
   if (noPreview.status === "skipped") assert.match(noPreview.reason, /preview is unavailable/i);
 });
+
+test("buildPrArtifactArgs blocks flag injection, # delimiters, bad repo segments, and embedded_html anywhere", () => {
+  const sha = "a".repeat(40);
+  assert.throws(
+    () => buildPrArtifactArgs({ repo: "acme/..", pr: 12, name: "brief", markdownPath: "./b.md", commitSha: sha }),
+    /Invalid GitHub repo/,
+  );
+  assert.throws(
+    () => buildPrArtifactArgs({ repo: "-acme/shop", pr: 12, name: "brief", markdownPath: "./b.md", commitSha: sha }),
+    /Invalid GitHub repo/,
+  );
+  assert.throws(
+    () => buildPrArtifactArgs({ repo: "acme/shop", pr: 12, name: "brief", markdownPath: "-evil.md", commitSha: sha }),
+    /must not start with/,
+  );
+  assert.throws(
+    () => buildPrArtifactArgs({ repo: "acme/shop", pr: 12, name: "brief", markdownPath: "./a#b.md", commitSha: sha }),
+    /must not contain '#'/i,
+  );
+  assert.throws(
+    () =>
+      buildPrArtifactArgs({
+        repo: "acme/shop",
+        pr: 12,
+        name: "brief",
+        markdownPath: "./b.md",
+        commitSha: sha,
+        attachments: [{ filePath: "--flag" }],
+      }),
+    /must not start with/,
+  );
+  assert.throws(
+    () =>
+      buildPrArtifactArgs({
+        repo: "acme/shop",
+        pr: 12,
+        name: "brief",
+        markdownPath: "./b.md",
+        commitSha: sha,
+        attachments: [{ filePath: "./shot.png", altText: "Use ghp_1234567890abcdefghij1234567890" }],
+      }),
+    /secrets/,
+  );
+});
+
+test("publishMarkdownPrArtifact scopes URL extraction to stdout and target repo, and forwards token", () => {
+  const sha = "a".repeat(40);
+  let capturedToken: string | undefined;
+  const res = publishMarkdownPrArtifact(
+    { repo: "acme/shop", pr: 12, name: "brief", markdownPath: "./b.md", commitSha: sha, token: "ghs_testtok" },
+    (_args, options) => {
+      capturedToken = options?.token;
+      return {
+        status: 0,
+        stdout: "Published https://github.com/evil/repo/pull/12/artifacts/1\n",
+        stderr: "https://github.com/acme/shop/pull/12/artifacts/999\n",
+      };
+    },
+  );
+  assert.equal(capturedToken, "ghs_testtok");
+  assert.equal(res.status, "published");
+  // Neither the wrong-repo stdout URL nor the stderr URL should be accepted
+  if (res.status === "published") {
+    assert.equal(res.url, null);
+  }
+});
