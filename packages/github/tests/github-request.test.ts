@@ -165,7 +165,7 @@ describe('packages/github dependency and network boundaries', () => {
     assert.deepEqual(offenders, []);
   });
 
-  test('only github-request.ts sends HTTP requests and only github-auth.ts invokes gh auth token', () => {
+  test('only github-request.ts and publish.ts send HTTP requests; collector/act stay strictly read-only GET', () => {
     const httpNetwork = [
       /\bfetch\b/,
       /['"`](?:node:)?(?:https?|http2|net|tls|dgram)['"`]/,
@@ -174,10 +174,21 @@ describe('packages/github dependency and network boundaries', () => {
     ];
     const childProc = [/['"`](?:node:)?child_process['"`]/];
     assert.ok(srcFiles.includes('github-request.ts'));
+    assert.ok(srcFiles.includes('publish.ts'));
     assert.ok(srcFiles.includes('github-auth.ts'));
-    const httpOffenders = srcFiles.filter((f) => f !== 'github-request.ts' && httpNetwork.some((p) => p.test(readFileSync(new URL(f, srcDir), 'utf8'))));
-    const procOffenders = srcFiles.filter((f) => f !== 'github-auth.ts' && childProc.some((p) => p.test(readFileSync(new URL(f, srcDir), 'utf8'))));
+    assert.ok(srcFiles.includes('artifacts.ts'));
+
+    const httpAllowed = new Set(['github-request.ts', 'publish.ts']);
+    const procAllowed = new Set(['github-auth.ts', 'artifacts.ts']);
+    const httpOffenders = srcFiles.filter((f) => !httpAllowed.has(f) && httpNetwork.some((p) => p.test(readFileSync(new URL(f, srcDir), 'utf8'))));
+    const procOffenders = srcFiles.filter((f) => !procAllowed.has(f) && childProc.some((p) => p.test(readFileSync(new URL(f, srcDir), 'utf8'))));
     assert.deepEqual(httpOffenders, []);
     assert.deepEqual(procOffenders, []);
+
+    // Collection and operator ledger paths never import write publishers.
+    for (const readOnlyFile of ['collect.ts', 'act.ts', 'github-request.ts', 'github-mapping.ts']) {
+      const content = readFileSync(new URL(readOnlyFile, srcDir), 'utf8');
+      assert.equal(/from ['"]\.\/(?:publish|artifacts)\.ts['"]/.test(content), false, `${readOnlyFile} must stay read-only`);
+    }
   });
 });

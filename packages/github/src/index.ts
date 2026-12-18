@@ -9,7 +9,10 @@ export {
 } from './act.ts';
 export {
   buildPrArtifactArgs,
+  publishMarkdownPrArtifact,
   type ArtifactAttachment,
+  type ArtifactPublishResult,
+  type GhExec,
   type MarkdownArtifactPublish,
 } from './artifacts.ts';
 export {
@@ -153,6 +156,24 @@ export {
   split,
 } from './operator-commands.ts';
 export { diffFiles, patchId } from './patch-id.ts';
+export {
+  assertPublishGate,
+  commentMarker,
+  computeCommitStatus,
+  fitStatusDescription,
+  PR_COMMENT_MARKER_PREFIX,
+  PR_STATUS_CONTEXT,
+  PR_STATUS_MAX_LENGTH,
+  publishCommitStatus,
+  publishPrBrief,
+  upsertPrComment,
+  type ComputedCommitStatus,
+  type PrStatusState,
+  type PublishBriefInput,
+  type PublishBriefResult,
+  type PublishFetch,
+  type PublishGate,
+} from './publish.ts';
 export {
   awaitsMerge,
   briefNames,

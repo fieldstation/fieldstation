@@ -1,0 +1,477 @@
+// Explicit, human-gated (or CI-gated) publishing of Fieldstation commit statuses,
+// single upserted PR comments, and additive Markdown PR Artifacts.
+//
+// Read-only collection (`sendGet` in `github-request.ts`) never imports this
+// module. Nothing here runs autonomously under a developer's token: callers must
+// pass an explicit human confirmation gate (`runBy: "person", confirmed: true`)
+// or a CI workflow gate.
+
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import {
+  auditorReport,
+  handoffBrief,
+  handoffReport,
+  type ChangeId,
+  type Ledger,
+  type LedgerError,
+  type TypedEntry,
+} from "@fieldstation/core";
+
+import {
+  publishMarkdownPrArtifact,
+  type ArtifactAttachment,
+  type ArtifactPublishResult,
+  type GhExec,
+} from "./artifacts.ts";
+import { containsSecret } from "./config.ts";
+import { apiRoot, apiVersion } from "./github-request.ts";
+
+export const PR_STATUS_CONTEXT = "Fieldstation";
+export const PR_STATUS_MAX_LENGTH = 140;
+export const PR_COMMENT_MARKER_PREFIX = "<!-- fieldstation:brief";
+
+export type PrStatusState = "success" | "failure" | "pending";
+
+export type PublishGate =
+  | { readonly kind: "human"; readonly runBy: "person"; readonly confirmed: true }
+  | { readonly kind: "ci"; readonly workflow: string };
+
+/** Minimal fetch interface for explicit GitHub publishing calls (GET/POST/PATCH). */
+export type PublishFetch = (
+  url: string,
+  init: {
+    readonly method: "GET" | "POST" | "PATCH";
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body?: string;
+    readonly redirect: "manual";
+  },
+) => Promise<{
+  readonly status: number;
+  text(): Promise<string>;
+}>;
+
+export interface ComputedCommitStatus {
+  readonly sha: string;
+  readonly state: PrStatusState;
+  readonly description: string;
+  readonly context: typeof PR_STATUS_CONTEXT;
+}
+
+export interface PublishBriefInput {
+  readonly change: ChangeId;
+  readonly commitSha: string;
+  readonly status: {
+    readonly state: PrStatusState;
+    readonly description: string;
+  };
+  readonly briefMarkdown: string;
+  readonly gate: PublishGate;
+  readonly token: string;
+  readonly artifactName?: string;
+  readonly markdownPath?: string;
+  readonly attachments?: readonly ArtifactAttachment[];
+  /** Unique marker scope for comment upsert (e.g. numeric user id or `"ci"`). */
+  readonly commentKey?: string;
+  readonly skipArtifact?: boolean;
+  readonly skipComment?: boolean;
+  readonly skipStatus?: boolean;
+  readonly fetchFn?: PublishFetch;
+  readonly execGh?: GhExec;
+}
+
+export interface PublishBriefResult {
+  readonly commitSha: string;
+  readonly artifact: ArtifactPublishResult | { readonly status: "disabled"; readonly url: null };
+  readonly comment:
+    | { readonly status: "created" | "updated"; readonly id: string; readonly url: string }
+    | { readonly status: "disabled"; readonly url: null };
+  readonly commitStatus:
+    | { readonly status: "published"; readonly context: string; readonly state: PrStatusState; readonly description: string; readonly targetUrl: string | null }
+    | { readonly status: "disabled" };
+  readonly notices: readonly string[];
+}
+
+const FULL_SHA = /^[0-9a-f]{40}$/;
+const REPO_SEGMENT = /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
+const MARKER_KEY = /^[A-Za-z0-9._-]{1,64}$/;
+
+export function fitStatusDescription(words: string): string {
+  const clean = words.replace(/\s+/g, " ").trim();
+  return clean.length <= PR_STATUS_MAX_LENGTH ? clean : `${clean.slice(0, PR_STATUS_MAX_LENGTH - 1)}…`;
+}
+
+export function commentMarker(key?: string): string {
+  if (key === undefined || key === "") return `${PR_COMMENT_MARKER_PREFIX} -->`;
+  if (!MARKER_KEY.test(key)) {
+    throw new Error(`Invalid comment marker key ${JSON.stringify(key)}`);
+  }
+  return `${PR_COMMENT_MARKER_PREFIX}:${key} -->`;
+}
+
+/**
+ * Runtime enforcement of Hard Invariant #6 (human-gated publishing).
+ * Throws before any network or subprocess call if the gate is missing or invalid.
+ */
+export function assertPublishGate(gate: unknown): asserts gate is PublishGate {
+  if (typeof gate !== "object" || gate === null) {
+    throw new Error("Publishing is strictly human-gated: provide an explicit human confirmation gate or CI workflow gate");
+  }
+  const g = gate as Record<string, unknown>;
+  if (g.kind === "human") {
+    if (g.runBy !== "person") {
+      throw new Error("Publishing is strictly human-gated: --run-by agent cannot publish autonomously under a developer token");
+    }
+    if (g.confirmed !== true) {
+      throw new Error("Publishing requires explicit human confirmation (--confirm)");
+    }
+    return;
+  }
+  if (g.kind === "ci") {
+    if (typeof g.workflow !== "string" || g.workflow.trim() === "") {
+      throw new Error("CI publish gate requires a non-empty workflow name");
+    }
+    return;
+  }
+  throw new Error("Invalid publish gate: expected human confirmation or CI gate");
+}
+
+function validateRepo(change: ChangeId): string {
+  if (!REPO_SEGMENT.test(change.owner) || !REPO_SEGMENT.test(change.repo)) {
+    throw new Error(`Invalid repository ${change.owner}/${change.repo}`);
+  }
+  if (!Number.isSafeInteger(change.number) || change.number < 1) {
+    throw new Error(`Invalid pull request number: ${String(change.number)}`);
+  }
+  return `${change.owner}/${change.repo}`;
+}
+
+/**
+ * Computes an honest `Fieldstation` commit status from a stored ledger.
+ * Unknown, incomplete, stale, or unresolved items never coerce into `success`.
+ */
+export function computeCommitStatus(
+  ledger: Ledger & { readonly errors?: readonly LedgerError[] },
+): ComputedCommitStatus {
+  const entries = ledger.entries as unknown as readonly TypedEntry[];
+  const merged = entries.some((e) => e.kind === "merge");
+
+  if (merged) {
+    const report = auditorReport(ledger);
+    if (report.answers.changed.status !== "stated") {
+      throw new Error("Cannot compute commit status: merged head SHA is not established in the ledger");
+    }
+    const sha = report.answers.changed.facts.mergedHead;
+    const on = sha.slice(0, 7);
+    const landed = report.answers.changed.facts.landed;
+    const raised = report.flags.filter((f) => f.state === "raised");
+    const undetermined = report.flags.filter((f) => f.state === "undetermined");
+    const hasGaps = Object.values(report.gaps).some((g) => g.length > 0);
+
+    if (landed.relation === "differs-established") {
+      return {
+        sha,
+        context: PR_STATUS_CONTEXT,
+        state: "failure",
+        description: fitStatusDescription(`Landed ${landed.sha.slice(0, 7)} differs from merged head ${on}`),
+      };
+    }
+    if (raised.length > 0) {
+      return {
+        sha,
+        context: PR_STATUS_CONTEXT,
+        state: "failure",
+        description: fitStatusDescription(`Merged ${on} · ${raised.length} flag${raised.length === 1 ? "" : "s"} raised (${raised[0]!.id})`),
+      };
+    }
+    if (undetermined.length > 0 || landed.relation === "unknown" || hasGaps) {
+      return {
+        sha,
+        context: PR_STATUS_CONTEXT,
+        state: "pending",
+        description: fitStatusDescription(`Merged ${on} · verification incomplete or unknown`),
+      };
+    }
+    return {
+      sha,
+      context: PR_STATUS_CONTEXT,
+      state: "success",
+      description: fitStatusDescription(`Verified at merge on ${on} (${landed.relation})`),
+    };
+  }
+
+  const report = handoffReport(ledger);
+  const brief = handoffBrief(report);
+  if (brief.head === null || !FULL_SHA.test(brief.head)) {
+    throw new Error("Cannot compute commit status: PR head SHA is unknown");
+  }
+  const sha = brief.head;
+  const on = sha.slice(0, 7);
+  const ids = new Set(brief.attention.map((a) => a.id));
+
+  if (ids.has("failure-on-head")) {
+    return {
+      sha,
+      context: PR_STATUS_CONTEXT,
+      state: "failure",
+      description: fitStatusDescription(`Checks reported failure on ${on}`),
+    };
+  }
+  if (ids.has("changes-requested")) {
+    return {
+      sha,
+      context: PR_STATUS_CONTEXT,
+      state: "failure",
+      description: fitStatusDescription(`Changes requested on ${on}`),
+    };
+  }
+  if (brief.attention.length > 0 || brief.notKnown.length > 0) {
+    const lead =
+      ids.has("unread-sources")
+        ? "incomplete collection"
+        : ids.has("no-approval-for-head")
+          ? "no standing approval for head"
+          : ids.has("no-independent-person")
+            ? "no independent human approval"
+            : ids.has("requirement-unresolved")
+              ? "requirements unresolved"
+              : ids.has("ci-config-edit")
+                ? "CI config edited"
+                : `${brief.notKnown.length} unknown`;
+    return {
+      sha,
+      context: PR_STATUS_CONTEXT,
+      state: "pending",
+      description: fitStatusDescription(`Needs attention on ${on} · ${lead}`),
+    };
+  }
+
+  return {
+    sha,
+    context: PR_STATUS_CONTEXT,
+    state: "success",
+    description: fitStatusDescription(`Verified on ${on}`),
+  };
+}
+
+function githubHeaders(token: string, withJsonBody: boolean): Record<string, string> {
+  return {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${token}`,
+    "X-GitHub-Api-Version": apiVersion,
+    "User-Agent": "fieldstation-github",
+    ...(withJsonBody ? { "Content-Type": "application/json" } : {}),
+  };
+}
+
+/** Posts a `Fieldstation` commit status on an exact 40-char commit SHA. */
+export async function publishCommitStatus(
+  change: ChangeId,
+  commitSha: string,
+  state: PrStatusState,
+  description: string,
+  targetUrl: string | null,
+  token: string,
+  fetchFn: PublishFetch = fetch as unknown as PublishFetch,
+): Promise<{ readonly context: string; readonly state: PrStatusState; readonly description: string; readonly targetUrl: string | null }> {
+  const repo = validateRepo(change);
+  if (!FULL_SHA.test(commitSha)) {
+    throw new Error(`commitSha must be a full 40-character lowercase hex SHA`);
+  }
+  if (token === "") throw new Error("refusing to publish commit status without a token");
+  if (targetUrl !== null && !/^https?:\/\//.test(targetUrl)) {
+    throw new Error("targetUrl must be an http(s) URL");
+  }
+  const fitted = fitStatusDescription(description);
+  const payload = {
+    state,
+    context: PR_STATUS_CONTEXT,
+    description: fitted,
+    ...(targetUrl !== null ? { target_url: targetUrl } : {}),
+  };
+  const res = await fetchFn(`${apiRoot}/repos/${repo}/statuses/${commitSha}`, {
+    method: "POST",
+    headers: githubHeaders(token, true),
+    body: JSON.stringify(payload),
+    redirect: "manual",
+  });
+  if (res.status < 200 || res.status > 299) {
+    const text = (await res.text()).slice(0, 300);
+    throw new Error(`GitHub refused commit status on ${commitSha.slice(0, 7)} (HTTP ${res.status}): ${text}`);
+  }
+  return { context: PR_STATUS_CONTEXT, state, description: fitted, targetUrl };
+}
+
+/**
+ * Creates or updates a single Fieldstation PR comment identified by its hidden
+ * HTML marker (`<!-- fieldstation:brief[:<key>] -->`).
+ */
+export async function upsertPrComment(
+  change: ChangeId,
+  body: string,
+  token: string,
+  markerKey?: string,
+  fetchFn: PublishFetch = fetch as unknown as PublishFetch,
+): Promise<{ readonly status: "created" | "updated"; readonly id: string; readonly url: string }> {
+  const repo = validateRepo(change);
+  if (token === "") throw new Error("refusing to publish PR comment without a token");
+  if (containsSecret(body)) {
+    throw new Error("Refusing to publish PR comment: body appears to contain a secret or credential");
+  }
+
+  const marker = commentMarker(markerKey);
+  const fullBody = body.includes(marker) ? body : `${body.trimEnd()}\n\n${marker}\n`;
+
+  // Find existing comment carrying the marker (bounded to 10 pages / 1000 comments).
+  let existingId: number | null = null;
+  for (let page = 1; page <= 10; page++) {
+    const listRes = await fetchFn(`${apiRoot}/repos/${repo}/issues/${change.number}/comments?per_page=100&page=${page}`, {
+      method: "GET",
+      headers: githubHeaders(token, false),
+      redirect: "manual",
+    });
+    if (listRes.status < 200 || listRes.status > 299) break;
+    const raw = (await listRes.text()).trim();
+    const parsed = raw === "" ? [] : (JSON.parse(raw) as unknown);
+    if (!Array.isArray(parsed)) break;
+    for (const c of parsed) {
+      if (typeof c === "object" && c !== null && typeof (c as { body?: unknown }).body === "string" && (c as { body: string }).body.includes(marker)) {
+        const id = (c as { id?: unknown }).id;
+        if (typeof id === "number" && Number.isSafeInteger(id)) {
+          existingId = id;
+          break;
+        }
+      }
+    }
+    if (existingId !== null || parsed.length < 100) break;
+  }
+
+  if (existingId !== null) {
+    const patchRes = await fetchFn(`${apiRoot}/repos/${repo}/issues/comments/${existingId}`, {
+      method: "PATCH",
+      headers: githubHeaders(token, true),
+      body: JSON.stringify({ body: fullBody }),
+      redirect: "manual",
+    });
+    if (patchRes.status >= 200 && patchRes.status <= 299) {
+      const json = JSON.parse(await patchRes.text()) as { id?: unknown; html_url?: unknown };
+      if (typeof json.id === "number" && typeof json.html_url === "string") {
+        return { status: "updated", id: String(json.id), url: json.html_url };
+      }
+      throw new Error(`GitHub returned unexpected response while updating comment ${existingId}`);
+    }
+    if (patchRes.status !== 404 && patchRes.status !== 410) {
+      const text = (await patchRes.text()).slice(0, 300);
+      throw new Error(`GitHub refused updating PR comment ${existingId} (HTTP ${patchRes.status}): ${text}`);
+    }
+  }
+
+  const postRes = await fetchFn(`${apiRoot}/repos/${repo}/issues/${change.number}/comments`, {
+    method: "POST",
+    headers: githubHeaders(token, true),
+    body: JSON.stringify({ body: fullBody }),
+    redirect: "manual",
+  });
+  if (postRes.status < 200 || postRes.status > 299) {
+    const text = (await postRes.text()).slice(0, 300);
+    throw new Error(`GitHub refused posting PR comment on ${repo}#${change.number} (HTTP ${postRes.status}): ${text}`);
+  }
+  const json = JSON.parse(await postRes.text()) as { id?: unknown; html_url?: unknown };
+  if (typeof json.id !== "number" || typeof json.html_url !== "string") {
+    throw new Error(`GitHub returned unexpected response while posting PR comment on ${repo}#${change.number}`);
+  }
+  return { status: "created", id: String(json.id), url: json.html_url };
+}
+
+/**
+ * Orchestrates human-gated or CI-gated publishing of:
+ *   1. Additive Markdown PR Artifact (`--type generic --commit <sha> [--attach ...]`)
+ *      with graceful fallback when `gh-pr-artifact` or preview is unavailable.
+ *   2. Single upserted concise PR comment (linking to the PR Artifact if published).
+ *   3. `Fieldstation` commit status bound to the exact 40-char head SHA, with
+ *      `target_url` deep-linking to the PR Artifact (or PR comment fallback).
+ */
+export async function publishPrBrief(input: PublishBriefInput): Promise<PublishBriefResult> {
+  assertPublishGate(input.gate);
+  const repo = validateRepo(input.change);
+  if (!FULL_SHA.test(input.commitSha)) {
+    throw new Error("commitSha must be a full 40-character lowercase hex SHA");
+  }
+  if (containsSecret(input.briefMarkdown)) {
+    throw new Error("Refusing to publish: brief markdown appears to contain a secret or credential");
+  }
+  if (input.token === "" && (!input.skipComment || !input.skipStatus)) {
+    throw new Error("Refusing to publish without a GitHub token");
+  }
+
+  const notices: string[] = [];
+
+  // 1. Optional additive Markdown PR Artifact (graceful degradation if unavailable).
+  let artifact: PublishBriefResult["artifact"] = { status: "disabled", url: null };
+  if (!input.skipArtifact) {
+    let tempDir: string | null = null;
+    try {
+      let markdownPath = input.markdownPath;
+      if (markdownPath === undefined) {
+        tempDir = mkdtempSync(join(tmpdir(), "fieldstation-artifact-"));
+        markdownPath = join(tempDir, "brief.md");
+        writeFileSync(markdownPath, input.briefMarkdown, "utf8");
+      }
+      artifact = publishMarkdownPrArtifact(
+        {
+          repo,
+          pr: input.change.number,
+          name: input.artifactName ?? "verification-brief",
+          markdownPath,
+          commitSha: input.commitSha,
+          ...(input.attachments !== undefined ? { attachments: input.attachments } : {}),
+        },
+        input.execGh,
+      );
+      if (artifact.status === "skipped") {
+        notices.push(artifact.reason);
+      }
+    } finally {
+      if (tempDir !== null) rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Single upserted concise PR comment (always first-class alongside PR Artifacts).
+  let comment: PublishBriefResult["comment"] = { status: "disabled", url: null };
+  if (!input.skipComment) {
+    const artifactLink =
+      artifact.status === "published" && artifact.url !== null
+        ? `\n\n[View commit-bound PR Artifact](${artifact.url})`
+        : "";
+    const body = `${input.briefMarkdown.trimEnd()}${artifactLink}\n`;
+    comment = await upsertPrComment(input.change, body, input.token, input.commentKey, input.fetchFn);
+  }
+
+  // 3. `Fieldstation` commit status bound to the exact 40-char commit SHA.
+  let commitStatus: PublishBriefResult["commitStatus"] = { status: "disabled" };
+  if (!input.skipStatus) {
+    const targetUrl =
+      (artifact.status === "published" ? artifact.url : null) ??
+      (comment.status !== "disabled" ? comment.url : null);
+    const posted = await publishCommitStatus(
+      input.change,
+      input.commitSha,
+      input.status.state,
+      input.status.description,
+      targetUrl,
+      input.token,
+      input.fetchFn,
+    );
+    commitStatus = { status: "published", ...posted };
+  }
+
+  return {
+    commitSha: input.commitSha,
+    artifact,
+    comment,
+    commitStatus,
+    notices,
+  };
+}

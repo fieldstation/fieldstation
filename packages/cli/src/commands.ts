@@ -12,6 +12,7 @@ import {
   briefNames,
   collect,
   compileConfigToGovernance,
+  computeCommitStatus,
   deletionOf,
   headsNotInLedger,
   judge,
@@ -24,6 +25,7 @@ import {
   mergeGovernedWithConfig,
   openTenant,
   parsePrRef,
+  publishPrBrief,
   randomHex12,
   readCollectionLogFile,
   readFieldstationConfig,
@@ -33,10 +35,16 @@ import {
   resolveGitHubToken,
   retract,
   sameChange,
+  sendGet,
+  tokenUser,
   utcNow,
+  type ArtifactAttachment,
   type CollectDeps,
   type Command,
+  type GhExec,
   type LogError,
+  type PublishFetch,
+  type PublishGate,
   type RunEntry,
 } from "@fieldstation/github";
 
@@ -54,6 +62,8 @@ export interface CliRuntime {
   readonly cwd?: string;
   readonly collectDeps?: CollectDeps;
   readonly resolveToken?: (env: Readonly<Record<string, string | undefined>>) => string;
+  readonly publishFetch?: PublishFetch;
+  readonly execGh?: GhExec;
 }
 
 export interface CollectCommandArgs {
@@ -79,6 +89,20 @@ export interface ActionCommandArgs {
   readonly runBy: RunBy;
   readonly tier: OutputTier;
   readonly command: Command;
+}
+
+export interface PublishCommandArgs {
+  readonly change: ChangeId;
+  readonly tenantDir: string | undefined;
+  readonly ci: boolean;
+  readonly runBy: RunBy | undefined;
+  readonly confirmed: boolean;
+  readonly artifactName: string | undefined;
+  readonly attachments: readonly ArtifactAttachment[];
+  readonly skipArtifact: boolean;
+  readonly skipComment: boolean;
+  readonly skipStatus: boolean;
+  readonly json: boolean;
 }
 
 const TENANT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -212,6 +236,62 @@ export function parseBriefCommand(argv: readonly string[]): BriefCommandArgs | {
     change: parsed.change,
     tenantDir: parsed.one("--tenant"),
     tier: parsed.tier,
+  };
+}
+
+export function parsePublishCommand(argv: readonly string[]): PublishCommandArgs | { readonly error: string } {
+  const parsed = parseFlagsWithTier(argv, {
+    "--tenant": "one",
+    "--run-by": "one",
+    "--confirm": "switch",
+    "--ci": "switch",
+    "--artifact-name": "one",
+    "--attach": "many",
+    "--no-artifact": "switch",
+    "--no-comment": "switch",
+    "--no-status": "switch",
+  });
+  if ("error" in parsed) return parsed;
+  if (parsed.tier === "full") {
+    return { error: "fst publish supports default or --json output (not --full)" };
+  }
+  const ci = parsed.has("--ci");
+  const confirmed = parsed.has("--confirm");
+  const rawRunBy = parsed.one("--run-by");
+  let runBy: RunBy | undefined;
+  if (rawRunBy !== undefined) {
+    const checked = parseRunBy(rawRunBy);
+    if (typeof checked !== "string") return checked;
+    runBy = checked;
+  }
+
+  if (!ci) {
+    if (runBy === "agent") {
+      return { error: "Publishing to GitHub is strictly human-gated: --run-by agent is refused" };
+    }
+    if (runBy !== "person" || !confirmed) {
+      return { error: "Local publishing is human-gated: pass both --run-by person and --confirm (or run in GitHub Actions with --ci)" };
+    }
+  }
+
+  const attachments: ArtifactAttachment[] = parsed.many("--attach").map((spec) => {
+    const hashIdx = spec.indexOf("#");
+    if (hashIdx === -1) return { filePath: spec };
+    return { filePath: spec.slice(0, hashIdx), altText: spec.slice(hashIdx + 1) };
+  });
+
+  return {
+    change: parsed.change,
+    tenantDir: parsed.one("--tenant"),
+    ci,
+    runBy,
+    confirmed,
+    artifactName: parsed.one("--artifact-name"),
+    attachments,
+    skipArtifact: parsed.has("--no-artifact"),
+    skipComment: parsed.has("--no-comment"),
+    skipStatus: parsed.has("--no-status"),
+    json: parsed.tier === "agent",
   };
 }
 
@@ -557,5 +637,125 @@ export function runBriefCommand(args: BriefCommandArgs, runtime: CliRuntime = {}
     };
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+  }
+}
+
+export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRuntime = {}): Promise<CliResult> {
+  const env = runtime.env ?? process.env;
+  const errLines: string[] = [];
+  const warn = (line: string) => errLines.push(line);
+
+  let gate: PublishGate;
+  if (args.ci) {
+    if (env.GITHUB_ACTIONS !== "true") {
+      return {
+        code: 2,
+        stdout: "",
+        stderr: "--ci publishing is only permitted inside GitHub Actions (GITHUB_ACTIONS=true); locally pass --run-by person --confirm.\n",
+      };
+    }
+    gate = { kind: "ci", workflow: env.GITHUB_WORKFLOW?.trim() || "github-actions" };
+  } else {
+    if (args.runBy !== "person" || !args.confirmed) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr: "Local publishing is strictly human-gated: pass --run-by person --confirm.\n",
+      };
+    }
+    gate = { kind: "human", runBy: "person", confirmed: true };
+  }
+
+  const root = defaultTenantDir(args.tenantDir, env);
+  const pr = `${args.change.owner}/${args.change.repo}#${args.change.number}`;
+  if (!existsSync(join(root, "tenant.json"))) {
+    return { code: 1, stdout: "", stderr: `${root} has no tenant.json; run \`fst collect ${pr}\` first.\n` };
+  }
+
+  let token: string;
+  try {
+    token = (runtime.resolveToken ?? resolveGitHubToken)(env);
+  } catch (e) {
+    return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
+  }
+
+  try {
+    const tenant = openTenant(root, undefined);
+    const path = ledgerFile(tenant, args.change);
+    if (!existsSync(path)) {
+      return { code: 1, stdout: "", stderr: `No ledger for ${pr} in tenant ${tenant.id} (${path}); run \`fst collect ${pr}\` first.\n` };
+    }
+
+    const read = readLedgerFile(path);
+    const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
+    let latestLine: string | null = null;
+    if (log.errors.length === 0) {
+      const cut = headsNotInLedger(log.entries, args.change, read.entries)[0];
+      if (cut !== undefined) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `${path} doesn't hold entry ${cut.ledger.head!.seq} as ${cut.kind} ${logEntryId(cut)} left it: refusing to publish from a modified ledger.\n`,
+        };
+      }
+      const latestRun = log.entries.findLast((e): e is RunEntry => e.kind === "run" && sameChange(e.change, args.change)) ?? null;
+      latestLine = logLine(latestRun);
+    }
+
+    const computed = computeCommitStatus(read);
+    const names = readNamesSafe(tenant.identityMap, read, warn);
+    const brief = formatLedgerOutput(read, { tier: "human", names, logLine: latestLine });
+
+    // Scope comment upsert per actor (CI vs GitHub numeric user ID) with zero login PII in marker.
+    let commentKey = args.ci ? "ci" : "local";
+    if (!args.ci && !args.skipComment) {
+      const userRes = await sendGet(tokenUser, token, runtime.collectDeps?.fetchFn);
+      const id = (userRes.body as { id?: unknown } | null)?.id;
+      if (userRes.status !== null && userRes.status >= 200 && userRes.status <= 299 && typeof id === "number" && Number.isSafeInteger(id)) {
+        commentKey = `user-${id}`;
+      }
+    }
+
+    const published = await publishPrBrief({
+      change: args.change,
+      commitSha: computed.sha,
+      status: { state: computed.state, description: computed.description },
+      briefMarkdown: brief.text,
+      gate,
+      token,
+      commentKey,
+      ...(args.artifactName !== undefined ? { artifactName: args.artifactName } : {}),
+      ...(args.attachments.length > 0 ? { attachments: args.attachments } : {}),
+      skipArtifact: args.skipArtifact,
+      skipComment: args.skipComment,
+      skipStatus: args.skipStatus,
+      ...(runtime.publishFetch !== undefined ? { fetchFn: runtime.publishFetch } : {}),
+      ...(runtime.execGh !== undefined ? { execGh: runtime.execGh } : {}),
+    });
+
+    for (const notice of published.notices) warn(`Notice: ${notice}`);
+
+    if (args.json) {
+      return {
+        code: 0,
+        stdout: `${JSON.stringify(published, null, 2)}\n`,
+        stderr: errLines.length > 0 ? `${errLines.join("\n")}\n` : "",
+      };
+    }
+
+    const lines = [
+      `Published ${pr} at ${computed.sha.slice(0, 7)}:`,
+      `- Commit status: ${published.commitStatus.status === "disabled" ? "disabled" : `${published.commitStatus.context} = ${published.commitStatus.state} (${published.commitStatus.description})`}`,
+      `- PR comment: ${published.comment.status === "disabled" ? "disabled" : `${published.comment.status} (${published.comment.url})`}`,
+      `- PR Artifact: ${published.artifact.status === "published" ? `published${published.artifact.url ? ` (${published.artifact.url})` : ""}` : published.artifact.status === "skipped" ? `skipped (${published.artifact.reason})` : "disabled"}`,
+    ];
+    return {
+      code: 0,
+      stdout: `${lines.join("\n")}\n`,
+      stderr: errLines.length > 0 ? `${errLines.join("\n")}\n` : "",
+    };
+  } catch (e) {
+    warn(errMessage(e));
+    return { code: 1, stdout: "", stderr: `${errLines.join("\n")}\n` };
   }
 }

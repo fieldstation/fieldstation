@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  apiRoot,
+  tokenUser,
+  type Fetch,
+  type GitHubResponse,
+  type PublishBriefResult,
+  type PublishFetch,
+} from "@fieldstation/github";
+
+import { runCli } from "../src/main.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "fieldstation-publish-cli-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const BASE_SHA = "1111111111111111111111111111111111111111";
+const MERGE_BASE_SHA = "2222222222222222222222222222222222222222";
+const HEAD_SHA = "6030aa0badb9399f4fc1a44abe9cdb04fcf7d3dc";
+const TREE_SHA = "6666666666666666666666666666666666666666";
+const AUTHOR = { id: 101, login: "alice-dev", type: "User" };
+const ROOT = "GET /repos/acme/shop";
+const page1 = (p: string) => `${ROOT}/${p}${p.includes("?") ? "&" : "?"}per_page=100&page=1`;
+
+function collectResponses(): Map<string, GitHubResponse> {
+  return new Map<string, GitHubResponse>([
+    [tokenUser, { status: 200, body: AUTHOR }],
+    [
+      `${ROOT}/pulls/9`,
+      {
+        status: 200,
+        body: {
+          number: 9,
+          state: "open",
+          merged: false,
+          merge_commit_sha: null,
+          merged_at: null,
+          merged_by: null,
+          created_at: "2026-12-17T09:00:00Z",
+          user: AUTHOR,
+          head: { sha: HEAD_SHA },
+          base: { sha: BASE_SHA },
+          commits: 1,
+          changed_files: 1,
+          body: "Feature update",
+        },
+      },
+    ],
+    [page1("pulls/9/reviews"), { status: 200, body: [] }],
+    [
+      page1("pulls/9/commits"),
+      {
+        status: 200,
+        body: [
+          {
+            sha: HEAD_SHA,
+            commit: { message: "Update", committer: { date: "2026-12-17T09:10:00Z" }, tree: { sha: TREE_SHA } },
+            parents: [{ sha: MERGE_BASE_SHA }],
+          },
+        ],
+      },
+    ],
+    [page1("pulls/9/files"), { status: 200, body: [{ filename: "src/app.ts", previous_filename: null }] }],
+    [`${ROOT}/compare/${BASE_SHA}...${HEAD_SHA}?per_page=1`, { status: 200, body: { merge_base_commit: { sha: MERGE_BASE_SHA } } }],
+    [page1(`commits/${HEAD_SHA}/check-runs?filter=all`), { status: 200, body: { check_runs: [] } }],
+    [page1(`commits/${HEAD_SHA}/statuses`), { status: 200, body: [] }],
+    [
+      `${ROOT}/commits/${HEAD_SHA}`,
+      {
+        status: 200,
+        body: {
+          sha: HEAD_SHA,
+          commit: { committer: { date: "2026-12-17T09:10:00Z" }, tree: { sha: TREE_SHA } },
+          parents: [{ sha: MERGE_BASE_SHA }],
+          files: [{ filename: "src/app.ts" }],
+        },
+      },
+    ],
+    [
+      `${ROOT}/commits/${MERGE_BASE_SHA}`,
+      {
+        status: 200,
+        body: {
+          sha: MERGE_BASE_SHA,
+          commit: { committer: { date: "2026-12-16T09:00:00Z" }, tree: { sha: TREE_SHA } },
+          parents: [],
+          files: [],
+        },
+      },
+    ],
+  ]);
+}
+
+describe("fst publish CLI: human-gating, commit status, PR comment, and graceful artifact fallback", () => {
+  test("refuses --run-by agent, missing --confirm, and --ci outside GitHub Actions", async () => {
+    const agent = await runCli(["publish", "acme/shop#9", "--run-by", "agent", "--confirm"]);
+    assert.equal(agent.code, 2);
+    assert.match(agent.stderr, /human-gated.*--run-by agent/);
+
+    const unconfirmed = await runCli(["publish", "acme/shop#9", "--run-by", "person"]);
+    assert.equal(unconfirmed.code, 2);
+    assert.match(unconfirmed.stderr, /--confirm/);
+
+    const fakeCi = await runCli(["publish", "acme/shop#9", "--ci"], { env: {} });
+    assert.equal(fakeCi.code, 2);
+    assert.match(fakeCi.stderr, /GITHUB_ACTIONS=true/);
+  });
+
+  test("publishes SHA-bound commit status, sanitized upserted comment, and Markdown PR Artifact (with graceful fallback)", async () => {
+    const tenantDir = join(dir, "pub-tenant");
+    const responses = collectResponses();
+    let n = 0;
+    const fetchFn: Fetch = async (url) => {
+      const req = `GET ${url.slice(apiRoot.length)}`;
+      const r = responses.get(req) ?? { status: 404, body: { message: "Not Found" } };
+      return { status: r.status ?? 500, headers: { get: () => null }, text: async () => JSON.stringify(r.body) };
+    };
+
+    const collected = await runCli(["collect", "acme/shop#9", "--tenant", tenantDir, "--tenant-id", "acme"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "tok" },
+      resolveToken: () => "tok",
+      collectDeps: { now: () => "2026-12-17T10:00:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+    });
+    assert.equal(collected.code, 0, collected.stderr);
+
+    const postedComments: string[] = [];
+    const postedStatuses: { url: string; body: Record<string, unknown> }[] = [];
+    const publishFetch: PublishFetch = async (url, init) => {
+      if (init.method === "GET" && url.includes("/comments")) return { status: 200, text: async () => "[]" };
+      if (init.method === "POST" && url.endsWith("/comments")) {
+        postedComments.push((JSON.parse(init.body!) as { body: string }).body);
+        return {
+          status: 201,
+          text: async () => JSON.stringify({ id: 888, html_url: "https://github.com/acme/shop/pull/9#issuecomment-888" }),
+        };
+      }
+      if (init.method === "POST" && url.includes("/statuses/")) {
+        postedStatuses.push({ url, body: JSON.parse(init.body!) as Record<string, unknown> });
+        return { status: 201, text: async () => "{}" };
+      }
+      return { status: 404, text: async () => "{}" };
+    };
+
+    // 1. Human-confirmed local publish with missing gh-pr-artifact -> degrades gracefully and succeeds!
+    const localPub = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--attach", "./shot.png#Login screen", "--json"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:05:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+        execGh: () => ({ status: 1, stdout: "", stderr: 'unknown command "pr-artifact" for "gh"' }),
+      },
+    );
+    assert.equal(localPub.code, 0, localPub.stderr);
+    assert.match(localPub.stderr, /Notice:.*gh-pr-artifact/);
+    const localResult = JSON.parse(localPub.stdout) as PublishBriefResult;
+    assert.equal(localResult.commitSha, HEAD_SHA);
+    assert.equal(localResult.artifact.status, "skipped");
+    assert.equal(localResult.comment.status, "created");
+    assert.equal(localResult.commitStatus.status, "published");
+    assert.equal(postedStatuses[0]!.url, `${apiRoot}/repos/acme/shop/statuses/${HEAD_SHA}`);
+    assert.equal(postedStatuses[0]!.body.context, "Fieldstation");
+    assert.equal(postedStatuses[0]!.body.target_url, "https://github.com/acme/shop/pull/9#issuecomment-888");
+    assert.equal(/(?<![A-Za-z0-9_`])@[A-Za-z0-9]/.test(postedComments[0]!), false, "published comment must have zero bare @mentions");
+    assert.match(postedComments[0]!, /<!-- fieldstation:brief:user-101 -->/);
+
+    // 2. CI publish with PR Artifact enabled succeeds and deep-links commit status to artifact URL
+    const ciPub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--ci"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "tok", GITHUB_ACTIONS: "true", GITHUB_WORKFLOW: "CI" },
+      resolveToken: () => "tok",
+      publishFetch,
+      execGh: (args) => {
+        assert.ok(args.includes("--type"));
+        assert.ok(args.includes("generic"));
+        assert.ok(args.includes(HEAD_SHA));
+        assert.equal(args.includes("embedded_html"), false);
+        return { status: 0, stdout: "https://github.com/acme/shop/pull/9/artifacts/55\n", stderr: "" };
+      },
+    });
+    assert.equal(ciPub.code, 0, ciPub.stderr);
+    assert.match(ciPub.stdout, /PR Artifact: published \(https:\/\/github\.com\/acme\/shop\/pull\/9\/artifacts\/55\)/);
+    assert.equal(postedStatuses[1]!.body.target_url, "https://github.com/acme/shop/pull/9/artifacts/55");
+  });
+});

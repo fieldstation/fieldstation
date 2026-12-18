@@ -3,9 +3,11 @@ import {
   parseActionCommand,
   parseBriefCommand,
   parseCollectCommand,
+  parsePublishCommand,
   runActionCommand,
   runBriefCommand,
   runCollectCommand,
+  runPublishCommand,
   type CliResult,
   type CliRuntime,
 } from "./commands.ts";
@@ -26,6 +28,7 @@ export const USAGE = [
   "  fst judge <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --value human-confirmed-in-scope|needs-review|insufficient --scope <text> --reason <text> [--evidence <id>]... [--covers-whole-criterion] [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst accept-risk <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --scope <text> --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst retract <owner>/<repo>#<pr> <item-id> --run-by person|agent --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
+  "  fst publish <owner>/<repo>#<pr> --run-by person --confirm [--tenant <dir>] [--artifact-name <name>] [--attach <file[#alt]>]... [--no-artifact] [--no-comment] [--no-status] [--json]",
   "  fst verify <pr-or-url>                            Run local credential-blind behavioral verification",
   "  fst triage <run-id>                               Open ephemeral localhost review page for human-gated publish",
   "",
@@ -61,6 +64,14 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
       return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
     }
     return runBriefCommand(parsed, runtime);
+  }
+
+  if (command === "publish") {
+    const parsed = parsePublishCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runPublishCommand(parsed, runtime);
   }
 
   if (OPERATOR_COMMANDS.has(command)) {
