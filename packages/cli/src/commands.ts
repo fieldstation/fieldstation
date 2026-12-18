@@ -70,6 +70,8 @@ export interface CliRuntime {
   readonly resolveToken?: (env: Readonly<Record<string, string | undefined>>) => string;
   readonly publishFetch?: PublishFetch;
   readonly execGh?: GhExec;
+  /** Opaque runtime overrides forwarded exclusively to the lazy-loaded `verify-command.ts`. */
+  readonly verifyRuntime?: unknown;
 }
 
 export interface CollectCommandArgs {

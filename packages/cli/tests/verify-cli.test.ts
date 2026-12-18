@@ -1,0 +1,391 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  EVIDENCE_BUNDLE_SCHEMA,
+  validateEvidenceBundle,
+  type VerificationEvidenceBundle,
+} from "@fieldstation/core";
+import {
+  apiRoot,
+  sha256Hex,
+  tokenUser,
+  type Fetch,
+  type GitHubResponse,
+  type PublishFetch,
+} from "@fieldstation/github";
+import {
+  MemorySecretStore,
+  SHOWN_IN_FRAME_EXPR,
+  saveAccessToKeyring,
+  type CdpEventListener,
+  type CdpTransport,
+} from "@fieldstation/verifier";
+
+import { runCli } from "../src/main.ts";
+import { AGENT_VERIFY_SCHEMA, type VerifyRuntime } from "../src/verify-command.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "fieldstation-verify-cli-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const BASE_SHA = "1111111111111111111111111111111111111111";
+const MERGE_BASE_SHA = "2222222222222222222222222222222222222222";
+const HEAD_SHA = "6030aa0badb9399f4fc1a44abe9cdb04fcf7d3dc";
+const TREE_SHA = "6666666666666666666666666666666666666666";
+const AUTHOR = { id: 101, login: "alice-dev", type: "User" };
+const ROOT = "GET /repos/acme/shop";
+const page1 = (p: string) => `${ROOT}/${p}${p.includes("?") ? "&" : "?"}per_page=100&page=1`;
+
+class FakeTransport implements CdpTransport {
+  readonly #listeners = new Map<string, CdpEventListener[]>();
+  pageUrl = "about:blank";
+  shownText = "Checkout total $0.00";
+  pngBase64 = Buffer.from("verified-checkout-png-bytes").toString("base64");
+
+  async send(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+  ): Promise<Record<string, unknown>> {
+    if (method === "Target.createBrowserContext") return { browserContextId: "ctx-1" };
+    if (method === "Target.createTarget") return { targetId: "tgt-1" };
+    if (method === "Target.attachToTarget") return { sessionId: "sid-1" };
+    if (method === "Page.navigate") {
+      this.pageUrl = String(params.url ?? "about:blank");
+      this.emit(
+        "Network.responseReceived",
+        { requestId: "req-1", type: "Document", response: { url: this.pageUrl, status: 200 } },
+        sessionId,
+      );
+      return { frameId: "f1" };
+    }
+    if (method === "Page.captureScreenshot") return { data: this.pngBase64 };
+    if (method === "Network.getCookies") return { cookies: [] };
+    if (method === "Runtime.evaluate") {
+      const expr = String(params.expression ?? "");
+      if (expr === SHOWN_IN_FRAME_EXPR) return { result: { value: this.shownText } };
+      if (expr.includes("querySelectorAll('meta')")) {
+        return { result: { value: { url: this.pageUrl, contents: [HEAD_SHA] } } };
+      }
+      if (expr.includes("localStorage.length")) return { result: { value: [] } };
+      if (expr.includes("document.querySelectorAll(\"a[href]")) {
+        return { result: { value: { title: "Checkout", url: this.pageUrl, text: "Total $0.00", interactive: [] } } };
+      }
+    }
+    return {};
+  }
+
+  on(method: string, listener: CdpEventListener, sessionId = "*"): void {
+    const key = `${sessionId}:${method}`;
+    const list = this.#listeners.get(key) ?? [];
+    list.push(listener);
+    this.#listeners.set(key, list);
+  }
+
+  emit(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    for (const fn of this.#listeners.get(`${sessionId ?? ""}:${method}`) ?? []) fn(params, sessionId);
+    for (const fn of this.#listeners.get(`*:${method}`) ?? []) fn(params, sessionId);
+  }
+
+  async close(): Promise<void> {}
+}
+
+function buildPrResponses(): Map<string, GitHubResponse> {
+  return new Map<string, GitHubResponse>([
+    [tokenUser, { status: 200, body: AUTHOR }],
+    [
+      `${ROOT}/pulls/9`,
+      {
+        status: 200,
+        body: {
+          number: 9,
+          state: "open",
+          merged: false,
+          merge_commit_sha: null,
+          merged_at: null,
+          merged_by: null,
+          created_at: "2026-12-18T09:00:00Z",
+          user: AUTHOR,
+          head: { sha: HEAD_SHA },
+          base: { sha: BASE_SHA },
+          commits: 1,
+          changed_files: 1,
+          body: "Checkout fix",
+        },
+      },
+    ],
+    [page1("pulls/9/reviews"), { status: 200, body: [] }],
+    [
+      page1("pulls/9/commits"),
+      {
+        status: 200,
+        body: [
+          {
+            sha: HEAD_SHA,
+            commit: { message: "Fix checkout", committer: { date: "2026-12-18T09:10:00Z" }, tree: { sha: TREE_SHA } },
+            parents: [{ sha: MERGE_BASE_SHA }],
+          },
+        ],
+      },
+    ],
+    [page1("pulls/9/files"), { status: 200, body: [{ filename: "src/checkout/pay.ts", previous_filename: null }] }],
+    [`${ROOT}/compare/${BASE_SHA}...${HEAD_SHA}?per_page=1`, { status: 200, body: { merge_base_commit: { sha: MERGE_BASE_SHA } } }],
+    [page1(`commits/${HEAD_SHA}/check-runs?filter=all`), { status: 200, body: { check_runs: [] } }],
+    [page1(`commits/${HEAD_SHA}/statuses`), { status: 200, body: [] }],
+    [
+      `${ROOT}/commits/${HEAD_SHA}`,
+      {
+        status: 200,
+        body: {
+          sha: HEAD_SHA,
+          commit: { committer: { date: "2026-12-18T09:10:00Z" }, tree: { sha: TREE_SHA } },
+          parents: [{ sha: MERGE_BASE_SHA }],
+          files: [{ filename: "src/checkout/pay.ts" }],
+        },
+      },
+    ],
+    [
+      `${ROOT}/commits/${MERGE_BASE_SHA}`,
+      {
+        status: 200,
+        body: {
+          sha: MERGE_BASE_SHA,
+          commit: { committer: { date: "2026-12-17T09:00:00Z" }, tree: { sha: TREE_SHA } },
+          parents: [],
+          files: [],
+        },
+      },
+    ],
+  ]);
+}
+
+function visibleLinesOutsideDetails(markdown: string): string[] {
+  return markdown.replace(/<details>[\s\S]*?<\/details>/g, "<details>...</details>").trimEnd().split("\n");
+}
+
+describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and publish handoff", () => {
+  test("refuses raw secrets and embedded credentials on the command line", async () => {
+    const embedded = await runCli(["verify", "https://qa:password123@staging.example.com"]);
+    assert.equal(embedded.code, 2);
+    assert.match(embedded.stderr, /Refusing.*keyring/i);
+
+    const queryTok = await runCli(["verify", "acme/shop#9", "--url", "https://staging.example.com/?token=secret123456"]);
+    assert.equal(queryTok.code, 2);
+    assert.match(queryTok.stderr, /Refusing raw secret/i);
+
+    const ghTok = await runCli(["verify", "acme/shop#9", "--url", "https://staging.example.com", "--model", "ghp_123456789012345678901234567890123456"]);
+    assert.equal(ghTok.code, 2);
+    assert.match(ghTok.stderr, /Refusing raw secret/i);
+  });
+
+  test("runs credential-blind verify end-to-end across all 3 tiers, ingests to ledger, and hands off to fst publish --run", async () => {
+    const workDir = join(dir, "repo");
+    const tenantDir = join(dir, "verify-tenant");
+    const configPath = join(dir, ".fieldstation.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        version: "v1",
+        policies: [
+          {
+            id: "checkout",
+            risk: "high",
+            paths: ["src/checkout/**"],
+            text: "Checkout flows must be verified in the browser.",
+            depth: "deep",
+          },
+        ],
+        profiles: {
+          staging: {
+            origin: "https://staging.example.com",
+            buildMetaTag: "fieldstation-build",
+          },
+        },
+      }),
+    );
+
+    const secretStore = new MemorySecretStore();
+    await saveAccessToKeyring(secretStore, "staging-qa", {
+      basicAuth: { username: "qa", password: "KeyringPassword!" },
+      headers: { "X-Staging": "keyring-header-secret" },
+    });
+
+    const responses = buildPrResponses();
+    let rand = 0;
+    const fetchFn: Fetch = async (url) => {
+      const req = `GET ${url.slice(apiRoot.length)}`;
+      const r = responses.get(req) ?? { status: 404, body: { message: "Not Found" } };
+      return { status: r.status ?? 500, headers: { get: () => null }, text: async () => JSON.stringify(r.body) };
+    };
+
+    const makeVerifyRuntime = (runId: string): VerifyRuntime => ({
+      transport: new FakeTransport(),
+      secretStore,
+      runId,
+      now: () => "2026-12-18T10:00:00Z",
+      sessionDriver: async ({ mcp }) => {
+        const shotResp = await mcp.handleRequest({
+          id: 1,
+          method: "tools/call",
+          params: { name: "screenshot", arguments: { label: "checkout" } },
+        });
+        const shot = JSON.parse(
+          ((shotResp?.result as { content: { text: string }[] }).content[0]!).text,
+        ) as { sha256: string };
+        await mcp.handleRequest({
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "report_check",
+            arguments: {
+              id: "chk-1",
+              text: "Checkout discount clamps at zero",
+              source: "ticket",
+              outcome: "passed",
+              basis: "seen",
+              evidence_hashes: [shot.sha256],
+              reason: "Saw $0.00 total in browser",
+            },
+          },
+        });
+        return { end: "completed", model: "claude-sonnet-4-6", summary: "Verified checkout", exitCode: 0 };
+      },
+    });
+
+    // 1. Default human tier + --ingest + --restricted + --credential-slot
+    const humanRes = await runCli(
+      [
+        "verify",
+        "acme/shop#9",
+        "--profile",
+        "staging",
+        "--config",
+        configPath,
+        "--tenant",
+        tenantDir,
+        "--tenant-id",
+        "acme",
+        "--head-sha",
+        HEAD_SHA,
+        "--restricted",
+        "--credential-slot",
+        "staging-qa",
+        "--ingest",
+      ],
+      {
+        cwd: workDir,
+        env: { GITHUB_TOKEN: "tok", USER: "alice" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-18T10:01:00Z", random: () => (++rand).toString(16).padStart(12, "0"), fetchFn },
+        verifyRuntime: makeVerifyRuntime("verify-run-01"),
+      },
+    );
+    assert.equal(humanRes.code, 0, humanRes.stderr);
+    assert.match(humanRes.stdout, /# Local verification: acme\/shop#9/);
+    assert.match(humanRes.stdout, /\*\*Provenance:\*\* `claimed` · \*\*Sufficiency:\*\* `unknown`/);
+    assert.match(humanRes.stdout, /2 passwords hidden from agent/);
+    assert.match(humanRes.stdout, /<details>/);
+    assert.equal(humanRes.stdout.includes("KeyringPassword!"), false, "secret must never appear in stdout");
+    assert.equal(humanRes.stdout.includes("keyring-header-secret"), false, "secret must never appear in stdout");
+    assert.ok(visibleLinesOutsideDetails(humanRes.stdout).length <= 24);
+
+    // Check persisted run folder
+    const bundlePath = join(tenantDir, "runs", "verify-run-01", "bundle.json");
+    const replayPath = join(tenantDir, "runs", "verify-run-01", "replay.json");
+    assert.equal(existsSync(bundlePath), true);
+    assert.equal(existsSync(replayPath), true);
+    const savedBundle = JSON.parse(readFileSync(bundlePath, "utf8")) as VerificationEvidenceBundle;
+    assert.equal(savedBundle.schema, EVIDENCE_BUNDLE_SCHEMA);
+    assert.deepEqual(validateEvidenceBundle(savedBundle, sha256Hex), []);
+    assert.equal(savedBundle.human_post, null);
+    assert.equal(readFileSync(bundlePath, "utf8").includes("KeyringPassword!"), false);
+
+    // 2. Agent JSON tier (`--json`)
+    const jsonRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/checkout",
+        "--tenant",
+        tenantDir,
+        "--restricted",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: makeVerifyRuntime("verify-run-02"),
+      },
+    );
+    assert.equal(jsonRes.code, 0, jsonRes.stderr);
+    const agentOut = JSON.parse(jsonRes.stdout) as {
+      schema: string;
+      runId: string;
+      grade: { provenance: string; sufficiency: string };
+      captures: { sha256: string }[];
+    };
+    assert.equal(agentOut.schema, AGENT_VERIFY_SCHEMA);
+    assert.equal(agentOut.runId, "verify-run-02");
+    assert.equal(agentOut.grade.provenance, "claimed");
+    assert.equal(agentOut.grade.sufficiency, "unknown");
+    assert.equal(agentOut.captures.length, 1);
+
+    // 3. Full auditor tier (`--full`)
+    const fullRes = await runCli(
+      ["verify", "https://staging.example.com/checkout", "--tenant", tenantDir, "--full"],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: makeVerifyRuntime("verify-run-03"),
+      },
+    );
+    assert.equal(fullRes.code, 0, fullRes.stderr);
+    const fullOut = JSON.parse(fullRes.stdout) as {
+      bundle: VerificationEvidenceBundle;
+      replay: { schema: string; frames: unknown[] };
+    };
+    assert.equal(fullOut.bundle.schema, EVIDENCE_BUNDLE_SCHEMA);
+    assert.equal(fullOut.replay.schema, "fieldstation-replay/1");
+
+    // 4. Two-stage handoff: `fst brief` sees the ingested local bundle, and human-gated `fst publish --run` attaches capture!
+    const briefRes = await runCli(["brief", "acme/shop#9", "--tenant", tenantDir, "--json"]);
+    assert.equal(briefRes.code, 0, briefRes.stderr);
+    assert.match(briefRes.stdout, /fieldstation\/verify/);
+
+    let ghArgs: readonly string[] = [];
+    const publishFetch: PublishFetch = async (url, init) => {
+      if (init.method === "GET" && url.includes("/comments")) return { status: 200, text: async () => "[]" };
+      if (init.method === "POST" && url.endsWith("/comments")) {
+        return { status: 201, text: async () => JSON.stringify({ id: 500, html_url: "https://github.com/acme/shop/pull/9#issuecomment-500" }) };
+      }
+      if (init.method === "POST" && url.includes("/statuses/")) return { status: 201, text: async () => "{}" };
+      return { status: 404, text: async () => "{}" };
+    };
+    const pubRes = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--run", "verify-run-01"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-18T10:05:00Z", random: () => (++rand).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+        execGh: (args) => {
+          ghArgs = args;
+          return { status: 0, stdout: "https://github.com/acme/shop/pull/9/artifacts/99\n", stderr: "" };
+        },
+      },
+    );
+    assert.equal(pubRes.code, 0, pubRes.stderr);
+    assert.ok(ghArgs.some((a) => a.includes("01-checkout-")));
+  });
+
+  test("AGENTS.md DAG: only verify-command.ts in packages/cli imports @fieldstation/verifier", () => {
+    const cliSrcDir = new URL("../src/", import.meta.url);
+    const cliFiles = readdirSync(cliSrcDir).filter((f) => f.endsWith(".ts"));
+    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
+    const importers = cliFiles.filter((f) => importVerifier.test(readFileSync(new URL(f, cliSrcDir), "utf8")));
+    assert.deepEqual(importers, ["verify-command.ts"]);
+  });
+});
