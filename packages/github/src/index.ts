@@ -23,6 +23,15 @@ export {
   type CollectResult,
 } from './collect.ts';
 export {
+  assertBundleMatchesChange,
+  bundleMatchesPublishHead,
+  formatRunVerificationSection,
+  readEvidenceBundleFile,
+  readLocalRun,
+  type LocalVerificationRun,
+  type VerifiedLocalCapture,
+} from './evidence-bundle.ts';
+export {
   compileConfigToGovernance,
   containsPersonalData,
   containsSecret,

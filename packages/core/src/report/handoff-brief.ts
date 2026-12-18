@@ -40,7 +40,7 @@ export type CheckOnCommit = {
   readonly name: string;
   readonly source: Run['source'];
   /** How its runs name the commit: ran on it, on a merge of it into the base, or posted to it. */
-  readonly ranOn: Exclude<RanOn['basis'], 'unknown'>;
+  readonly ranOn: Exclude<RanOn['basis'], 'unknown' | 'mismatch-stated'>;
   /** For a commit status: the account that posted it, and whether that is the PR's author. Null otherwise. */
   readonly poster: { readonly actor: string | null; readonly isAuthor: 'yes' | 'no' | 'unknown' } | null;
   readonly attempts: readonly {

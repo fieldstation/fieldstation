@@ -1,6 +1,10 @@
 export { assertNever } from './assert-never.ts';
+export * from './evidence/bundle.ts';
 export * from './evidence/dimensions.ts';
 export * from './evidence/summary-label.ts';
+export * from './verifier/guarantees.ts';
+export * from './verifier/risk.ts';
+export * from './verifier/verdict.ts';
 export * from './input/collected.ts';
 export * from './input/validate.ts';
 export * from './ledger/ledger.ts';

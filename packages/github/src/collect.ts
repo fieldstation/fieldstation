@@ -9,9 +9,10 @@
 
 import { existsSync } from 'node:fs';
 
-import { appendToLedger, buildLedger, type ChangeId, type CollectedInput, type CollectionStep, type Governance, type LedgerEntry, type ReadResult } from '@fieldstation/core';
+import { appendToLedger, buildLedger, evidenceBundleToCollectedItem, type ChangeId, type CollectedInput, type CollectionStep, type EvidenceItem, type Governance, type LedgerEntry, type ReadResult } from '@fieldstation/core';
 
 import { actorDiffersUnrecorded, appendRunToLog, readCollectionLogFile, type LedgerOutcome, type RunRecord, type Source, type Unrecorded } from './collection-log.ts';
+import { assertBundleMatchesChange, readEvidenceBundleFile } from './evidence-bundle.ts';
 import { mapResponses, requestsNeeded, resultOf, type ActorFor, type GitHubResponse } from './github-mapping.ts';
 import { sendGet, type Fetch } from './github-request.ts';
 import { lookupSource, noGovernedInputs, resolveRoster, rosterLookups } from './governed-file.ts';
@@ -57,6 +58,7 @@ export async function collect(
   deps: CollectDeps,
   full = false,
   skipReport = false,
+  bundlePaths: readonly string[] = [],
 ): Promise<CollectResult> {
   const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
   if (log.errors.length > 0) {
@@ -88,6 +90,12 @@ export async function collect(
     const { map, governed } = beforeRequests(change, { path, read }, tenant, governedInput, log.entries);
     const seen = resolver(map, deps.random);
     actorFor = seen.actorFor;
+    const bundleEvidence: EvidenceItem[] = [];
+    for (const bundlePath of bundlePaths) {
+      const bundle = readEvidenceBundleFile(bundlePath);
+      assertBundleMatchesChange(bundle, change);
+      bundleEvidence.push(evidenceBundleToCollectedItem(bundle));
+    }
     for (const request of rosterLookups(governed).values()) lookups.set(request, await sendGet(request, token, deps.fetchFn));
     const roster = resolveRoster(governed, lookups, seen.actorFor);
     if (roster.problems.length > 0) throw new Stop(`the roster doesn't resolve: ${roster.problems.join('; ')}`);
@@ -102,7 +110,7 @@ export async function collect(
       start,
       end: deps.now(),
       head: findings.head,
-      found: findings.found,
+      found: [...findings.found, ...bundleEvidence],
       unreached: findings.unreached,
       ...(findings.places.length > 0 ? { places: findings.places } : {}),
     };

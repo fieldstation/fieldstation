@@ -267,12 +267,20 @@ export type ClaimItem = {
  * - for both, `suite`: the check suite's ID as the platform reports it, or null when it isn't collected. A rerun's
  *   check runs join the suite of the run they repeat, so core groups attempts by it (ADR 0007, 2026-10-15 amendment, reruns);
  * - `status`: one commit status post, with its context and state as GitHub reports them, on the `sha` its poster gave;
+ * - `evidence-bundle`: a local `fieldstation-evidence/1` verification bundle bound to its observed `checked_sha` and build state;
  * - `none`: no platform run, such as an uploaded file.
  */
 export type Run =
   | { readonly source: 'actions'; readonly event: string | null; readonly sha: string; readonly suite: string | null }
   | { readonly source: 'app-check-run'; readonly sha: string; readonly suite: string | null }
   | { readonly source: 'status'; readonly context: string; readonly state: StatusState; readonly sha: string }
+  | {
+      readonly source: 'evidence-bundle';
+      readonly sha: string | null;
+      readonly buildState: 'known' | 'changed' | 'unverified';
+      readonly prHeadServed: boolean | null;
+      readonly bundleSchema: 'fieldstation-evidence/1';
+    }
   | { readonly source: 'none' };
 
 /**

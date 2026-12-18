@@ -209,6 +209,8 @@ function ranOn({ v, sha }: Helpers, r: RanOn): string {
       return `on a merge of ${sha(r.head)} into the base`;
     case 'poster-stated':
       return `on ${sha(r.sha)}, as its poster states`;
+    case 'mismatch-stated':
+      return 'on a build that changed mid-run';
     case 'unknown':
       return `on a commit that is ${v('unknown')}`;
     default:

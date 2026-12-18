@@ -175,6 +175,7 @@ function code(raw: string): string {
 type EvidenceRanOn =
   | { readonly basis: "platform-reported" | "poster-stated"; readonly sha: string }
   | { readonly basis: "merge-of-head"; readonly head: string }
+  | { readonly basis: "mismatch-stated"; readonly sha: string | null; readonly reason: "build-changed" }
   | { readonly basis: "unknown" };
 
 function ranOnSha(ranOn: EvidenceRanOn): string | null {
@@ -184,6 +185,7 @@ function ranOnSha(ranOn: EvidenceRanOn): string | null {
       return ranOn.sha;
     case "merge-of-head":
       return ranOn.head;
+    case "mismatch-stated":
     case "unknown":
       return null;
     default:

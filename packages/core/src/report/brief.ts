@@ -26,6 +26,7 @@ function namedCommit(e: Evidence): string | null {
       return e.ranOn.sha;
     case 'merge-of-head':
       return e.ranOn.head;
+    case 'mismatch-stated':
     case 'unknown':
       return null;
   }

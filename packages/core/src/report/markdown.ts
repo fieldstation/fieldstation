@@ -373,6 +373,8 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
         return `check runs another app attached, check suite ${run.suite ?? 'unknown'}`;
       case 'status':
         return `commit statuses on ${sha(run.sha)}`;
+      case 'evidence-bundle':
+        return run.sha === null ? 'local evidence bundle' : `local evidence bundle on ${sha(run.sha)}`;
       case 'none':
         return 'no platform run';
       default:
@@ -399,7 +401,9 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
               : of === 'check'
                 ? `a commit status with context "${text(run.context)}"`
                 : `a commit status with context "${text(run.context)}" and state "${run.state}"`
-            : 'no platform run';
+            : run.source === 'evidence-bundle'
+              ? `a local ${run.bundleSchema} bundle (build ${run.buildState})`
+              : 'no platform run';
     switch (r.basis) {
       case 'platform-reported':
         return `ran on ${sha(r.sha)} (${how})`;
@@ -407,6 +411,8 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
         return `ran on a merge of ${sha(r.head)} into the base at the run's start, which the platform doesn't keep (${how})`;
       case 'poster-stated':
         return `ran on ${sha(r.sha)}, as its poster states (${how})`;
+      case 'mismatch-stated':
+        return `ran on a build that changed mid-run (${how})`;
       case 'unknown':
         return run.source === 'actions'
           ? `on a commit that is ${v('unknown')} (${how}, reported on ${sha(run.sha)}: Pilotbook doesn't place this trigger on a commit)`
@@ -478,6 +484,8 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
         return `on ${which(r.sha)}, as ${plural ? 'their posters state' : 'its poster states'}`;
       case 'merge-of-head':
         return `on ${plural ? 'merges' : 'a merge'} of ${sha(r.head)} into the base`;
+      case 'mismatch-stated':
+        return 'on a build that changed mid-run';
       case 'unknown':
         return `on a commit that is ${v('unknown')}`;
       default:

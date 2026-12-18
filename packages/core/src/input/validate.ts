@@ -628,12 +628,36 @@ export function validateCollectedInput(value: unknown, recorded?: RecordedBefore
           const outcome = p.oneOf(item.outcome, ['success', 'failure', 'other'], `${ip}.outcome`);
           p.string(item.asserts, `${ip}.asserts`);
           const run = p.object(item.run, `${ip}.run`);
-          const source = run === null ? '' : p.oneOf(run.source, ['actions', 'app-check-run', 'status', 'none'], `${ip}.run.source`);
+          const source = run === null ? '' : p.oneOf(run.source, ['actions', 'app-check-run', 'status', 'evidence-bundle', 'none'], `${ip}.run.source`);
           if (run !== null) {
-            p.keys(run, source === 'actions' ? ['source', 'event', 'sha', 'suite'] : source === 'app-check-run' ? ['source', 'sha', 'suite'] : source === 'status' ? ['source', 'context', 'state', 'sha'] : ['source'], `${ip}.run`);
+            p.keys(
+              run,
+              source === 'actions'
+                ? ['source', 'event', 'sha', 'suite']
+                : source === 'app-check-run'
+                  ? ['source', 'sha', 'suite']
+                  : source === 'status'
+                    ? ['source', 'context', 'state', 'sha']
+                    : source === 'evidence-bundle'
+                      ? ['source', 'sha', 'buildState', 'prHeadServed', 'bundleSchema']
+                      : ['source'],
+              `${ip}.run`,
+            );
             if (source === 'actions') p.nullableString(run.event, `${ip}.run.event`);
             // Evidence may run on a commit the PR never had (ADR 0003), and a poster may attach a status to any commit.
-            const runSha = source === 'actions' || source === 'app-check-run' || source === 'status' ? p.sha(run.sha, `${ip}.run.sha`) : '';
+            const runSha =
+              source === 'actions' || source === 'app-check-run' || source === 'status'
+                ? p.sha(run.sha, `${ip}.run.sha`)
+                : source === 'evidence-bundle' && run.sha !== null
+                  ? p.sha(run.sha, `${ip}.run.sha`)
+                  : '';
+            if (source === 'evidence-bundle') {
+              p.oneOf(run.buildState, ['known', 'changed', 'unverified'], `${ip}.run.buildState`);
+              if (run.prHeadServed !== null && typeof run.prHeadServed !== 'boolean') {
+                p.add(`${ip}.run.prHeadServed`, 'expected true, false, or null');
+              }
+              p.oneOf(run.bundleSchema, ['fieldstation-evidence/1'], `${ip}.run.bundleSchema`);
+            }
             // A check suite belongs to one commit (ADR 0007, 2026-10-15 amendment, reruns).
             const suite = source === 'actions' || source === 'app-check-run' ? p.nullableString(run.suite, `${ip}.run.suite`) : null;
             if (suite !== null && suite !== '' && sha.test(runSha)) {
@@ -644,8 +668,10 @@ export function validateCollectedInput(value: unknown, recorded?: RecordedBefore
           }
           // ADR 0007, 2026-10-15 amendment: a commit status's fields follow from its post, and nothing else is a commit status.
           const isStatus = source === 'status';
+          const isBundle = source === 'evidence-bundle';
           if (isStatus && evidenceKind !== '' && evidenceKind !== 'commit-status') p.add(`${ip}.kind`, `evidence from a commit status is a commit-status, not ${evidenceKind}`);
           if (!isStatus && source !== '' && evidenceKind === 'commit-status') p.add(`${ip}.kind`, 'only a commit status is a commit-status');
+          if (isBundle && evidenceKind !== '' && evidenceKind !== 'artifact') p.add(`${ip}.kind`, `evidence from an evidence-bundle is an artifact, not ${evidenceKind}`);
           let context = '';
           if (isStatus && run !== null) {
             context = p.string(run.context, `${ip}.run.context`);
@@ -668,6 +694,10 @@ export function validateCollectedInput(value: unknown, recorded?: RecordedBefore
               if (identifiedBy !== '' && identifiedBy !== 'uploader') p.add(`${ip}.producer.identifiedBy`, `a commit status's producer is identified by its uploader, not ${identifiedBy}`);
               if (context !== '' && producerName !== context) p.add(`${ip}.producer.name`, `a commit status's producer is named by its context, ${JSON.stringify(context)}`);
               if (runner !== '' && runner !== 'unknown') p.add(`${ip}.producer.runner`, `a commit status's runner is unknown, not ${runner}`);
+            }
+            // Local evidence bundles stay claimed (uploader-identified), never self-promoting to platform-established.
+            if (isBundle && identifiedBy !== '' && identifiedBy !== 'uploader') {
+              p.add(`${ip}.producer.identifiedBy`, `a local evidence bundle's producer is identified by its uploader, not ${identifiedBy}`);
             }
           }
           if ('poster' in item) {

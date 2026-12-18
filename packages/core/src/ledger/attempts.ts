@@ -20,6 +20,7 @@ export function attemptKeyOf(e: { readonly name: string; readonly run: Run }): s
       return run.suite === null ? null : canonicalize({ suite: run.suite, name: e.name });
     case 'status':
       return canonicalize({ context: run.context, sha: run.sha });
+    case 'evidence-bundle':
     case 'none':
       return null;
     default:

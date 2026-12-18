@@ -42,7 +42,7 @@ function sampleBody(): VerificationEvidenceBundleBody {
         fenced: true,
         captures_by_fieldstation: 1,
         passwords_hidden_count: 1,
-        own_agent: true,
+        own_agent: false,
       },
       initiated_by: {
         actor_id: "act-123456789abc",

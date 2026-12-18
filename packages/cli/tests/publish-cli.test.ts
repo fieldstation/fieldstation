@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
+import { EVIDENCE_BUNDLE_SCHEMA, sealEvidenceBundle } from "@fieldstation/core";
 import {
   apiRoot,
+  sha256Hex,
   tokenUser,
   type Fetch,
   type GitHubResponse,
@@ -320,5 +322,139 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     });
     assert.equal(badLogPub.code, 1);
     assert.match(badLogPub.stderr, /refusing to publish without integrity verification/);
+  });
+
+  test("fst collect --bundle and fst publish --run hand off verified local captures and refuse stale runs", async () => {
+    const tenantDir = join(dir, "run-handoff-tenant");
+    const responses = collectResponses();
+    let n = 0;
+    const fetchFn: Fetch = async (url) => {
+      const req = `GET ${url.slice(apiRoot.length)}`;
+      const r = responses.get(req) ?? { status: 404, body: { message: "Not Found" } };
+      return { status: r.status ?? 500, headers: { get: () => null }, text: async () => JSON.stringify(r.body) };
+    };
+
+    const pngBytes = "png-capture-bytes-for-pr9";
+    const pngHash = sha256Hex(pngBytes);
+    const makeBundle = (runId: string, checkedSha: string) =>
+      sealEvidenceBundle(
+        {
+          schema: EVIDENCE_BUNDLE_SCHEMA,
+          exported_at: "2026-12-17T09:59:00Z",
+          change: {
+            host: "github.com",
+            repo: "acme/shop",
+            pr: 9,
+            head_sha: HEAD_SHA,
+            checked_sha: checkedSha,
+            build_state: "known",
+            pr_head_served: checkedSha === HEAD_SHA,
+          },
+          run: {
+            id: runId,
+            kind: "review",
+            follows: null,
+            started_at: "2026-12-17T09:55:00Z",
+            ended_at: "2026-12-17T09:58:00Z",
+            end: "completed",
+            change_verified: true,
+          },
+          execution: {
+            executor_kind: "claude-code",
+            model: "claude-sonnet-4-6",
+            confinement: "agent-settings",
+            guarantees: {
+              confined: false,
+              fenced: true,
+              captures_by_fieldstation: 1,
+              passwords_hidden_count: 1,
+              own_agent: false,
+            },
+            initiated_by: { actor_id: "act-123456789abc", github_login_hash: null, is_pr_author: false },
+          },
+          risk_and_scope: { depth: "standard", tier: "standard", matched_areas: [], skipped_reason: null },
+          checks: [
+            {
+              id: "chk-1",
+              text_hash: sha256Hex("Feature works"),
+              source: "ticket",
+              outcome: "passed",
+              basis: "seen",
+              evidence_hashes: [pngHash],
+            },
+          ],
+          limits: [],
+          findings: [],
+          human_post: null,
+        },
+        sha256Hex,
+        true,
+      );
+
+    const freshDir = join(tenantDir, "runs", "verify-fresh");
+    mkdirSync(join(freshDir, "captures"), { recursive: true });
+    const freshBundlePath = join(freshDir, "bundle.json");
+    writeFileSync(freshBundlePath, JSON.stringify(makeBundle("verify-fresh", HEAD_SHA)));
+    writeFileSync(join(freshDir, "captures", "01-pass.png"), pngBytes);
+
+    const staleDir = join(tenantDir, "runs", "verify-stale");
+    mkdirSync(staleDir, { recursive: true });
+    writeFileSync(join(staleDir, "bundle.json"), JSON.stringify(makeBundle("verify-stale", "9".repeat(40))));
+
+    // Collect ingesting the local bundle
+    const collected = await runCli(
+      ["collect", "acme/shop#9", "--tenant", tenantDir, "--tenant-id", "acme", "--bundle", freshBundlePath],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:00:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+      },
+    );
+    assert.equal(collected.code, 0, collected.stderr);
+
+    const postedComments: string[] = [];
+    const publishFetch: PublishFetch = async (url, init) => {
+      if (init.method === "GET" && url.includes("/comments")) return { status: 200, text: async () => "[]" };
+      if (init.method === "POST" && url.endsWith("/comments")) {
+        postedComments.push((JSON.parse(init.body!) as { body: string }).body);
+        return { status: 201, text: async () => JSON.stringify({ id: 901, html_url: "https://github.com/acme/shop/pull/9#issuecomment-901" }) };
+      }
+      if (init.method === "POST" && url.includes("/statuses/")) return { status: 201, text: async () => "{}" };
+      return { status: 404, text: async () => "{}" };
+    };
+
+    let ghArgs: readonly string[] = [];
+    const pubFresh = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--run", "verify-fresh"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:05:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+        execGh: (args) => {
+          ghArgs = args;
+          return { status: 0, stdout: "https://github.com/acme/shop/pull/9/artifacts/77\n", stderr: "" };
+        },
+      },
+    );
+    assert.equal(pubFresh.code, 0, pubFresh.stderr);
+    assert.ok(ghArgs.some((a) => a.includes("01-pass.png")));
+    assert.match(postedComments[0]!, /Local behavioral verification \(`claimed`\)/);
+    assert.match(postedComments[0]!, /verify-fresh/);
+
+    const pubStale = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--run", "verify-stale"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: { now: () => "2026-12-17T10:06:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
+        publishFetch,
+      },
+    );
+    assert.equal(pubStale.code, 1);
+    assert.match(pubStale.stderr, /not current head|pr_head_served/);
   });
 });

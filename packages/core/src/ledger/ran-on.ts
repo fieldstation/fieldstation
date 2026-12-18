@@ -11,8 +11,10 @@ export type RanOn =
   | { readonly basis: 'platform-reported'; readonly sha: string }
   /** A merge of `head` into the base as it was when the run started. Neither the merge nor the base is recorded. */
   | { readonly basis: 'merge-of-head'; readonly head: string }
-  /** The commit a status's poster attached it to. The platform doesn't establish that the status describes it (2026-10-15 amendment). */
+  /** The commit a status's poster or local evidence bundle attached it to. The platform doesn't establish that it describes it. */
   | { readonly basis: 'poster-stated'; readonly sha: string }
+  /** A local verification run whose observed target build changed mid-run (`build_state === "changed"`). */
+  | { readonly basis: 'mismatch-stated'; readonly sha: string | null; readonly reason: 'build-changed' }
   | { readonly basis: 'unknown' };
 
 /**
@@ -29,6 +31,12 @@ export function ranOnOf(run: Run): RanOn {
       return { basis: 'platform-reported', sha: run.sha };
     case 'status':
       return { basis: 'poster-stated', sha: run.sha };
+    case 'evidence-bundle':
+      if (run.buildState === 'changed') return { basis: 'mismatch-stated', sha: run.sha, reason: 'build-changed' };
+      if (run.sha !== null && (run.buildState === 'known' || run.prHeadServed === false)) {
+        return { basis: 'poster-stated', sha: run.sha };
+      }
+      return { basis: 'unknown' };
     case 'none':
       return { basis: 'unknown' };
     default:
@@ -47,6 +55,8 @@ export function revisionOf(ranOn: RanOn, sha: string): RevisionApplicability {
     case 'poster-stated':
       // The poster's word that it describes this commit establishes nothing; that it names another commit does.
       return ranOn.sha === sha ? 'unknown' : 'mismatch-established';
+    case 'mismatch-stated':
+      return 'mismatch-established';
     case 'unknown':
       return 'unknown';
     default:

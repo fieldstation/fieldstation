@@ -48,6 +48,7 @@ export function ciConfigEditOf(evidence: TypedEntry<'evidence'>, changed: readon
       revision = ranOn.sha;
       what = `the commit it ran on, as its poster states (${revision})`;
       break;
+    case 'mismatch-stated':
     case 'unknown':
       return { value: 'unknown', revision: null, paths: [], entries, why: "The commit it ran on isn't established, so neither is what that commit changes.", support: [] };
     default:

@@ -11,11 +11,14 @@ import {
   act,
   apiRoot,
   apiVersion,
+  assertBundleMatchesChange,
   briefNames,
+  bundleMatchesPublishHead,
   collect,
   compileConfigToGovernance,
   computeCommitStatus,
   deletionOf,
+  formatRunVerificationSection,
   headsNotInLedger,
   judge,
   ledgerFile,
@@ -34,6 +37,7 @@ import {
   readGovernedFile,
   readIdentityMap,
   readLedgerFile,
+  readLocalRun,
   resolveGitHubToken,
   retract,
   sameChange,
@@ -74,6 +78,7 @@ export interface CollectCommandArgs {
   readonly tenantId: string | undefined;
   readonly config: string | undefined;
   readonly governed: string | undefined;
+  readonly bundles: readonly string[];
   readonly tier: OutputTier;
 }
 
@@ -99,6 +104,7 @@ export interface PublishCommandArgs {
   readonly ci: boolean;
   readonly runBy: RunBy | undefined;
   readonly confirmed: boolean;
+  readonly runId: string | undefined;
   readonly artifactName: string | undefined;
   readonly attachments: readonly ArtifactAttachment[];
   readonly skipArtifact: boolean;
@@ -219,6 +225,7 @@ export function parseCollectCommand(argv: readonly string[]): CollectCommandArgs
     "--tenant-id": "one",
     "--config": "one",
     "--governed": "one",
+    "--bundle": "many",
   });
   if ("error" in parsed) return parsed;
   return {
@@ -227,6 +234,7 @@ export function parseCollectCommand(argv: readonly string[]): CollectCommandArgs
     tenantId: parsed.one("--tenant-id"),
     config: parsed.one("--config"),
     governed: parsed.one("--governed"),
+    bundles: parsed.many("--bundle"),
     tier: parsed.tier,
   };
 }
@@ -247,6 +255,7 @@ export function parsePublishCommand(argv: readonly string[]): PublishCommandArgs
     "--run-by": "one",
     "--confirm": "switch",
     "--ci": "switch",
+    "--run": "one",
     "--artifact-name": "one",
     "--attach": "many",
     "--no-artifact": "switch",
@@ -294,6 +303,7 @@ export function parsePublishCommand(argv: readonly string[]): PublishCommandArgs
     ci,
     runBy,
     confirmed,
+    runId: parsed.one("--run"),
     artifactName: parsed.one("--artifact-name"),
     attachments,
     skipArtifact: parsed.has("--no-artifact"),
@@ -480,7 +490,8 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
 
   try {
     const deps: CollectDeps = runtime.collectDeps ?? { now: utcNow, random: randomHex12 };
-    const r = await collect(args.change, tenant, governedInput, token, deps, args.tier === "full", true);
+    const bundlePaths = args.bundles.map((b) => resolve(cwd, b));
+    const r = await collect(args.change, tenant, governedInput, token, deps, args.tier === "full", true, bundlePaths);
     const { outcome, entries, reason } = r.ledger;
     warn(
       `${r.ledgerPath}: ${outcome}, ${entries} entr${entries === 1 ? "y" : "ies"} written (${r.runId})${reason === null ? "" : `: ${reason}`}`,
@@ -861,6 +872,26 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
     const names = readNamesSafe(tenant.identityMap, read, warn);
     const brief = formatLedgerOutput(read, { tier: "human", names, logLine: latestLine });
 
+    // Optional local verification run handoff (`--run <run-id>`): verify integrity,
+    // PR match, and exact head SHA match before attaching local captures.
+    let briefMarkdown = brief.text;
+    const allAttachments: ArtifactAttachment[] = [...args.attachments];
+    if (args.runId !== undefined) {
+      const localRun = readLocalRun(tenant, args.runId);
+      assertBundleMatchesChange(localRun.bundle, args.change);
+      const staleReason = bundleMatchesPublishHead(localRun.bundle, computed.sha);
+      if (staleReason !== null) {
+        return { code: 1, stdout: "", stderr: `${staleReason}\n` };
+      }
+      briefMarkdown = `${brief.text.trimEnd()}\n\n${formatRunVerificationSection(localRun.bundle)}\n`;
+      for (const cap of localRun.captures) {
+        allAttachments.push({
+          filePath: cap.filePath,
+          altText: `Fieldstation capture ${cap.sha256.slice(0, 8)}`,
+        });
+      }
+    }
+
     // Scope comment upsert per actor (CI vs GitHub numeric user ID) with zero login PII in marker.
     let commentKey = "ci";
     let expectedCommentAuthor: CommentAuthorMatch | undefined;
@@ -905,13 +936,13 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
       change: args.change,
       commitSha: computed.sha,
       status: { state: computed.state, description: computed.description },
-      briefMarkdown: brief.text,
+      briefMarkdown,
       gate,
       token,
       commentKey,
       ...(expectedCommentAuthor !== undefined ? { expectedCommentAuthor } : {}),
       ...(args.artifactName !== undefined ? { artifactName: args.artifactName } : {}),
-      ...(args.attachments.length > 0 ? { attachments: args.attachments } : {}),
+      ...(allAttachments.length > 0 ? { attachments: allAttachments } : {}),
       skipArtifact: args.skipArtifact,
       skipComment: args.skipComment,
       skipStatus: args.skipStatus,

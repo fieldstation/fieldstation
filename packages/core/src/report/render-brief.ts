@@ -201,7 +201,14 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
         continue;
       }
       const on = c.ranOn === 'merge-of-head' ? `on ${sha(head)} merged with the base` : `on ${sha(head)}`;
-      const kind = c.source === 'actions' ? plural(n, 'is a GitHub Actions run', 'are GitHub Actions runs') : c.source === 'app-check-run' ? plural(n, "is a GitHub App's check run", "are GitHub Apps' check runs") : plural(n, 'is a result with no run', 'are results with no run');
+      const kind =
+        c.source === 'actions'
+          ? plural(n, 'is a GitHub Actions run', 'are GitHub Actions runs')
+          : c.source === 'app-check-run'
+            ? plural(n, "is a GitHub App's check run", "are GitHub Apps' check runs")
+            : c.source === 'evidence-bundle'
+              ? plural(n, 'is a local verification bundle', 'are local verification bundles')
+              : plural(n, 'is a result with no run', 'are results with no run');
       runs.push(`${n} ${kind} ${on}.`);
     }
     const s = statuses.length === 0 ? [] : [`${and(statuses)}: a status is whatever the account that posts it reports.`];
