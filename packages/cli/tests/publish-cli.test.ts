@@ -254,6 +254,30 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     assert.equal(stalePub.code, 1);
     assert.match(stalePub.stderr, /Live PR head .* differs from ledger head/);
 
+    // 4b. Refuses publishing open ledger when live PR is already merged on GitHub
+    const mergedLiveFetch: Fetch = async (url) => {
+      const req = `GET ${url.slice(apiRoot.length)}`;
+      if (req === `${ROOT}/pulls/9`) {
+        const base = responses.get(req)!.body as Record<string, unknown>;
+        return {
+          status: 200,
+          headers: { get: () => null },
+          text: async () => JSON.stringify({ ...base, merged: true }),
+        };
+      }
+      const r = responses.get(req) ?? { status: 404, body: {} };
+      return { status: r.status ?? 500, headers: { get: () => null }, text: async () => JSON.stringify(r.body) };
+    };
+    const mergedLivePub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "tok" },
+      resolveToken: () => "tok",
+      collectDeps: { now: () => "2026-12-17T10:08:30Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: mergedLiveFetch },
+      publishFetch,
+    });
+    assert.equal(mergedLivePub.code, 1);
+    assert.match(mergedLivePub.stderr, /now merged on GitHub/);
+
     // 5. Refuses local publish when GET /user fails (no fallback to shared "local" marker)
     const badUserFetch: Fetch = async (url) => {
       const req = `GET ${url.slice(apiRoot.length)}`;

@@ -42,25 +42,52 @@ export function validateGovernedInputs(governed: unknown, label = 'governed inpu
     if (typeof actor === 'string' && !loginPattern.test(actor)) problems.push(`roster[${i}].actor ${JSON.stringify(actor)} is not a GitHub login`);
   }
   // Scan non-roster text fields that reach immutable ledgers for secrets and @-mentions/emails.
-  if (obj !== null) {
-    if (typeof obj.version === 'string' && (containsSecret(obj.version) || containsPersonalData(obj.version))) {
-      problems.push('version: must not contain secrets, @-mentions, or emails');
+  const checkField = (value: unknown, fieldPath: string, allowAt = false): void => {
+    if (typeof value !== 'string') return;
+    if (containsSecret(value) || (!allowAt && containsPersonalData(value))) {
+      problems.push(`${fieldPath}: must not contain ${allowAt ? 'secrets' : 'secrets, @-mentions, or emails'}`);
     }
+  };
+  if (obj !== null) {
+    checkField(obj.version, 'version');
     if (Array.isArray(obj.policies)) {
       obj.policies.forEach((p, i) => {
-        const text = (p as { text?: unknown } | null)?.text;
-        if (typeof text === 'string' && (containsSecret(text) || containsPersonalData(text))) {
-          problems.push(`policies[${i}].text: must not contain secrets, @-mentions, or emails`);
+        const rec = (typeof p === 'object' && p !== null ? p : null) as Record<string, unknown> | null;
+        if (rec === null) return;
+        checkField(rec.id, `policies[${i}].id`);
+        checkField(rec.version, `policies[${i}].version`);
+        checkField(rec.text, `policies[${i}].text`);
+        const selector = (typeof rec.selector === 'object' && rec.selector !== null ? rec.selector : null) as { paths?: unknown } | null;
+        if (Array.isArray(selector?.paths)) {
+          selector.paths.forEach((glob, j) => checkField(glob, `policies[${i}].selector.paths[${j}]`, true));
         }
       });
     }
     if (Array.isArray(obj.trustRules)) {
       obj.trustRules.forEach((r, i) => {
-        const stmt = (r as { statement?: unknown } | null)?.statement;
-        if (typeof stmt === 'string' && (containsSecret(stmt) || containsPersonalData(stmt))) {
-          problems.push(`trustRules[${i}].statement: must not contain secrets, @-mentions, or emails`);
+        const rec = (typeof r === 'object' && r !== null ? r : null) as Record<string, unknown> | null;
+        if (rec === null) return;
+        checkField(rec.id, `trustRules[${i}].id`);
+        checkField(rec.statement, `trustRules[${i}].statement`);
+      });
+    }
+    if (Array.isArray(obj.ciConfig)) {
+      obj.ciConfig.forEach((c, i) => {
+        const rec = (typeof c === 'object' && c !== null ? c : null) as Record<string, unknown> | null;
+        if (rec === null) return;
+        checkField(rec.id, `ciConfig[${i}].id`);
+        const covers = (typeof rec.covers === 'object' && rec.covers !== null ? rec.covers : null) as { contextPrefix?: unknown } | null;
+        checkField(covers?.contextPrefix, `ciConfig[${i}].covers.contextPrefix`);
+        if (Array.isArray(rec.paths)) {
+          rec.paths.forEach((glob, j) => checkField(glob, `ciConfig[${i}].paths[${j}]`, true));
         }
       });
+    }
+    if (Array.isArray(obj.authorizationRules)) {
+      obj.authorizationRules.forEach((r, i) => checkField((r as { id?: unknown } | null)?.id, `authorizationRules[${i}].id`));
+    }
+    if (Array.isArray(obj.sufficiencyRules)) {
+      obj.sufficiencyRules.forEach((r, i) => checkField((r as { id?: unknown } | null)?.id, `sufficiencyRules[${i}].id`));
     }
   }
   if (problems.length > 0) throw new Error(`${label} is not a governed file:\n${problems.join('\n')}`);

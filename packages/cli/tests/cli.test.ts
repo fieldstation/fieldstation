@@ -265,6 +265,14 @@ describe("output helpers", () => {
       sanitizeGitHubMentions("Italic _@alice_ and adjacent `x`@victim and inline `keep @bob`"),
       "Italic _`alice`_ and adjacent `x` `victim` and inline `keep @bob`",
     );
+    assert.equal(
+      sanitizeGitHubMentions("Trailing @victim`x` and escaped \\`@ping\\`"),
+      "Trailing `victim` `x` and escaped \\``ping`\\`",
+    );
+    assert.equal(
+      sanitizeGitHubMentions("Unmatched `backtick\n\nNext para @victim and `ok`"),
+      "Unmatched `backtick\n\nNext para `victim` and `ok`",
+    );
   });
 
   test("fst --help prints unified usage and exits 0", async () => {

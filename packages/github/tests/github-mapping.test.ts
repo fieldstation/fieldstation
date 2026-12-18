@@ -423,6 +423,26 @@ describe('unreached gap handling (unknown is first-class)', () => {
     const f = map(withOwnStatus);
     assert.equal(f.found.some((i) => 'id' in i && i.id === 'st-9999'), false);
     assert.ok(f.found.some((i) => 'id' in i && i.id === 'st-6001'));
+
+    // Also excludes Fieldstation's own workflow check runs and logs non-SHA review commit_id as no-commit
+    const withOwnCheckRun = edit(
+      page1(`commits/${HEAD_SHA}/check-runs?filter=all`),
+      (body) => ({
+        check_runs: [
+          ...body.check_runs,
+          { ...checkRun, id: 9998, name: 'Fieldstation PR Referee & Brief', conclusion: 'failure' },
+        ],
+      }),
+      200,
+      'open',
+    );
+    withOwnCheckRun.set(page1(`pulls/${CHANGE.number}/reviews`), {
+      status: 200,
+      body: [{ id: 8888, user: REVIEWER, state: 'APPROVED', commit_id: '', submitted_at: '2026-12-10T10:10:00Z' }],
+    });
+    const f2 = map(withOwnCheckRun);
+    assert.equal(f2.found.some((i) => 'id' in i && i.id === 'cr-9998'), false);
+    assert.ok(f2.unrecorded.some((u) => u.source === 'review' && u.id === '8888' && u.why === 'no-commit'));
   });
 
   test('strips userinfo, query string, and fragment from commit status target_url', () => {

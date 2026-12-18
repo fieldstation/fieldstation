@@ -79,6 +79,8 @@ const commitFilesMax = 300;
 const maxListPages = 30;
 /** Commit status context published by Fieldstation itself; excluded from collection to prevent self-feedback loops. */
 const fieldstationStatusContext = 'Fieldstation';
+/** Check-run job names published by Fieldstation's own workflows; excluded from collection to prevent self-feedback loops. */
+const fieldstationCheckNames = new Set(['Fieldstation', 'Fieldstation PR Referee & Brief']);
 const fullSha = /^[0-9a-f]{40}$/;
 
 const conclusions: { readonly [c: string]: EvidenceItem['outcome'] } = {
@@ -361,7 +363,7 @@ export function mapResponses(change: ChangeId, responses: Responses, actorFor: A
   const reviews: (CollectedItem & { type: 'review' })[] = [];
   for (const r of w.reviews) {
     const id = String(int(r.id, 'review.id'));
-    if (typeof r.commit_id !== 'string') {
+    if (typeof r.commit_id !== 'string' || !fullSha.test(r.commit_id)) {
       unrecorded.push({ source: 'review', id, why: 'no-commit', detail: null });
       continue;
     }
@@ -391,11 +393,13 @@ export function mapResponses(change: ChangeId, responses: Responses, actorFor: A
     const runId = int(run.id, 'check run id');
     if (seenRuns.has(runId)) continue;
     seenRuns.add(runId);
+    const name = str(run.name, 'check run name');
+    // Never ingest Fieldstation's own workflow check runs as input evidence: prevents self-poisoning feedback loops.
+    if (fieldstationCheckNames.has(name)) continue;
     const outcome = settled(run);
     if (outcome === undefined) unrecorded.push({ source: 'check-run', id: String(runId), why: 'unsettled', detail: String(run.status) });
     else if (outcome === null) unrecorded.push({ source: 'check-run', id: String(runId), why: 'unknown-conclusion', detail: String(run.conclusion) });
     if (outcome === undefined || outcome === null) continue;
-    const name = str(run.name, 'check run name');
     const app = str(obj(run.app, 'app').slug, 'app.slug');
     const sha = str(run.head_sha, 'head_sha');
     const suite = String(int(obj(run.check_suite, 'check_suite').id, 'check_suite.id'));

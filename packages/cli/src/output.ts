@@ -8,6 +8,12 @@ export function parseOutputTier(argv: readonly string[]): OutputTier {
 
 const MENTION_IN_PROSE = /(?<![A-Za-z0-9])@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?)/g;
 
+function isEscaped(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let k = index - 1; k >= 0 && text[k] === "\\"; k--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
 /**
  * Replaces bare GitHub `@username` (and `@app[bot]`) mentions outside Markdown
  * inline code spans with backticked logins (`username`) so published PR briefs
@@ -19,7 +25,7 @@ export function sanitizeGitHubMentions(markdown: string): string {
   let i = 0;
   let proseStart = 0;
 
-  const flushProse = (end: number, precededByCode: boolean) => {
+  const flushProse = (end: number, precededByCode: boolean, followedByCode: boolean) => {
     if (end <= proseStart) return;
     let segment = markdown.slice(proseStart, end);
     if (precededByCode && segment.startsWith("@")) {
@@ -29,12 +35,14 @@ export function sanitizeGitHubMentions(markdown: string): string {
         " `$1`",
       );
     }
-    out.push(segment.replace(MENTION_IN_PROSE, "`$1`"));
+    const replaced = segment.replace(MENTION_IN_PROSE, "`$1`");
+    // Avoid merging a newly inserted closing backtick with an immediately following code span (`victim``x`).
+    out.push(followedByCode && replaced !== segment && replaced.endsWith("`") ? `${replaced} ` : replaced);
   };
 
   let lastWasCode = false;
   while (i < markdown.length) {
-    if (markdown[i] !== "`") {
+    if (markdown[i] !== "`" || isEscaped(markdown, i)) {
       i++;
       continue;
     }
@@ -43,12 +51,16 @@ export function sanitizeGitHubMentions(markdown: string): string {
     while (fenceEnd < markdown.length && markdown[fenceEnd] === "`") fenceEnd++;
     const fence = markdown.slice(i, fenceEnd);
 
-    // Search for a matching closing fence of exact length `fence.length`.
+    // CommonMark code spans never cross blank lines.
+    const blankMatch = /\r?\n[ \t]*\r?\n/.exec(markdown.slice(fenceEnd));
+    const searchLimit = blankMatch === null ? markdown.length : fenceEnd + blankMatch.index;
+
+    // Search for a matching closing fence of exact length `fence.length` within the block.
     let closeIdx = -1;
     let scan = fenceEnd;
-    while (scan < markdown.length) {
+    while (scan < searchLimit) {
       const hit = markdown.indexOf(fence, scan);
-      if (hit === -1) break;
+      if (hit === -1 || hit + fence.length > searchLimit) break;
       const beforeOk = hit === 0 || markdown[hit - 1] !== "`";
       const afterPos = hit + fence.length;
       const afterOk = afterPos >= markdown.length || markdown[afterPos] !== "`";
@@ -65,7 +77,7 @@ export function sanitizeGitHubMentions(markdown: string): string {
       continue;
     }
 
-    flushProse(i, lastWasCode);
+    flushProse(i, lastWasCode, true);
     const codeEnd = closeIdx + fence.length;
     out.push(markdown.slice(i, codeEnd));
     i = codeEnd;
@@ -73,6 +85,6 @@ export function sanitizeGitHubMentions(markdown: string): string {
     lastWasCode = true;
   }
 
-  flushProse(markdown.length, lastWasCode);
+  flushProse(markdown.length, lastWasCode, false);
   return out.join("");
 }

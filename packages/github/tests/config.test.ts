@@ -204,6 +204,13 @@ describe('unified .fieldstation.json config schema', () => {
       trustRules: [{ id: 't1', statement: 'Use ghp_1234567890abcdefghij1234567890 for CI' }],
     };
     assert.throws(() => validateGovernedInputs(withSecret, 'governed.json'), /secrets, @-mentions, or emails/);
+
+    const withIdPii = {
+      ...noGovernedInputs,
+      version: 'v1',
+      policies: [{ id: 'owner-@alice', version: 'v1', selector: { paths: ['src/**'] }, text: 'Clean policy text' }],
+    };
+    assert.throws(() => validateGovernedInputs(withIdPii, 'governed.json'), /policies\[0\]\.id/);
   });
 });
 

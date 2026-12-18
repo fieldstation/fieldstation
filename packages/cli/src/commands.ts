@@ -819,7 +819,7 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
 
     const computed = computeCommitStatus(read);
 
-    // For open PRs, verify the live GitHub head still matches the ledger head before publishing.
+    // For open PRs, verify the live GitHub PR is still open and its head still matches the ledger head.
     const isMerged = read.entries.some((e) => e.kind === "merge");
     if (!isMerged) {
       const prRes = await publishApiGet(
@@ -827,7 +827,8 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
         token,
         runtime,
       );
-      const liveSha = (prRes.body as { head?: { sha?: unknown } } | null)?.head?.sha;
+      const prBody = prRes.body as { head?: { sha?: unknown }; merged?: unknown } | null;
+      const liveSha = prBody?.head?.sha;
       if (
         prRes.status === null ||
         prRes.status < 200 ||
@@ -839,6 +840,13 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
           code: 1,
           stdout: "",
           stderr: `Could not verify live PR head for ${pr} (${prRes.status === null ? "no response" : `HTTP ${prRes.status}`}): refusing to publish.\n`,
+        };
+      }
+      if (prBody?.merged === true) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `PR ${pr} is now merged on GitHub, while the local ledger is still open: run \`fst collect ${pr}\` before publishing.\n`,
         };
       }
       if (liveSha !== computed.sha) {
@@ -853,27 +861,44 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
     const names = readNamesSafe(tenant.identityMap, read, warn);
     const brief = formatLedgerOutput(read, { tier: "human", names, logLine: latestLine });
 
-    // Scope comment upsert per actor (CI bot vs GitHub numeric user ID) with zero login PII in marker.
+    // Scope comment upsert per actor (CI vs GitHub numeric user ID) with zero login PII in marker.
     let commentKey = "ci";
-    let expectedCommentAuthor: CommentAuthorMatch | undefined = { login: "github-actions[bot]" };
-    if (!args.ci && !args.skipComment) {
-      const userRes = await publishApiGet("/user", token, runtime);
-      const id = (userRes.body as { id?: unknown } | null)?.id;
-      if (
-        userRes.status === null ||
-        userRes.status < 200 ||
-        userRes.status > 299 ||
-        typeof id !== "number" ||
-        !Number.isSafeInteger(id)
-      ) {
-        return {
-          code: 1,
-          stdout: "",
-          stderr: `Could not identify the GitHub account behind the token (GET /user returned ${userRes.status === null ? "no response" : `HTTP ${userRes.status}`}): refusing to publish a local PR comment.\n`,
-        };
+    let expectedCommentAuthor: CommentAuthorMatch | undefined;
+    if (!args.skipComment) {
+      if (args.ci) {
+        const userRes = await publishApiGet("/user", token, runtime);
+        const id = (userRes.body as { id?: unknown } | null)?.id;
+        if (
+          userRes.status !== null &&
+          userRes.status >= 200 &&
+          userRes.status <= 299 &&
+          typeof id === "number" &&
+          Number.isSafeInteger(id)
+        ) {
+          expectedCommentAuthor = { id };
+        } else {
+          // Standard GitHub Actions GITHUB_TOKEN / App installation tokens return 403 on GET /user.
+          expectedCommentAuthor = { login: env.FIELDSTATION_CI_BOT_LOGIN?.trim() || "github-actions[bot]" };
+        }
+      } else {
+        const userRes = await publishApiGet("/user", token, runtime);
+        const id = (userRes.body as { id?: unknown } | null)?.id;
+        if (
+          userRes.status === null ||
+          userRes.status < 200 ||
+          userRes.status > 299 ||
+          typeof id !== "number" ||
+          !Number.isSafeInteger(id)
+        ) {
+          return {
+            code: 1,
+            stdout: "",
+            stderr: `Could not identify the GitHub account behind the token (GET /user returned ${userRes.status === null ? "no response" : `HTTP ${userRes.status}`}): refusing to publish a local PR comment.\n`,
+          };
+        }
+        commentKey = `user-${id}`;
+        expectedCommentAuthor = { id };
       }
-      commentKey = `user-${id}`;
-      expectedCommentAuthor = { id };
     }
 
     const published = await publishPrBrief({

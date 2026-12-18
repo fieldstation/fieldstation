@@ -156,6 +156,64 @@ function validateRepo(change: ChangeId): string {
   return `${change.owner}/${change.repo}`;
 }
 
+function isNonBlockingOtherConclusion(asserts: string | undefined): boolean {
+  if (asserts === undefined) return false;
+  return asserts.endsWith(" concluded skipped") || asserts.endsWith(" concluded neutral");
+}
+
+function isActionRequiredConclusion(asserts: string | undefined): boolean {
+  if (asserts === undefined) return false;
+  return asserts.endsWith(" concluded action_required");
+}
+
+function mergedHeadCheckState(
+  entries: readonly TypedEntry[],
+  mergedHead: string,
+): { readonly hasFailure: boolean; readonly hasBlockingIncomplete: boolean } {
+  const retracted = new Set<string>();
+  for (const e of entries) {
+    if (e.kind === "correction" && e.action === "retract") retracted.add(e.corrects.id);
+  }
+  const latestByCheck = new Map<string, { readonly name: string; readonly outcome: "success" | "failure" | "pending" | "other"; readonly asserts: string }>();
+  for (const e of entries) {
+    if (e.kind !== "evidence" || retracted.has(e.id)) continue;
+    const sha =
+      e.ranOn.basis === "platform-reported" || e.ranOn.basis === "poster-stated"
+        ? e.ranOn.sha
+        : e.ranOn.basis === "merge-of-head"
+          ? e.ranOn.head
+          : null;
+    if (sha !== mergedHead) continue;
+    const key =
+      e.run.source === "status"
+        ? `status:${e.run.context}:${e.run.sha}`
+        : "suite" in e.run
+          ? `suite:${e.run.suite}:${e.name}`
+          : `item:${e.id}`;
+    const outcome: "success" | "failure" | "pending" | "other" =
+      e.run.source === "status" && e.run.state === "pending" ? "pending" : e.outcome;
+    latestByCheck.set(key, { name: e.name, outcome, asserts: e.asserts });
+  }
+  const passingNames = new Set<string>();
+  for (const c of latestByCheck.values()) {
+    if (c.outcome === "success") passingNames.add(c.name);
+  }
+  let hasFailure = false;
+  let hasBlockingIncomplete = false;
+  for (const c of latestByCheck.values()) {
+    if (c.outcome === "failure") hasFailure = true;
+    else if (c.outcome === "pending") hasBlockingIncomplete = true;
+    else if (
+      c.outcome === "other" &&
+      !isNonBlockingOtherConclusion(c.asserts) &&
+      (isActionRequiredConclusion(c.asserts) || !passingNames.has(c.name))
+    ) {
+      hasBlockingIncomplete = true;
+    }
+  }
+  return { hasFailure, hasBlockingIncomplete };
+}
+
 /**
  * Computes an honest `Fieldstation` commit status from a stored ledger.
  * Unknown, incomplete, stale, pending, or corrupted ledgers never coerce into `success`.
@@ -185,6 +243,7 @@ export function computeCommitStatus(
     const hasUnresolvedAtMerge =
       report.answers.unresolved.status === "stated" &&
       report.answers.unresolved.facts.obligations.some((o) => o.unresolved.length > 0);
+    const mergedChecks = mergedHeadCheckState(entries, sha);
 
     if (landed.relation === "differs-established") {
       return {
@@ -202,7 +261,23 @@ export function computeCommitStatus(
         description: fitStatusDescription(`Merged ${on} · ${raised.length} flag${raised.length === 1 ? "" : "s"} raised (${raised[0]!.id})`),
       };
     }
-    if (undetermined.length > 0 || landed.relation === "unknown" || hasGaps || hasUnknownAnswer || hasUnknownPolicy || hasUnresolvedAtMerge) {
+    if (mergedChecks.hasFailure) {
+      return {
+        sha,
+        context: PR_STATUS_CONTEXT,
+        state: "failure",
+        description: fitStatusDescription(`Merged ${on} · checks reported failure`),
+      };
+    }
+    if (
+      undetermined.length > 0 ||
+      landed.relation === "unknown" ||
+      hasGaps ||
+      hasUnknownAnswer ||
+      hasUnknownPolicy ||
+      hasUnresolvedAtMerge ||
+      mergedChecks.hasBlockingIncomplete
+    ) {
       return {
         sha,
         context: PR_STATUS_CONTEXT,
@@ -275,7 +350,20 @@ export function computeCommitStatus(
       description: fitStatusDescription(`Needs attention on ${on} · CI state unknown`),
     };
   }
-  const incompleteChecks = brief.ci.checks.filter((c) => c.latest === "pending" || c.latest === "other");
+  const evidenceAsserts = new Map<string, string>();
+  for (const e of entries) {
+    if (e.kind === "evidence") evidenceAsserts.set(e.id, e.asserts);
+  }
+  const passingNames = new Set(brief.ci.checks.filter((c) => c.latest === "success").map((c) => c.name));
+  const incompleteChecks = brief.ci.checks.filter((c) => {
+    if (c.latest === "pending") return true;
+    if (c.latest !== "other") return false;
+    const latestAttempt = c.attempts.at(-1);
+    const asserts = latestAttempt !== undefined ? evidenceAsserts.get(latestAttempt.evidence) : undefined;
+    if (isNonBlockingOtherConclusion(asserts)) return false;
+    if (isActionRequiredConclusion(asserts)) return true;
+    return !passingNames.has(c.name);
+  });
   if (incompleteChecks.length > 0) {
     return {
       sha,

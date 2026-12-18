@@ -197,6 +197,147 @@ describe("human-gating and commit status computation", () => {
     const mergedStatus = computeCommitStatus(mergedDiffers);
     assert.equal(mergedStatus.state, "failure");
     assert.match(mergedStatus.description, /differs from merged head/);
+
+    // Approved open PR with a skipped check run must NOT stay locked in pending
+    const withSkipped = buildLedger(
+      {
+        change: CHANGE,
+        tenant: {
+          id: "acme",
+          governed: {
+            ...noGovernedInputs,
+            prompterSources: ["commit-trailer"],
+            ciConfig: [{ id: "gha", covers: { source: "actions" }, paths: [".github/workflows/**"] }],
+            roster: [
+              { actor: "act-000000000001", human: "yes", ai: "no", roles: ["engineer"] },
+              { actor: "act-000000000002", human: "yes", ai: "no", roles: ["maintainer"] },
+            ],
+          },
+        },
+        steps: [
+          {
+            kind: "collection",
+            id: "run-000000000001",
+            start: "2026-12-17T10:05:00Z",
+            end: "2026-12-17T10:05:05Z",
+            head: HEAD_SHA,
+            found: [
+              { type: "actor", id: "act-000000000001", account: "user", app: null },
+              { type: "actor", id: "act-000000000002", account: "user", app: null },
+              { type: "participant", id: "pa-author", role: "author", actor: "act-000000000001", source: "platform", detail: "PR author", at },
+              { type: "participant", id: "pa-prompter", role: "prompter", actor: "act-000000000001", source: "commit-trailer", detail: "Prompter", at },
+              { type: "commit", sha: HEAD_SHA, tree: TREE_SHA, parents: [MERGE_BASE_SHA], at: { basis: "producer-reported", time: "2026-12-17T09:50:00Z" } },
+              {
+                type: "changed-paths",
+                id: "cp-1",
+                revision: HEAD_SHA,
+                mergeBase: MERGE_BASE_SHA,
+                source: "platform-api",
+                complete: true,
+                paths: [{ path: "src/app.ts", previous: null }],
+                at,
+              },
+              { type: "review", id: "rv-1", reviewer: "act-000000000002", commit: HEAD_SHA, state: "approved", dismisses: null, dismissedBy: null, at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:02:00Z" } },
+              {
+                type: "evidence",
+                id: "cr-pass",
+                kind: "check-run",
+                name: "tests",
+                outcome: "success",
+                asserts: 'Check run "tests" by github-actions concluded success',
+                run: { source: "actions", event: "pull_request", sha: HEAD_SHA, suite: "1" },
+                producer: { identifiedBy: "platform", name: "github-actions", runner: "repo-workflow" },
+                poster: null,
+                locator: "https://github.com/acme/shop/runs/1",
+                contentHash: sha256Hex("pass"),
+                at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T09:55:00Z" },
+              },
+              {
+                type: "evidence",
+                id: "cr-skip",
+                kind: "check-run",
+                name: "docs-only",
+                outcome: "other",
+                asserts: 'Check run "docs-only" by github-actions concluded skipped',
+                run: { source: "actions", event: "pull_request", sha: HEAD_SHA, suite: "1" },
+                producer: { identifiedBy: "platform", name: "github-actions", runner: "repo-workflow" },
+                poster: null,
+                locator: "https://github.com/acme/shop/runs/2",
+                contentHash: sha256Hex("skip"),
+                at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T09:56:00Z" },
+              },
+            ],
+            unreached: [],
+          },
+        ],
+      },
+      { sha256Hex, recordedBy: "test" },
+    );
+    assert.equal(computeCommitStatus(withSkipped).state, "success");
+
+    // Merged PR with a failed check on mergedHead must report failure (never success)
+    const mergedFailedCheck = buildLedger(
+      {
+        change: CHANGE,
+        tenant: {
+          id: "acme",
+          governed: {
+            ...noGovernedInputs,
+            prompterSources: ["commit-trailer"],
+            roster: [
+              { actor: "act-000000000001", human: "yes", ai: "no", roles: ["engineer"] },
+              { actor: "act-000000000002", human: "yes", ai: "no", roles: ["maintainer"] },
+            ],
+          },
+        },
+        steps: [
+          {
+            kind: "collection",
+            id: "run-000000000001",
+            start: "2026-12-17T10:05:00Z",
+            end: "2026-12-17T10:05:05Z",
+            head: HEAD_SHA,
+            found: [
+              { type: "actor", id: "act-000000000001", account: "user", app: null },
+              { type: "actor", id: "act-000000000002", account: "user", app: null },
+              { type: "participant", id: "pa-author", role: "author", actor: "act-000000000001", source: "platform", detail: "PR author", at },
+              { type: "participant", id: "pa-prompter", role: "prompter", actor: "act-000000000001", source: "commit-trailer", detail: "Prompter", at },
+              { type: "commit", sha: HEAD_SHA, tree: TREE_SHA, parents: [MERGE_BASE_SHA], at: { basis: "producer-reported", time: "2026-12-17T09:50:00Z" } },
+              {
+                type: "evidence",
+                id: "cr-fail",
+                kind: "check-run",
+                name: "tests",
+                outcome: "failure",
+                asserts: 'Check run "tests" by github-actions concluded failure',
+                run: { source: "actions", event: "pull_request", sha: HEAD_SHA, suite: "1" },
+                producer: { identifiedBy: "platform", name: "github-actions", runner: "repo-workflow" },
+                poster: null,
+                locator: "https://github.com/acme/shop/runs/3",
+                contentHash: sha256Hex("fail"),
+                at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T09:55:00Z" },
+              },
+              { type: "review", id: "rv-1", reviewer: "act-000000000002", commit: HEAD_SHA, state: "approved", dismisses: null, dismissedBy: null, at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:01:00Z" } },
+              {
+                type: "merge",
+                id: "mg-12",
+                by: "act-000000000001",
+                method: "squash",
+                headAtMerge: HEAD_SHA,
+                landed: HEAD_SHA,
+                relation: "same-commit",
+                at: { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:04:00Z" },
+              },
+            ],
+            unreached: [],
+          },
+        ],
+      },
+      { sha256Hex, recordedBy: "test" },
+    );
+    const mergedFailStatus = computeCommitStatus(mergedFailedCheck);
+    assert.equal(mergedFailStatus.state, "failure");
+    assert.match(mergedFailStatus.description, /checks reported failure/);
   });
 });
 
