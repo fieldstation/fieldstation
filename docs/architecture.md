@@ -92,6 +92,7 @@ Validated live on `zhongruige/pb-fst-test#1` (`C1` `f242075` → `C2` `6030aa0` 
    - Markdown + `--attach` uploads screenshots natively to `github.com/user-attachments/assets/<uuid>` with zero warning banners and native commit-bound staleness (`--commit current`).
    - **Never emit `embedded_html`** to GitHub PR Artifacts (shows a scary external-code warning while blocking inline JS anyway).
    - Keep commit status + concise PR comment first-class because PR Artifacts remain opt-in preview and lack an intuitive web version-switcher.
+   - Fall back gracefully when `gh-pr-artifact` is not installed or PR Artifacts preview is unavailable: skip artifact upload with a clear notice while still publishing the commit status and concise PR comment.
 3. **Three-Tier Output Discipline:**
    - **Human-Friendly Brief (default for PRs/terminals):** ≤ 1 screen at a glance, `<details>` for raw hashes/glossary, backticked logins (`` `login` ``) to avoid `@`-mention notification spam.
    - **Agent-Friendly (`--json`):** Compact, bounded, deterministic structured JSON/Markdown with stable IDs and zero narrative fluff.
@@ -102,3 +103,26 @@ Validated live on `zhongruige/pb-fst-test#1` (`C1` `f242075` → `C2` `6030aa0` 
 5. **Platform-Clocked Linkage & Direct Ingestion:**
    - Ingest `fieldstation-evidence/1` directly rather than depending on Markdown PR-body scraping.
    - Anchor evidence links on GitHub-clocked artifacts/statuses or CI collection to prevent local-vs-platform clock skew at merge time.
+
+---
+
+## 5. Open-Core & OSS Boundary
+
+`fieldstation/fieldstation` is maintained with public-ready OSS hygiene from commit 1 (zero secrets, zero personal machine paths, zero private customer data):
+
+- **Open Source (`fieldstation/fieldstation`):** The full local-first CLI (`fst`), zero-dependency `@fieldstation/core` ledger engine, `@fieldstation/github` collector and PR Artifacts publisher, `@fieldstation/verifier` credential-blind browser harness, ephemeral `localhost` triage UI, and single-repo GitHub Action. Free for individuals and single-repo teams.
+- **Commercial Control Plane (separate repository when team pull warrants it):** Org-wide multi-repo release dashboard, hosted GitHub App emitting platform-authenticated `established` check runs, Sigstore/OIDC-anchored tamper-proof ledger storage, centralized org policies, SSO, and one-click SOC 2 CC8.1 audit-pack exports.
+
+---
+
+## 6. Selective Lift Map (Historical Reference)
+
+This monorepo selectively lifts proven security and deterministic-grading engines from two earlier prototypes (**Pilotbook** and **legacy Fieldstation**) while leaving legacy desktop/daemon/pivot code behind:
+
+| Milestone | Source | Modules Lifted / Referenced | Explicitly Left Behind |
+| --- | --- | --- | --- |
+| **Bootstrap** | Pilotbook | `packages/core` (verbatim → `@fieldstation/core`) | — |
+| **M1 (Referee & Brief)** | Pilotbook | `packages/cli/src/`: `github-mapping.ts`, `patch-id.ts`, `collect.ts`, `tenant.ts`, `collection-log.ts`, `identity-map.ts`, `act.ts`, `operator-commands.ts`, `report.ts` | Verbose default PR-facing `AuditorReport` formatting (kept behind `--full`) |
+| **M1 (Publishing)** | Legacy Fieldstation | `packages/runner/src/tracker/pr-status.ts`, `packages/protocol/src/pr-status.ts` (commit status + single upserted PR comment) | Jira / Linear posting glue; `embedded_html` PR Artifacts |
+| **M2 (Local Verifier)** | Legacy Fieldstation | `packages/harness/` (per-origin `Fetch` auth/headers, CDP-free cookie isolation, session redaction, screenshot withholding, build meta-tag check, replay frames); `packages/protocol/src/verdict.ts` (`changeVerified`); `packages/reading/src/guarantees.ts`; `packages/protocol/src/risk.ts`; OS keyring (`security` / `secret-tool`) + Claude Code MCP/`--restricted` fence | Electron (`packages/desktop`), socket daemon (`runner.ts`), protocol v142 (`messages.ts`), 38 SQLite migrations (`database.ts`), frozen `TeamRecord` / `Merged` (`refs/fieldstation/record`), WooCommerce Docker fixtures (`packages/environments`) |
+| **M3 (Triage & Retest)** | Legacy Fieldstation | `packages/reading/src/report.ts`, `ticket.ts` (screenshot captions/overlays, adapted to plain `node:http` ephemeral localhost page); `packages/reading/src/retests.ts` (0-token deterministic retest) | Electron triage desk & local socket client |
