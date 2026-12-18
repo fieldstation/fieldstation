@@ -1,0 +1,39 @@
+{
+  "version": "1",
+  "profiles": {
+    "local-preview": {
+      "origin": "http://127.0.0.1:4173",
+      "depth": "standard",
+      "buildMetaTag": "fieldstation-build"
+    }
+  },
+  "policies": [
+    {
+      "id": "core-ledger-invariants",
+      "version": "1",
+      "risk": "high",
+      "paths": ["packages/core/src/**"],
+      "depth": "deep",
+      "text": "Core ledger and grading changes must preserve zero runtime dependencies, purity, and honest unknown/staleness invariants.",
+      "guidance": "Verify purity test, 6-dimension grading, and revision-bound staleness behavior."
+    },
+    {
+      "id": "verifier-credential-isolation",
+      "version": "1",
+      "risk": "high",
+      "paths": ["packages/verifier/src/harness/**", "packages/verifier/src/keyring.ts", "packages/verifier/src/triage-server.ts"],
+      "depth": "deep",
+      "text": "Credential-blind browser harness, OS keyring, and localhost triage changes require isolation and redaction verification.",
+      "guidance": "Verify per-origin auth isolation, screenshot secret withholding, and zero-secret persistence."
+    },
+    {
+      "id": "ci-action-security",
+      "version": "1",
+      "risk": "high",
+      "paths": ["action.yml", ".github/workflows/**"],
+      "depth": "standard",
+      "text": "GitHub Action and workflow changes must remain headless, fork-safe, and free of shell interpolation.",
+      "guidance": "Confirm zero browser dependencies, --ci gating, and base-ref checkout safety."
+    }
+  ]
+}

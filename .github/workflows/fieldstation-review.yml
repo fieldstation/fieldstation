@@ -29,35 +29,8 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+      - name: Run Fieldstation PR Referee & Brief (dogfooding action.yml)
+        uses: ./
         with:
-          node-version: 24
-          cache: pnpm
-
-      - name: Install dependencies (headless CI mode)
-        run: pnpm install --frozen-lockfile
-
-      - name: Collect PR state into headless tenant ledger
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          node packages/cli/src/main.ts collect "${GITHUB_REPOSITORY}#${PR_NUMBER}" \
-            --tenant "${RUNNER_TEMP}/fst-tenant" \
-            --tenant-id fieldstation \
-            > "${RUNNER_TEMP}/brief.md"
-          cat "${RUNNER_TEMP}/brief.md" >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Publish Fieldstation commit status & brief (same-repo PRs)
-        if: github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          node packages/cli/src/main.ts publish "${GITHUB_REPOSITORY}#${PR_NUMBER}" \
-            --tenant "${RUNNER_TEMP}/fst-tenant" \
-            --ci
+          tenant-id: fieldstation
+          github-token: ${{ secrets.GITHUB_TOKEN }}
