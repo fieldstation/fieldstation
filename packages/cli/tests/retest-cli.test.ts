@@ -1,0 +1,207 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  EVIDENCE_BUNDLE_SCHEMA,
+  sealEvidenceBundle,
+  validateEvidenceBundle,
+  type VerificationEvidenceBundle,
+} from "@fieldstation/core";
+import { openTenant, sha256Hex } from "@fieldstation/github";
+import {
+  REPLAY_MANIFEST_SCHEMA,
+  SHOWN_IN_FRAME_EXPR,
+  type CdpEventListener,
+  type CdpTransport,
+} from "@fieldstation/verifier";
+
+import { runCli } from "../src/main.ts";
+import { AGENT_RETEST_SCHEMA } from "../src/retest-command.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "fieldstation-retest-cli-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const C1 = "1".repeat(40);
+const C2 = "2".repeat(40);
+
+class FakeRetestTransport implements CdpTransport {
+  readonly #listeners = new Map<string, CdpEventListener[]>();
+  pageUrl = "about:blank";
+  metaSha: string = C2;
+
+  async send(
+    method: string,
+    params: Record<string, unknown> = {},
+    sessionId?: string,
+  ): Promise<Record<string, unknown>> {
+    if (method === "Target.createBrowserContext") return { browserContextId: "ctx-1" };
+    if (method === "Target.createTarget") return { targetId: "tgt-1" };
+    if (method === "Target.attachToTarget") return { sessionId: "sid-1" };
+    if (method === "Page.navigate") {
+      this.pageUrl = String(params.url ?? "about:blank");
+      this.emit(
+        "Network.responseReceived",
+        {
+          requestId: "req-1",
+          frameId: "frame-1",
+          type: "Document",
+          response: { url: this.pageUrl, status: 200 },
+        },
+        sessionId,
+      );
+      return { frameId: "frame-1" };
+    }
+    if (method === "Storage.getCookies" || method === "Network.getCookies") return { cookies: [] };
+    if (method === "Page.captureScreenshot") return { data: Buffer.from("png-c2").toString("base64") };
+    if (method === "Runtime.evaluate") {
+      const expr = String(params.expression ?? "");
+      if (expr === SHOWN_IN_FRAME_EXPR) return { result: { value: "Fixed total $0.00" } };
+      if (expr.includes("querySelectorAll('meta')")) {
+        return { result: { value: { url: this.pageUrl, contents: [this.metaSha] } } };
+      }
+      if (expr.includes("localStorage") && expr.includes("sessionStorage")) return { result: { value: [] } };
+      if (expr.includes("el.click()")) return { result: { value: true } };
+      return { result: { value: { title: "Checkout", url: this.pageUrl, text: "ok", interactive: [] } } };
+    }
+    return {};
+  }
+
+  on(method: string, listener: CdpEventListener, sessionId = "*"): void {
+    const key = `${sessionId}:${method}`;
+    const list = this.#listeners.get(key) ?? [];
+    list.push(listener);
+    this.#listeners.set(key, list);
+  }
+
+  emit(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    for (const fn of this.#listeners.get(`${sessionId ?? ""}:${method}`) ?? []) fn(params, sessionId);
+    for (const fn of this.#listeners.get(`*:${method}`) ?? []) fn(params, sessionId);
+  }
+
+  async close(): Promise<void> {}
+}
+
+describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
+  test("replays a prior local run on C2, seals follow-up bundle, and demotes same-build C1", async () => {
+    const tenantDir = join(dir, "tenant");
+    openTenant(tenantDir, "acme");
+    const priorDir = join(tenantDir, "runs", "verify-c1");
+    mkdirSync(join(priorDir, "captures"), { recursive: true });
+    const oldPngHash = sha256Hex("old-png");
+    const priorBundle = sealEvidenceBundle(
+      {
+        schema: EVIDENCE_BUNDLE_SCHEMA,
+        exported_at: "2026-12-18T10:00:00Z",
+        change: {
+          host: "github.com",
+          repo: "acme/shop",
+          pr: 9,
+          head_sha: C1,
+          checked_sha: C1,
+          build_state: "known",
+          pr_head_served: true,
+        },
+        run: {
+          id: "verify-c1",
+          kind: "review",
+          follows: null,
+          started_at: "2026-12-18T09:58:00Z",
+          ended_at: "2026-12-18T10:00:00Z",
+          end: "completed",
+          change_verified: false,
+        },
+        execution: {
+          executor_kind: "claude-code",
+          model: "claude-sonnet-4-6",
+          confinement: "agent-settings",
+          guarantees: {
+            confined: false,
+            fenced: true,
+            captures_by_fieldstation: 1,
+            passwords_hidden_count: 1,
+            own_agent: false,
+          },
+          initiated_by: { actor_id: "act-123456789abc", github_login_hash: null, is_pr_author: null },
+        },
+        risk_and_scope: { depth: "standard", tier: "standard", matched_areas: [], skipped_reason: null },
+        checks: [
+          {
+            id: "chk-1",
+            text_hash: sha256Hex("Check"),
+            source: "ticket",
+            outcome: "failed",
+            basis: "seen",
+            evidence_hashes: [oldPngHash],
+          },
+        ],
+        limits: [],
+        findings: [],
+        human_post: null,
+      },
+      sha256Hex,
+      true,
+    );
+    writeFileSync(join(priorDir, "bundle.json"), JSON.stringify(priorBundle));
+    writeFileSync(
+      join(priorDir, "replay.json"),
+      JSON.stringify({
+        schema: REPLAY_MANIFEST_SCHEMA,
+        run_id: "verify-c1",
+        redaction_enforced: true,
+        frames: [
+          { seq: 1, at: "2026-12-18T09:58:01Z", action: "navigate", url: "https://staging.example.com/checkout", target: null, detail: "status=200", build_sha: C1, build_state: "known", capture_sha256: null, withheld_reason: null },
+          { seq: 2, at: "2026-12-18T09:58:02Z", action: "click", url: "https://staging.example.com/checkout", target: "#apply", detail: null, build_sha: C1, build_state: "known", capture_sha256: null, withheld_reason: null },
+          { seq: 3, at: "2026-12-18T09:58:03Z", action: "screenshot", url: "https://staging.example.com/checkout", target: null, detail: "after", build_sha: C1, build_state: "known", capture_sha256: oldPngHash, withheld_reason: null },
+        ],
+      }),
+    );
+
+    // 1. Retest on new build C2 -> fixed (agent JSON tier)
+    const c2Transport = new FakeRetestTransport();
+    c2Transport.metaSha = C2;
+    const resC2 = await runCli(
+      ["retest", "verify-c1", "--tenant", tenantDir, "--head-sha", C2, "--json"],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: { runId: "retest-c2", transport: c2Transport, now: () => "2026-12-18T11:00:00Z" },
+      },
+    );
+    assert.equal(resC2.code, 0, resC2.stderr);
+    const outC2 = JSON.parse(resC2.stdout) as {
+      schema: string;
+      runId: string;
+      follows: string;
+      retestOutcome: string;
+      demotion: string | null;
+      tokensUsed: number;
+      bundlePath: string;
+    };
+    assert.equal(outC2.schema, AGENT_RETEST_SCHEMA);
+    assert.equal(outC2.follows, "verify-c1");
+    assert.equal(outC2.retestOutcome, "fixed");
+    assert.equal(outC2.demotion, null);
+    assert.equal(outC2.tokensUsed, 0);
+    assert.equal(existsSync(outC2.bundlePath), true);
+    const saved = JSON.parse(readFileSync(outC2.bundlePath, "utf8")) as VerificationEvidenceBundle;
+    assert.deepEqual(validateEvidenceBundle(saved, sha256Hex), []);
+
+    // 2. Retest on same build C1 -> demoted to inconclusive (human tier)
+    const c1Transport = new FakeRetestTransport();
+    c1Transport.metaSha = C1;
+    const resC1 = await runCli(
+      ["retest", "verify-c1", "--tenant", tenantDir, "--head-sha", C1],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: { runId: "retest-c1", transport: c1Transport, now: () => "2026-12-18T11:05:00Z" },
+      },
+    );
+    assert.equal(resC1.code, 0, resC1.stderr);
+    assert.match(resC1.stdout, /Not reproduced on the same build/);
+    assert.match(resC1.stdout, /0 tokens/);
+  });
+});

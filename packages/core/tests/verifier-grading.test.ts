@@ -11,12 +11,15 @@ import {
   checksReached,
   computeGuarantees,
   depthRunOverrides,
+  evaluateRetestOutcome,
   evidenceBundleToCollectedItem,
   gradeEvidenceBundle,
   guaranteesLine,
   handoffBrief,
   handoffReport,
   matchesRiskPath,
+  retestWords,
+  retestsLine,
   resolveReviewDepth,
   riskGuidancePrompt,
   riskPolicyWords,
@@ -689,5 +692,70 @@ describe('fieldstation-evidence/1 validation, 6-dimension grading, and ledger in
     if (!res.ok) {
       assert.ok(res.problems.some((e) => e.includes('cannot report success')));
     }
+  });
+
+  test('pure retest demotion rules prevent claiming fixed on same build, unverified build, or incomplete run', () => {
+    // 1. Completed run on new verified build counts as fixed
+    const ok = evaluateRetestOutcome({
+      reported: 'fixed',
+      runEnd: 'completed',
+      buildState: 'known',
+      checkedSha: C2,
+      priorBuildSha: C1,
+    });
+    assert.equal(ok.counted, 'fixed');
+    assert.equal(ok.demotion, null);
+    assert.equal(ok.result, 'passed');
+
+    // 2. Same build demotes fixed -> inconclusive (same-build)
+    const sameBuild = evaluateRetestOutcome({
+      reported: 'fixed',
+      runEnd: 'completed',
+      buildState: 'known',
+      checkedSha: C1,
+      priorBuildSha: C1,
+    });
+    assert.equal(sameBuild.counted, 'inconclusive');
+    assert.equal(sameBuild.demotion, 'same-build');
+    assert.equal(sameBuild.result, 'unknown');
+    assert.equal(retestWords(sameBuild.counted, sameBuild.demotion), 'Not reproduced on the same build');
+
+    // 3. Unverified build or incomplete run demotes fixed -> inconclusive
+    const unverified = evaluateRetestOutcome({
+      reported: 'fixed',
+      runEnd: 'completed',
+      buildState: 'unverified',
+      checkedSha: null,
+      priorBuildSha: C1,
+    });
+    assert.equal(unverified.counted, 'inconclusive');
+    assert.equal(unverified.demotion, 'unverified-build');
+
+    const incomplete = evaluateRetestOutcome({
+      reported: 'fixed',
+      runEnd: 'timed_out',
+      buildState: 'known',
+      checkedSha: C2,
+      priorBuildSha: C1,
+    });
+    assert.equal(incomplete.counted, 'inconclusive');
+    assert.equal(incomplete.demotion, 'not-completed');
+
+    // 4. Failures are never promoted
+    const failed = evaluateRetestOutcome({
+      reported: 'still-reproduces',
+      runEnd: 'completed',
+      buildState: 'known',
+      checkedSha: C2,
+      priorBuildSha: C1,
+    });
+    assert.equal(failed.counted, 'still-reproduces');
+    assert.equal(failed.result, 'failed');
+
+    assert.equal(
+      retestsLine(['still-reproduces', 'fixed', 'not-retested', 'fixed']),
+      '2 fixed, 1 still reproduces, 1 not retested',
+    );
+    assert.equal(retestsLine([]), null);
   });
 });

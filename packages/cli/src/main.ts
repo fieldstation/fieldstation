@@ -34,6 +34,7 @@ export const USAGE = [
   "  fst publish <owner>/<repo>#<pr> (--run-by person --confirm | --ci) [--tenant <dir>] [--run <run-id>] [--artifact-name <name>] [--attach <file[#alt]>]... [--no-artifact] [--no-comment] [--no-status] [--json]",
   "  fst creds <set|check|delete> <slot> [--origin <url>]... [--tenant <dir>] [--json]",
   "  fst verify <pr-or-url> [--url <url>] [--pr <ref>] [--profile <name>] [--depth <tier>] [--executor <slug>] [--agent-cmd <bin>] [--agent-arg <arg>]... [--model <name>] [--restricted] [--build-meta <name>] [--head-sha <sha>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
+  "  fst retest <run-id> [--url <url>] [--head-sha <sha>] [--build-meta <name>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst mcp                                           Run stdio MCP proxy for an active `fst verify` bridge",
   "  fst triage <run-id>                               Open ephemeral localhost review page for human-gated publish",
   "",
@@ -105,6 +106,16 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
       return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
     }
     return runVerifyCommand(parsed, runtime);
+  }
+
+  if (command === "retest") {
+    // Lazy-load 0-token deterministic retest only when `fst retest` is invoked (AGENTS.md DAG).
+    const { parseRetestCommand, runRetestCommand } = await import("./retest-command.ts");
+    const parsed = parseRetestCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runRetestCommand(parsed, runtime);
   }
 
   if (command === "mcp") {

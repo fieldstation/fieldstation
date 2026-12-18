@@ -1,0 +1,490 @@
+// 0-token deterministic retest runner.
+//
+// Replays a prior verification run's `replay.json` actions through
+// `CredentialBlindHarness` without invoking any LLM agent, checks the served
+// build meta-tag against the new head SHA, applies pure core retest demotion
+// rules (same-build / unverified-build / incomplete), and seals a follow-up
+// `fieldstation-evidence/1` bundle linked via `run.follows`.
+
+import { createHash } from "node:crypto";
+
+import {
+  EVIDENCE_BUNDLE_SCHEMA,
+  computeGuarantees,
+  evaluateRetestOutcome,
+  sealEvidenceBundle,
+  type RetestDemotion,
+  type RetestOutcome,
+  type VerificationEvidenceBundle,
+  type VerificationEvidenceBundleBody,
+} from "@fieldstation/core";
+
+import {
+  CredentialBlindHarness,
+  DEFAULT_BUILD_META_TAG,
+  REDACTED,
+  REPLAY_MANIFEST_SCHEMA,
+  normalizeOrigin,
+  type AccessSettings,
+  type CdpTransport,
+  type ReplayFrame,
+  type ReplayManifest,
+} from "./harness/index.ts";
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export interface DeterministicRetestStepResult {
+  readonly seq: number;
+  readonly action: ReplayFrame["action"];
+  readonly status: "passed" | "failed" | "blocked";
+  readonly detail: string;
+  readonly captureSha256: string | null;
+  readonly withheldReason: string | null;
+}
+
+export interface DeterministicRetestOptions {
+  readonly newRunId: string;
+  readonly priorBundle: VerificationEvidenceBundle;
+  readonly priorReplay: ReplayManifest;
+  readonly transport: CdpTransport;
+  /** Optional target URL/origin override (preserves recorded paths on the new origin). */
+  readonly targetUrlOverride?: string | undefined;
+  readonly expectedHeadSha?: string | null | undefined;
+  readonly buildMetaTag?: string | undefined;
+  readonly access?: AccessSettings | undefined;
+  readonly capturesDir?: string | undefined;
+  readonly actorId: string;
+  readonly now?: (() => string) | undefined;
+}
+
+export interface DeterministicRetestResult {
+  readonly bundle: VerificationEvidenceBundle;
+  readonly replay: ReplayManifest;
+  readonly steps: readonly DeterministicRetestStepResult[];
+  readonly retestOutcome: RetestOutcome;
+  readonly demotion: RetestDemotion | null;
+  readonly captureCount: number;
+  readonly withheldCaptureCount: number;
+}
+
+/** Validates an untrusted `replay.json` manifest before executing deterministic replay. */
+export function validateReplayManifest(raw: unknown): ReplayManifest {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Replay manifest must be a JSON object");
+  }
+  const r = raw as Record<string, unknown>;
+  if (r.schema !== REPLAY_MANIFEST_SCHEMA) {
+    throw new Error(`Unsupported replay manifest schema: ${String(r.schema)}`);
+  }
+  if (typeof r.run_id !== "string" || r.run_id.trim() === "") {
+    throw new Error("Replay manifest missing run_id");
+  }
+  if (!Array.isArray(r.frames) || r.frames.length === 0) {
+    throw new Error("Replay manifest contains no recorded frames to retest");
+  }
+  const validActions = new Set(["navigate", "click", "type", "press", "snapshot", "screenshot", "wait"]);
+  const frames: ReplayFrame[] = [];
+  for (const item of r.frames) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) {
+      throw new Error("Replay manifest contains a malformed frame");
+    }
+    const f = item as Record<string, unknown>;
+    if (typeof f.seq !== "number" || !Number.isInteger(f.seq) || f.seq < 1) {
+      throw new Error("Replay frame has invalid seq");
+    }
+    if (typeof f.action !== "string" || !validActions.has(f.action)) {
+      throw new Error(`Replay frame ${f.seq} has unsupported action ${String(f.action)}`);
+    }
+    if (typeof f.url !== "string") {
+      throw new Error(`Replay frame ${f.seq} missing url`);
+    }
+    frames.push({
+      seq: f.seq,
+      at: typeof f.at === "string" ? f.at : "",
+      action: f.action as ReplayFrame["action"],
+      url: f.url,
+      target: typeof f.target === "string" ? f.target : null,
+      detail: typeof f.detail === "string" ? f.detail : null,
+      build_sha: typeof f.build_sha === "string" ? f.build_sha : null,
+      build_state:
+        f.build_state === "known" || f.build_state === "changed" || f.build_state === "unverified"
+          ? f.build_state
+          : "unverified",
+      capture_sha256: typeof f.capture_sha256 === "string" ? f.capture_sha256 : null,
+      withheld_reason: typeof f.withheld_reason === "string" ? f.withheld_reason : null,
+    });
+  }
+  return {
+    schema: REPLAY_MANIFEST_SCHEMA,
+    run_id: r.run_id,
+    redaction_enforced: r.redaction_enforced === true,
+    frames,
+  };
+}
+
+function resolveReplayUrl(recordedUrl: string, overrideOrigin: string | null): string {
+  const parsed = new URL(recordedUrl);
+  if (overrideOrigin === null) return parsed.href;
+  const target = new URL(overrideOrigin);
+  return `${target.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+}
+
+function hasRedactedPlaceholder(text: string | null): boolean {
+  return text !== null && (text.includes(REDACTED) || text.includes(encodeURIComponent(REDACTED)));
+}
+
+/**
+ * Replays `priorReplay` step-by-step at 0 LLM tokens and seals a follow-up
+ * `fieldstation-evidence/1` retest bundle.
+ */
+export async function runDeterministicRetest(
+  options: DeterministicRetestOptions,
+): Promise<DeterministicRetestResult> {
+  const now = options.now ?? (() => new Date().toISOString().replace(/\.\d{3}Z$/, "Z"));
+  const replayManifest = validateReplayManifest(options.priorReplay);
+
+  const overrideOrigin =
+    options.targetUrlOverride !== undefined ? normalizeOrigin(options.targetUrlOverride) : null;
+  if (options.targetUrlOverride !== undefined && overrideOrigin === "null") {
+    throw new Error(`Invalid retest target URL: ${options.targetUrlOverride}`);
+  }
+
+  const allowedOrigins = new Set<string>();
+  if (overrideOrigin !== null) {
+    allowedOrigins.add(overrideOrigin);
+  } else {
+    for (const f of replayManifest.frames) {
+      const origin = normalizeOrigin(f.url);
+      if (origin !== "null") allowedOrigins.add(origin);
+    }
+  }
+  if (allowedOrigins.size === 0) {
+    throw new Error("Could not determine any valid http(s) origin from replay manifest");
+  }
+
+  const expectedHeadSha =
+    options.expectedHeadSha !== undefined ? options.expectedHeadSha : options.priorBundle.change.head_sha;
+
+  const harness = new CredentialBlindHarness({
+    runId: options.newRunId,
+    transport: options.transport,
+    allowedOrigins: [...allowedOrigins],
+    ...(options.access !== undefined ? { access: options.access } : {}),
+    expectedHeadSha,
+    buildMetaTag: options.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
+    ...(options.capturesDir !== undefined ? { capturesDir: options.capturesDir } : {}),
+    now,
+  });
+
+  const startedAt = now();
+  const steps: DeterministicRetestStepResult[] = [];
+  const limits: { id: string; summary_hash: string }[] = [];
+  const seenCaptureHashes: string[] = [];
+  let hadFailure = false;
+  let hadBlock = false;
+  let hadWithheld = false;
+
+  try {
+    await harness.start();
+
+    let navigatedOnce = false;
+    for (const frame of replayManifest.frames) {
+      if (frame.action === "wait") {
+        steps.push({
+          seq: frame.seq,
+          action: "wait",
+          status: "passed",
+          detail: "skipped static wait",
+          captureSha256: null,
+          withheldReason: null,
+        });
+        continue;
+      }
+
+      if (frame.action === "navigate") {
+        if (hasRedactedPlaceholder(frame.url)) {
+          hadBlock = true;
+          const msg = `Step ${frame.seq} navigate URL contains redacted secret parameter and cannot be replayed deterministically`;
+          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          steps.push({ seq: frame.seq, action: "navigate", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        try {
+          const target = resolveReplayUrl(frame.url, overrideOrigin);
+          const nav = await harness.navigate(target);
+          navigatedOnce = true;
+          const statusBad = nav.status !== null && nav.status >= 400;
+          if (statusBad) hadFailure = true;
+          steps.push({
+            seq: frame.seq,
+            action: "navigate",
+            status: statusBad ? "failed" : "passed",
+            detail: `status=${String(nav.status ?? "unknown")}`,
+            captureSha256: null,
+            withheldReason: null,
+          });
+          if (statusBad) break;
+        } catch (e) {
+          hadFailure = true;
+          const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+          steps.push({ seq: frame.seq, action: "navigate", status: "failed", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        continue;
+      }
+
+      if (!navigatedOnce) {
+        hadBlock = true;
+        const msg = `Step ${frame.seq} (${frame.action}) occurred before any navigation frame`;
+        limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+        steps.push({ seq: frame.seq, action: frame.action, status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
+        break;
+      }
+
+      if (frame.action === "type") {
+        if (frame.target === null || frame.detail === null || hasRedactedPlaceholder(frame.detail)) {
+          hadBlock = true;
+          const msg = `Step ${frame.seq} type input was redacted or missing and cannot be replayed deterministically`;
+          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          steps.push({ seq: frame.seq, action: "type", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        try {
+          await harness.type(frame.target, frame.detail);
+          steps.push({ seq: frame.seq, action: "type", status: "passed", detail: frame.target, captureSha256: null, withheldReason: null });
+        } catch (e) {
+          hadFailure = true;
+          const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+          steps.push({ seq: frame.seq, action: "type", status: "failed", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        continue;
+      }
+
+      if (frame.action === "click") {
+        if (frame.target === null || hasRedactedPlaceholder(frame.target)) {
+          hadBlock = true;
+          const msg = `Step ${frame.seq} click selector was missing or redacted`;
+          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          steps.push({ seq: frame.seq, action: "click", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        try {
+          await harness.click(frame.target);
+          steps.push({ seq: frame.seq, action: "click", status: "passed", detail: frame.target, captureSha256: null, withheldReason: null });
+        } catch (e) {
+          hadFailure = true;
+          const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+          steps.push({ seq: frame.seq, action: "click", status: "failed", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        continue;
+      }
+
+      if (frame.action === "press") {
+        if (frame.target === null) {
+          hadBlock = true;
+          const msg = `Step ${frame.seq} press key was missing`;
+          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          steps.push({ seq: frame.seq, action: "press", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        try {
+          await harness.press(frame.target);
+          steps.push({ seq: frame.seq, action: "press", status: "passed", detail: frame.target, captureSha256: null, withheldReason: null });
+        } catch (e) {
+          hadFailure = true;
+          const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+          steps.push({ seq: frame.seq, action: "press", status: "failed", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        continue;
+      }
+
+      if (frame.action === "snapshot") {
+        try {
+          await harness.snapshot();
+          steps.push({ seq: frame.seq, action: "snapshot", status: "passed", detail: "snapshot captured", captureSha256: null, withheldReason: null });
+        } catch (e) {
+          hadFailure = true;
+          const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+          steps.push({ seq: frame.seq, action: "snapshot", status: "failed", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+        continue;
+      }
+
+      if (frame.action === "screenshot") {
+        try {
+          const shot = await harness.screenshot(frame.detail ?? `retest-step-${frame.seq}`);
+          if (shot.withheld) {
+            hadWithheld = true;
+          } else {
+            seenCaptureHashes.push(shot.sha256);
+          }
+          steps.push({
+            seq: frame.seq,
+            action: "screenshot",
+            status: "passed",
+            detail: shot.withheld ? `withheld (${shot.withheldReason})` : "captured",
+            captureSha256: shot.sha256,
+            withheldReason: shot.withheldReason,
+          });
+        } catch (e) {
+          hadFailure = true;
+          const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+          steps.push({ seq: frame.seq, action: "screenshot", status: "failed", detail: msg, captureSha256: null, withheldReason: null });
+          break;
+        }
+      }
+    }
+
+    // Ensure at least one final screenshot capture exists when replay completed without one
+    if (!hadFailure && !hadBlock && seenCaptureHashes.length === 0 && navigatedOnce) {
+      const finalShot = await harness.screenshot("retest-final");
+      if (finalShot.withheld) {
+        hadWithheld = true;
+      } else {
+        seenCaptureHashes.push(finalShot.sha256);
+      }
+    }
+
+    const buildSummary = harness.buildSummary();
+    const endedAt = now();
+    const runEnd = hadBlock ? "blocked" : "completed";
+    const reportedOutcome: RetestOutcome = hadFailure
+      ? "still-reproduces"
+      : hadBlock
+        ? "inconclusive"
+        : "fixed";
+
+    const evaluation = evaluateRetestOutcome({
+      reported: reportedOutcome,
+      runEnd,
+      buildState: buildSummary.build_state,
+      checkedSha: buildSummary.checked_sha,
+      priorBuildSha: options.priorBundle.change.checked_sha,
+    });
+
+    if (evaluation.demotion !== null) {
+      limits.push({
+        id: `lim-retest-${evaluation.demotion}`,
+        summary_hash: sha256Hex(`Retest demoted from fixed to inconclusive (${evaluation.demotion})`),
+      });
+    }
+    if (seenCaptureHashes.length === 0 && !hadFailure && !hadBlock) {
+      limits.push({
+        id: "lim-no-nonwithheld-capture",
+        summary_hash: sha256Hex(
+          hadWithheld
+            ? "All retest screenshots were withheld due to secret display"
+            : "Retest produced no non-withheld capture evidence",
+        ),
+      });
+    }
+
+    const replayCheckOutcome =
+      evaluation.counted === "fixed" && seenCaptureHashes.length > 0 && limits.length === 0
+        ? ("passed" as const)
+        : evaluation.counted === "still-reproduces" || evaluation.counted === "partly-fixed"
+          ? ("failed" as const)
+          : ("blocked" as const);
+
+    const canClaimVerified =
+      runEnd === "completed" &&
+      evaluation.counted === "fixed" &&
+      limits.length === 0 &&
+      seenCaptureHashes.length > 0 &&
+      buildSummary.build_state === "known" &&
+      buildSummary.pr_head_served === true;
+
+    const allCaptures = harness.captures();
+    const nonWithheldCaptures = allCaptures.filter((c) => c.withheldReason === null);
+    const guarantees = computeGuarantees({
+      confinement: "none",
+      ownAgent: false,
+      harnessCaptures: nonWithheldCaptures.length,
+      hiddenCredentialCount: harness.hiddenCredentialCount,
+    });
+
+    const carriedFindings = options.priorBundle.findings.map((f) => ({
+      ...f,
+      evidence_hashes: [...seenCaptureHashes],
+      human_decision: null,
+      retests: [
+        ...f.retests,
+        {
+          run_id: options.newRunId,
+          kind: "verify" as const,
+          outcome: evaluation.counted,
+          checked_sha: buildSummary.checked_sha,
+        },
+      ],
+    }));
+
+    const body: VerificationEvidenceBundleBody = {
+      schema: EVIDENCE_BUNDLE_SCHEMA,
+      exported_at: endedAt,
+      change: {
+        host: options.priorBundle.change.host,
+        repo: options.priorBundle.change.repo,
+        pr: options.priorBundle.change.pr,
+        head_sha: expectedHeadSha,
+        checked_sha: buildSummary.checked_sha,
+        build_state: buildSummary.build_state,
+        pr_head_served: buildSummary.pr_head_served,
+      },
+      run: {
+        id: options.newRunId,
+        kind: "retest",
+        follows: options.priorBundle.run.id,
+        started_at: startedAt,
+        ended_at: endedAt,
+        end: runEnd,
+        change_verified: canClaimVerified ? true : evaluation.counted === "still-reproduces" ? false : null,
+      },
+      execution: {
+        executor_kind: "deterministic-retest",
+        model: null,
+        confinement: "none",
+        guarantees,
+        initiated_by: {
+          actor_id: options.actorId,
+          github_login_hash: null,
+          is_pr_author: null,
+        },
+      },
+      risk_and_scope: options.priorBundle.risk_and_scope,
+      checks: [
+        {
+          id: "chk-retest-replay",
+          text_hash: sha256Hex(`Deterministic 0-token replay of ${options.priorBundle.run.id}`),
+          source: "ticket",
+          outcome: replayCheckOutcome,
+          basis: "seen",
+          evidence_hashes: seenCaptureHashes,
+        },
+      ],
+      limits,
+      findings: carriedFindings,
+      human_post: null,
+    };
+
+    const bundle = sealEvidenceBundle(body, sha256Hex, true);
+    const replay = harness.replayManifest();
+
+    return {
+      bundle,
+      replay,
+      steps,
+      retestOutcome: evaluation.counted,
+      demotion: evaluation.demotion,
+      captureCount: allCaptures.length,
+      withheldCaptureCount: allCaptures.length - nonWithheldCaptures.length,
+    };
+  } finally {
+    await harness.close().catch(() => {});
+  }
+}
