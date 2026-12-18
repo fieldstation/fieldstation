@@ -69,8 +69,11 @@ export interface DeterministicRetestResult {
   readonly withheldCaptureCount: number;
 }
 
-/** Validates an untrusted `replay.json` manifest before executing deterministic replay. */
-export function validateReplayManifest(raw: unknown): ReplayManifest {
+/** Validates an untrusted `replay.json` manifest before executing replay or triage. */
+export function validateReplayManifest(
+  raw: unknown,
+  options: { readonly allowEmptyFrames?: boolean } = {},
+): ReplayManifest {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("Replay manifest must be a JSON object");
   }
@@ -81,7 +84,7 @@ export function validateReplayManifest(raw: unknown): ReplayManifest {
   if (typeof r.run_id !== "string" || r.run_id.trim() === "") {
     throw new Error("Replay manifest missing run_id");
   }
-  if (!Array.isArray(r.frames) || r.frames.length === 0) {
+  if (!Array.isArray(r.frames) || (!options.allowEmptyFrames && r.frames.length === 0)) {
     throw new Error("Replay manifest contains no recorded frames to retest");
   }
   const validActions = new Set(["navigate", "click", "type", "press", "snapshot", "screenshot", "wait"]);
@@ -126,9 +129,25 @@ export function validateReplayManifest(raw: unknown): ReplayManifest {
 
 function resolveReplayUrl(recordedUrl: string, overrideOrigin: string | null): string {
   const parsed = new URL(recordedUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Refusing replay navigation to disallowed protocol ${parsed.protocol}`);
+  }
+  if (parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Refusing replay navigation to URL containing embedded credentials");
+  }
   if (overrideOrigin === null) return parsed.href;
   const target = new URL(overrideOrigin);
   return `${target.origin}${parsed.pathname}${parsed.search}${parsed.hash}`;
+}
+
+/** Extracts all unique http(s) origins referenced in a replay manifest. */
+export function replayManifestOrigins(manifest: ReplayManifest): readonly string[] {
+  const out: string[] = [];
+  for (const f of manifest.frames) {
+    const o = normalizeOrigin(f.url);
+    if (o !== "null" && !out.includes(o)) out.push(o);
+  }
+  return out;
 }
 
 function hasRedactedPlaceholder(text: string | null): boolean {
@@ -143,50 +162,57 @@ export async function runDeterministicRetest(
   options: DeterministicRetestOptions,
 ): Promise<DeterministicRetestResult> {
   const now = options.now ?? (() => new Date().toISOString().replace(/\.\d{3}Z$/, "Z"));
-  const replayManifest = validateReplayManifest(options.priorReplay);
-
-  const overrideOrigin =
-    options.targetUrlOverride !== undefined ? normalizeOrigin(options.targetUrlOverride) : null;
-  if (options.targetUrlOverride !== undefined && overrideOrigin === "null") {
-    throw new Error(`Invalid retest target URL: ${options.targetUrlOverride}`);
-  }
-
-  const allowedOrigins = new Set<string>();
-  if (overrideOrigin !== null) {
-    allowedOrigins.add(overrideOrigin);
-  } else {
-    for (const f of replayManifest.frames) {
-      const origin = normalizeOrigin(f.url);
-      if (origin !== "null") allowedOrigins.add(origin);
-    }
-  }
-  if (allowedOrigins.size === 0) {
-    throw new Error("Could not determine any valid http(s) origin from replay manifest");
-  }
-
-  const expectedHeadSha =
-    options.expectedHeadSha !== undefined ? options.expectedHeadSha : options.priorBundle.change.head_sha;
-
-  const harness = new CredentialBlindHarness({
-    runId: options.newRunId,
-    transport: options.transport,
-    allowedOrigins: [...allowedOrigins],
-    ...(options.access !== undefined ? { access: options.access } : {}),
-    expectedHeadSha,
-    buildMetaTag: options.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
-    ...(options.capturesDir !== undefined ? { capturesDir: options.capturesDir } : {}),
-    now,
-  });
-
-  const startedAt = now();
-  const steps: DeterministicRetestStepResult[] = [];
-  const limits: { id: string; summary_hash: string }[] = [];
-  const seenCaptureHashes: string[] = [];
-  let hadFailure = false;
-  let hadBlock = false;
-  let hadWithheld = false;
+  let harness: CredentialBlindHarness | null = null;
 
   try {
+    const replayManifest = validateReplayManifest(options.priorReplay);
+    if (replayManifest.run_id !== options.priorBundle.run.id) {
+      throw new Error(
+        `Replay manifest run_id (${replayManifest.run_id}) does not match prior bundle run.id (${options.priorBundle.run.id})`,
+      );
+    }
+
+    const overrideOrigin =
+      options.targetUrlOverride !== undefined ? normalizeOrigin(options.targetUrlOverride) : null;
+    if (options.targetUrlOverride !== undefined && overrideOrigin === "null") {
+      throw new Error(`Invalid retest target URL: ${options.targetUrlOverride}`);
+    }
+
+    const allowedOrigins = new Set<string>();
+    if (overrideOrigin !== null) {
+      allowedOrigins.add(overrideOrigin);
+    } else {
+      for (const o of replayManifestOrigins(replayManifest)) {
+        allowedOrigins.add(o);
+      }
+    }
+    if (allowedOrigins.size === 0) {
+      throw new Error("Could not determine any valid http(s) origin from replay manifest");
+    }
+
+    const expectedHeadSha =
+      options.expectedHeadSha !== undefined ? options.expectedHeadSha : options.priorBundle.change.head_sha;
+
+    harness = new CredentialBlindHarness({
+      runId: options.newRunId,
+      transport: options.transport,
+      allowedOrigins: [...allowedOrigins],
+      ...(options.access !== undefined ? { access: options.access } : {}),
+      expectedHeadSha,
+      buildMetaTag: options.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
+      ...(options.capturesDir !== undefined ? { capturesDir: options.capturesDir } : {}),
+      now,
+    });
+
+    const startedAt = now();
+    const steps: DeterministicRetestStepResult[] = [];
+    const limits: { id: string; summary_hash: string }[] = [];
+    const seenCaptureHashes: string[] = [];
+    let hadFailure = false;
+    let hadBlock = false;
+    let hadWithheld = false;
+    let screenshotAttempted = false;
+
     await harness.start();
 
     let navigatedOnce = false;
@@ -227,9 +253,10 @@ export async function runDeterministicRetest(
           });
           if (statusBad) break;
         } catch (e) {
-          hadFailure = true;
+          hadBlock = true;
           const msg = harness.redactText(e instanceof Error ? e.message : String(e));
-          steps.push({ seq: frame.seq, action: "navigate", status: "failed", detail: msg, captureSha256: null, withheldReason: null });
+          limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
+          steps.push({ seq: frame.seq, action: "navigate", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
         }
         continue;
@@ -244,9 +271,14 @@ export async function runDeterministicRetest(
       }
 
       if (frame.action === "type") {
-        if (frame.target === null || frame.detail === null || hasRedactedPlaceholder(frame.detail)) {
+        if (
+          frame.target === null ||
+          frame.detail === null ||
+          hasRedactedPlaceholder(frame.target) ||
+          hasRedactedPlaceholder(frame.detail)
+        ) {
           hadBlock = true;
-          const msg = `Step ${frame.seq} type input was redacted or missing and cannot be replayed deterministically`;
+          const msg = `Step ${frame.seq} type input or selector was redacted or missing and cannot be replayed deterministically`;
           limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
           steps.push({ seq: frame.seq, action: "type", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
@@ -284,9 +316,9 @@ export async function runDeterministicRetest(
       }
 
       if (frame.action === "press") {
-        if (frame.target === null) {
+        if (frame.target === null || hasRedactedPlaceholder(frame.target)) {
           hadBlock = true;
-          const msg = `Step ${frame.seq} press key was missing`;
+          const msg = `Step ${frame.seq} press key was missing or redacted`;
           limits.push({ id: `lim-step-${frame.seq}`, summary_hash: sha256Hex(msg) });
           steps.push({ seq: frame.seq, action: "press", status: "blocked", detail: msg, captureSha256: null, withheldReason: null });
           break;
@@ -317,6 +349,7 @@ export async function runDeterministicRetest(
       }
 
       if (frame.action === "screenshot") {
+        screenshotAttempted = true;
         try {
           const shot = await harness.screenshot(frame.detail ?? `retest-step-${frame.seq}`);
           if (shot.withheld) {
@@ -341,13 +374,24 @@ export async function runDeterministicRetest(
       }
     }
 
-    // Ensure at least one final screenshot capture exists when replay completed without one
-    if (!hadFailure && !hadBlock && seenCaptureHashes.length === 0 && navigatedOnce) {
-      const finalShot = await harness.screenshot("retest-final");
-      if (finalShot.withheld) {
-        hadWithheld = true;
-      } else {
-        seenCaptureHashes.push(finalShot.sha256);
+    // Re-check build after the final action in case an interaction triggered a navigation/deploy.
+    if (navigatedOnce && !hadFailure && !hadBlock) {
+      await harness.checkBuild().catch(() => {});
+    }
+
+    // Only capture a fallback final screenshot if the replay had NO screenshot steps at all.
+    if (!hadFailure && !hadBlock && !screenshotAttempted && navigatedOnce) {
+      try {
+        const finalShot = await harness.screenshot("retest-final");
+        if (finalShot.withheld) {
+          hadWithheld = true;
+        } else {
+          seenCaptureHashes.push(finalShot.sha256);
+        }
+      } catch (e) {
+        hadBlock = true;
+        const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+        limits.push({ id: "lim-retest-final-screenshot", summary_hash: sha256Hex(msg) });
       }
     }
 
@@ -366,21 +410,17 @@ export async function runDeterministicRetest(
       buildState: buildSummary.build_state,
       checkedSha: buildSummary.checked_sha,
       priorBuildSha: options.priorBundle.change.checked_sha,
+      prHeadServed: buildSummary.pr_head_served,
+      hasEvidence: seenCaptureHashes.length > 0,
     });
 
     if (evaluation.demotion !== null) {
       limits.push({
         id: `lim-retest-${evaluation.demotion}`,
-        summary_hash: sha256Hex(`Retest demoted from fixed to inconclusive (${evaluation.demotion})`),
-      });
-    }
-    if (seenCaptureHashes.length === 0 && !hadFailure && !hadBlock) {
-      limits.push({
-        id: "lim-no-nonwithheld-capture",
         summary_hash: sha256Hex(
-          hadWithheld
+          evaluation.demotion === "no-evidence" && hadWithheld
             ? "All retest screenshots were withheld due to secret display"
-            : "Retest produced no non-withheld capture evidence",
+            : `Retest demoted from fixed to inconclusive (${evaluation.demotion})`,
         ),
       });
     }
@@ -485,6 +525,10 @@ export async function runDeterministicRetest(
       withheldCaptureCount: allCaptures.length - nonWithheldCaptures.length,
     };
   } finally {
-    await harness.close().catch(() => {});
+    if (harness !== null) {
+      await harness.close().catch(() => {});
+    } else {
+      await options.transport.close().catch(() => {});
+    }
   }
 }

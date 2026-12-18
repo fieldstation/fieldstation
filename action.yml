@@ -16,11 +16,11 @@ inputs:
     required: false
     default: ""
   config:
-    description: "Optional path to .fieldstation.json in the checked-out repository."
+    description: "Optional path to a trusted .fieldstation.json (always check out the trusted base branch ref, never untrusted fork PR code)."
     required: false
     default: ""
   publish:
-    description: "Publish SHA-bound commit status, sanitized PR comment, and additive Markdown PR Artifact ('true' or 'false')."
+    description: "Publish SHA-bound commit status, sanitized PR comment, and additive Markdown PR Artifact on same-repo PRs ('true' or 'false')."
     required: false
     default: "true"
   publish-artifact:
@@ -44,6 +44,8 @@ runs:
   steps:
     - name: Setup pnpm
       uses: pnpm/action-setup@v4
+      with:
+        version: "12.14.0"
 
     - name: Setup Node.js 24
       uses: actions/setup-node@v4
@@ -56,7 +58,7 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: |
         set -euo pipefail
-        pnpm --dir "${ACTION_PATH}" install --frozen-lockfile --ignore-scripts
+        pnpm --dir "${ACTION_PATH}" install --prod --frozen-lockfile --ignore-scripts
 
     - name: Collect PR state and render 3-tier verification brief
       id: collect
@@ -77,9 +79,10 @@ runs:
           exit 2
         fi
         TENANT_ID="${INPUT_TENANT_ID:-$REPO_OWNER}"
-        TENANT_DIR="${RUNNER_TEMP}/fieldstation-tenant"
-        BRIEF_MD="${RUNNER_TEMP}/fieldstation-brief.md"
-        BRIEF_JSON="${RUNNER_TEMP}/fieldstation-brief.json"
+        WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/fieldstation-XXXXXX")"
+        TENANT_DIR="${WORK_DIR}/tenant"
+        BRIEF_MD="${WORK_DIR}/brief.md"
+        BRIEF_JSON="${WORK_DIR}/brief.json"
         CLI="${ACTION_PATH}/packages/cli/src/main.ts"
 
         COLLECT_ARGS=(collect "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --tenant-id "${TENANT_ID}")
@@ -87,15 +90,24 @@ runs:
           COLLECT_ARGS+=(--config "${INPUT_CONFIG}")
         fi
 
-        node "${CLI}" "${COLLECT_ARGS[@]}" > "${BRIEF_MD}"
-        cat "${BRIEF_MD}" >> "${GITHUB_STEP_SUMMARY}"
-        node "${CLI}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}"
+        COLLECT_STATUS=0
+        node "${CLI}" "${COLLECT_ARGS[@]}" > "${BRIEF_MD}" || COLLECT_STATUS=$?
+        if [[ -s "${BRIEF_MD}" ]]; then
+          cat "${BRIEF_MD}" >> "${GITHUB_STEP_SUMMARY}"
+        fi
 
+        if [[ -f "${TENANT_DIR}/tenant.json" ]]; then
+          node "${CLI}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}" || true
+        fi
+
+        echo "work-dir=${WORK_DIR}" >> "${GITHUB_OUTPUT}"
+        echo "tenant-dir=${TENANT_DIR}" >> "${GITHUB_OUTPUT}"
         echo "brief-path=${BRIEF_MD}" >> "${GITHUB_OUTPUT}"
         echo "json-brief-path=${BRIEF_JSON}" >> "${GITHUB_OUTPUT}"
+        exit "${COLLECT_STATUS}"
 
-    - name: Publish Fieldstation commit status and PR brief (CI-gated)
-      if: inputs.publish == 'true'
+    - name: Publish Fieldstation commit status and PR brief (same-repo PRs, CI-gated)
+      if: inputs.publish == 'true' && (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository)
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -103,10 +115,10 @@ runs:
         INPUT_PR_NUMBER: ${{ inputs.pr-number }}
         EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
         INPUT_PUBLISH_ARTIFACT: ${{ inputs.publish-artifact }}
+        TENANT_DIR: ${{ steps.collect.outputs.tenant-dir }}
       run: |
         set -euo pipefail
         PR_NUM="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
-        TENANT_DIR="${RUNNER_TEMP}/fieldstation-tenant"
         CLI="${ACTION_PATH}/packages/cli/src/main.ts"
 
         PUB_ARGS=(publish "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --ci)

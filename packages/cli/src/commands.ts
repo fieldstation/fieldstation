@@ -146,16 +146,17 @@ function resolveGovernanceInput(
     configFlag === undefined && existsSync(join(cwd, DEFAULT_CONFIG_FILE))
       ? join(cwd, DEFAULT_CONFIG_FILE)
       : undefined;
-  const configPath = configFlag ?? autoConfig;
+  const configPath = configFlag !== undefined ? resolve(cwd, configFlag) : autoConfig;
+  const resolvedGoverned = governedFlag !== undefined ? resolve(cwd, governedFlag) : undefined;
   if (configPath !== undefined) {
     const config = readFieldstationConfig(configPath);
-    if (governedFlag !== undefined) {
-      const external = readGovernedFile(governedFlag);
+    if (resolvedGoverned !== undefined) {
+      const external = readGovernedFile(resolvedGoverned);
       return mergeGovernedWithConfig(config, external);
     }
     return compileConfigToGovernance(config);
   }
-  return governedFlag;
+  return resolvedGoverned;
 }
 
 function parseFlagsWithTier(

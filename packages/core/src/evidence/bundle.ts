@@ -209,7 +209,10 @@ export function validateEvidenceBundle(
   if (typeof bundle.change.host !== 'string' || bundle.change.host.trim() === '') {
     errors.push('change.host must be a non-empty string');
   }
-  if (typeof bundle.change.repo !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(bundle.change.repo)) {
+  if (
+    typeof bundle.change.repo !== 'string' ||
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(bundle.change.repo)
+  ) {
     errors.push('change.repo must be in owner/repo format');
   }
   if (!Number.isSafeInteger(bundle.change.pr) || bundle.change.pr < 1) {
@@ -344,6 +347,9 @@ export function validateEvidenceBundle(
     }
     if (f.human_decision?.decided_by_actor != null && MENTION.test(f.human_decision.decided_by_actor)) {
       errors.push(`findings[${i}].human_decision.decided_by_actor must not contain @-mentions`);
+    }
+    if (f.human_decision?.dismissal_reason != null && MENTION.test(f.human_decision.dismissal_reason)) {
+      errors.push(`findings[${i}].human_decision.dismissal_reason must not contain @-mentions`);
     }
   }
   if (bundle.integrity.redaction_enforced !== true) {

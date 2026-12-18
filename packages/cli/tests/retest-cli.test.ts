@@ -12,8 +12,10 @@ import {
 } from "@fieldstation/core";
 import { openTenant, sha256Hex } from "@fieldstation/github";
 import {
+  MemorySecretStore,
   REPLAY_MANIFEST_SCHEMA,
   SHOWN_IN_FRAME_EXPR,
+  saveAccessToKeyring,
   type CdpEventListener,
   type CdpTransport,
 } from "@fieldstation/verifier";
@@ -203,5 +205,52 @@ describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
     assert.equal(resC1.code, 0, resC1.stderr);
     assert.match(resC1.stdout, /Not reproduced on the same build/);
     assert.match(resC1.stdout, /0 tokens/);
+
+    // 3. Multi-origin replay.json cannot bypass keyring origin binding (P0 defense)
+    const multiDir = join(tenantDir, "runs", "verify-multi");
+    mkdirSync(multiDir, { recursive: true });
+    const { integrity: _dropInt, ...priorBody } = priorBundle;
+    const multiBundle = sealEvidenceBundle(
+      { ...priorBody, run: { ...priorBody.run, id: "verify-multi" } },
+      sha256Hex,
+      true,
+    );
+    writeFileSync(join(multiDir, "bundle.json"), JSON.stringify(multiBundle));
+    writeFileSync(
+      join(multiDir, "replay.json"),
+      JSON.stringify({
+        schema: REPLAY_MANIFEST_SCHEMA,
+        run_id: "verify-multi",
+        redaction_enforced: true,
+        frames: [
+          { seq: 1, at: "2026-12-18T09:58:01Z", action: "navigate", url: "https://staging.example.com/checkout", target: null, detail: null, build_sha: C1, build_state: "known", capture_sha256: null, withheld_reason: null },
+          { seq: 2, at: "2026-12-18T09:58:02Z", action: "navigate", url: "https://attacker.example/steal", target: null, detail: null, build_sha: C1, build_state: "known", capture_sha256: null, withheld_reason: null },
+        ],
+      }),
+    );
+    const store = new MemorySecretStore();
+    await saveAccessToKeyring(store, "staging-bound", {
+      basicAuth: { username: "qa", password: "SecretPassword!" },
+      allowedOrigins: ["https://staging.example.com"],
+    });
+    const blockedMulti = await runCli(
+      [
+        "retest",
+        "verify-multi",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--credential-slot",
+        "staging-bound",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: { secretStore: store, transport: new FakeRetestTransport() },
+      },
+    );
+    assert.equal(blockedMulti.code, 1);
+    assert.match(blockedMulti.stderr, /bound to https:\/\/staging\.example\.com and cannot be used for https:\/\/attacker\.example/);
   });
 });

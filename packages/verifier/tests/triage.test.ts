@@ -170,20 +170,37 @@ describe("ephemeral localhost human triage server (triage-server.ts)", () => {
       });
       assert.equal(csrfPost.status, 403);
 
-      // 5. Rejects @-mention in dismissalReason (zero PII invariant)
-      const piiPost = await fetch(`${handle.origin}/api/decision`, {
+      // 5. Rejects @-mention, internal email, secret assignments, and invalid state combos in decisions
+      const badDecisionPayloads = [
+        [{ findingId: "fnd-1", validity: "dismissed", severity: null, plan: null, dismissalReason: "Duplicate of @alice issue" }],
+        [{ findingId: "fnd-1", validity: "dismissed", severity: null, plan: null, dismissalReason: "Contact alice@internal" }],
+        [{ findingId: "fnd-1", validity: "dismissed", severity: null, plan: null, dismissalReason: "Used password=SuperSecret123" }],
+        [{ findingId: "fnd-1", validity: "dismissed", severity: null, plan: "fix", dismissalReason: null }],
+        [{ findingId: "fnd-1", validity: null, severity: "high", plan: null, dismissalReason: null }],
+      ];
+      for (const decisions of badDecisionPayloads) {
+        const badPost = await fetch(`${handle.origin}/api/decision`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-fieldstation-token": handle.token,
+          },
+          body: JSON.stringify({ decisions }),
+        });
+        assert.equal(badPost.status, 400, `expected 400 for ${JSON.stringify(decisions)}`);
+      }
+
+      // Cross-site Sec-Fetch-Site is rejected with 403
+      const crossSitePost = await fetch(`${handle.origin}/api/decision`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
           "x-fieldstation-token": handle.token,
+          "sec-fetch-site": "cross-site",
         },
-        body: JSON.stringify({
-          decisions: [
-            { findingId: "fnd-1", validity: "dismissed", severity: null, plan: null, dismissalReason: "Duplicate of @alice issue" },
-          ],
-        }),
+        body: JSON.stringify({ decisions: [] }),
       });
-      assert.equal(piiPost.status, 400);
+      assert.equal(crossSitePost.status, 403);
 
       // 6. Valid decision updates & re-seals bundle.json cleanly
       const savePost = await fetch(`${handle.origin}/api/decision`, {

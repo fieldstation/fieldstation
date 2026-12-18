@@ -280,4 +280,60 @@ describe("0-token deterministic retest runner (retest.ts)", () => {
     assert.equal(gradeEvidenceBundle(failed.bundle, C2).claim, "reported-failure");
     assert.deepEqual(validateEvidenceBundle(failed.bundle, sha256), []);
   });
+
+  test("demotes unserved PR head and all-withheld captures, and rejects mismatched replay run_id", async () => {
+    const C3 = "c".repeat(40);
+    // 1. Serving C2 when expectedHeadSha is C3 (pr_head_served: false) demotes fixed -> inconclusive (unserved-head)
+    const staleTransport = new RetestMockTransport();
+    staleTransport.metaSha = C2;
+    const unserved = await runDeterministicRetest({
+      newRunId: "retest-unserved",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: staleTransport,
+      expectedHeadSha: C3,
+      actorId: "act-123456789abc",
+      now: () => "2026-12-18T11:04:00Z",
+    });
+    assert.equal(unserved.retestOutcome, "inconclusive");
+    assert.equal(unserved.demotion, "unserved-head");
+    assert.equal(unserved.bundle.run.change_verified, null);
+    assert.equal(unserved.bundle.checks[0]!.outcome, "blocked");
+    assert.equal(unserved.bundle.findings[0]!.retests[0]!.outcome, "inconclusive");
+    assert.deepEqual(validateEvidenceBundle(unserved.bundle, sha256), []);
+
+    // 2. All screenshots withheld -> demotes fixed -> inconclusive (no-evidence), no duplicate fallback capture
+    const secretTransport = new RetestMockTransport();
+    secretTransport.metaSha = C2;
+    secretTransport.shownText = "Leaked ghp_1234567890abcdef1234567890abcdef1234";
+    const withheldRes = await runDeterministicRetest({
+      newRunId: "retest-all-withheld",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: secretTransport,
+      expectedHeadSha: C2,
+      actorId: "act-123456789abc",
+      now: () => "2026-12-18T11:05:00Z",
+    });
+    assert.equal(withheldRes.retestOutcome, "inconclusive");
+    assert.equal(withheldRes.demotion, "no-evidence");
+    assert.equal(withheldRes.captureCount, 1, "must not take duplicate fallback screenshot when a screenshot step already ran");
+    assert.equal(withheldRes.withheldCaptureCount, 1);
+    assert.equal(withheldRes.bundle.findings[0]!.retests[0]!.outcome, "inconclusive");
+    assert.deepEqual(validateEvidenceBundle(withheldRes.bundle, sha256), []);
+
+    // 3. Swapped replay.json with mismatched run_id is rejected
+    await assert.rejects(
+      () =>
+        runDeterministicRetest({
+          newRunId: "retest-wrong-id",
+          priorBundle: samplePriorBundle(),
+          priorReplay: { ...sampleReplay(), run_id: "other-run" },
+          transport: new RetestMockTransport(),
+          expectedHeadSha: C2,
+          actorId: "act-123456789abc",
+        }),
+      /does not match prior bundle run\.id/,
+    );
+  });
 });

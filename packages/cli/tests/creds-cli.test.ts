@@ -124,5 +124,29 @@ describe("fst creds CLI: OS keyring credential slots without argv secrets", () =
     );
     assert.equal(crossOriginCookie.code, 1);
     assert.match(crossOriginCookie.stderr, /not in allowedOrigins/);
+
+    // Explicit empty allowedOrigins: [] must fail closed (never silently become unrestricted)
+    const emptyOrigins = await runCli(["creds", "set", "staging-empty"], {
+      verifyRuntime: {
+        secretStore: store,
+        stdinText: JSON.stringify({
+          basicAuth: { username: "qa", password: "pw" },
+          allowedOrigins: [],
+        }),
+      },
+    });
+    assert.equal(emptyOrigins.code, 1);
+    assert.match(emptyOrigins.stderr, /allowedOrigins cannot be empty/);
+
+    // Flag-value secret scan catches secrets passed as --tenant value
+    const flagValueSecret = await runCli([
+      "creds",
+      "check",
+      "staging-qa",
+      "--tenant",
+      "ghp_1234567890abcdef1234567890abcdef1234",
+    ]);
+    assert.equal(flagValueSecret.code, 2);
+    assert.match(flagValueSecret.stderr, /Refusing/);
   });
 });

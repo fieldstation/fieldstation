@@ -164,5 +164,41 @@ describe("fst triage CLI: ephemeral localhost review page and bundle re-sealing"
 
     const disk = JSON.parse(readFileSync(out.bundlePath, "utf8")) as VerificationEvidenceBundle;
     assert.deepEqual(validateEvidenceBundle(disk, sha256Hex), []);
+
+    // Also works without tenant.json (when verify ran without --ingest) and with 0-frame replay.json
+    const bareTenant = join(dir, "bare-tenant");
+    const bareRunDir = join(bareTenant, "runs", "verify-bare");
+    mkdirSync(join(bareRunDir, "captures"), { recursive: true });
+    writeFileSync(join(bareRunDir, "captures", "01-view.png"), pngBytes);
+    const { integrity: _dropI, ...bBody } = bundle;
+    const bareBundle = sealEvidenceBundle(
+      { ...bBody, run: { ...bBody.run, id: "verify-bare" } },
+      sha256Hex,
+      true,
+    );
+    writeFileSync(join(bareRunDir, "bundle.json"), JSON.stringify(bareBundle));
+    writeFileSync(
+      join(bareRunDir, "replay.json"),
+      JSON.stringify({ schema: REPLAY_MANIFEST_SCHEMA, run_id: "verify-bare", redaction_enforced: true, frames: [] }),
+    );
+    const bareRes = await runCli(
+      ["triage", "verify-bare", "--tenant", bareTenant, "--no-open", "--json"],
+      {
+        cwd: dir,
+        env: { USER: "reviewer" },
+        verifyRuntime: {
+          onServerReady: async (handle) => {
+            const html = await (await fetch(handle.url)).text();
+            assert.match(html, new RegExp(pngHash.slice(0, 12)));
+            await fetch(`${handle.origin}/api/finish`, {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+              body: "{}",
+            });
+          },
+        } satisfies TriageRuntime,
+      },
+    );
+    assert.equal(bareRes.code, 0, bareRes.stderr);
   });
 });

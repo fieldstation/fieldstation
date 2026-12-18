@@ -18,7 +18,12 @@ export type RetestOutcome = (typeof RETEST_OUTCOMES)[number];
 /** A retest outcome, or that a finding was not retested at all. */
 export type RetestState = RetestOutcome | 'not-retested';
 
-export type RetestDemotion = 'not-completed' | 'same-build' | 'unverified-build';
+export type RetestDemotion =
+  | 'not-completed'
+  | 'same-build'
+  | 'unverified-build'
+  | 'unserved-head'
+  | 'no-evidence';
 
 export type RetestResult = 'passed' | 'failed' | 'unknown';
 
@@ -45,6 +50,10 @@ export interface RetestEvaluationInput {
   readonly buildState: BuildState;
   readonly checkedSha: string | null;
   readonly priorBuildSha: string | null;
+  /** Whether the served build matched the PR's expected head SHA (`false` demotes `fixed`). */
+  readonly prHeadServed?: boolean | null | undefined;
+  /** Whether the retest captured at least one non-withheld piece of evidence (`false` demotes `fixed`). */
+  readonly hasEvidence?: boolean | undefined;
 }
 
 export interface RetestEvaluation {
@@ -83,11 +92,27 @@ export function evaluateRetestOutcome(input: RetestEvaluationInput): RetestEvalu
       result: 'unknown',
     };
   }
+  if (input.prHeadServed === false) {
+    return {
+      reported: input.reported,
+      counted: 'inconclusive',
+      demotion: 'unserved-head',
+      result: 'unknown',
+    };
+  }
   if (input.priorBuildSha !== null && input.checkedSha === input.priorBuildSha) {
     return {
       reported: input.reported,
       counted: 'inconclusive',
       demotion: 'same-build',
+      result: 'unknown',
+    };
+  }
+  if (input.hasEvidence === false) {
+    return {
+      reported: input.reported,
+      counted: 'inconclusive',
+      demotion: 'no-evidence',
       result: 'unknown',
     };
   }
@@ -107,6 +132,8 @@ export function retestWords(
   if (demotion === 'not-completed') return 'Inconclusive (run did not complete)';
   if (demotion === 'same-build') return 'Not reproduced on the same build';
   if (demotion === 'unverified-build') return 'Inconclusive (served build unverified)';
+  if (demotion === 'unserved-head') return 'Inconclusive (PR head not served)';
+  if (demotion === 'no-evidence') return 'Inconclusive (no non-withheld capture evidence)';
   return RETEST_WORDS[state];
 }
 

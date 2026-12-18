@@ -1,9 +1,8 @@
 // Local-only `fst verify <pr-or-url>` and `fst mcp` bridge commands.
 //
-// This module is the ONLY file in `@fieldstation/cli` that imports
-// `@fieldstation/verifier`. `main.ts` loads it dynamically (`await import(...)`)
-// only when the user runs `fst verify` or `fst mcp`, keeping `packages/core`,
-// `packages/github`, and all CI/brief/publish code paths 100% free of browser/verifier code.
+// Lazy-loaded by `main.ts` (`await import(...)`) only when `fst verify` or `fst mcp`
+// is invoked, keeping `packages/core`, `packages/github`, and all CI/brief/publish
+// code paths 100% free of browser/verifier code.
 //
 // Hard invariants enforced here:
 // - Never accepts raw secrets/credentials on CLI flags (keyring `--credential-slot` only).

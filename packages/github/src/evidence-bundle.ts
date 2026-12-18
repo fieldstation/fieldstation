@@ -145,23 +145,24 @@ export function bundleMatchesPublishHead(
  * bundle integrity and returning only capture files whose SHA-256 hashes are
  * referenced by the bundle.
  */
-export function readLocalRun(tenant: TenantDir, runId: string): LocalVerificationRun {
+export function readLocalRun(tenant: TenantDir | string, runId: string): LocalVerificationRun {
+  const tenantRoot = typeof tenant === 'string' ? tenant : tenant.root;
   if (!RUN_ID_PATTERN.test(runId)) {
     throw new Error(
       `Invalid run ID ${JSON.stringify(runId)}: expected letters, digits, '.', '_', or '-', starting with a letter or digit (max 64 chars)`,
     );
   }
-  const runsRoot = resolve(tenant.root, 'runs');
+  const runsRoot = resolve(tenantRoot, 'runs');
   const runDir = resolve(runsRoot, runId);
   const bundlePath = join(runDir, 'bundle.json');
   if (!existsSync(bundlePath)) {
     throw new Error(`No local verification run ${runId} found at ${bundlePath}`);
   }
-  const tenantReal = realpathSync(tenant.root);
+  const tenantReal = realpathSync(tenantRoot);
   const runsReal = realpathSync(runsRoot);
   const relRunsRoot = relative(tenantReal, runsReal);
   if (relRunsRoot === '' || relRunsRoot.startsWith('..') || isAbsolute(relRunsRoot)) {
-    throw new Error(`Runs directory ${runsRoot} escapes tenant directory ${tenant.root}`);
+    throw new Error(`Runs directory ${runsRoot} escapes tenant directory ${tenantRoot}`);
   }
   const runReal = realpathSync(runDir);
   const relRun = relative(runsReal, runReal);

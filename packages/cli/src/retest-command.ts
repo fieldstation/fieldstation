@@ -13,6 +13,8 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   gradeEvidenceBundle,
   guaranteesLine,
+  handoffBrief,
+  handoffReport,
   retestWords,
   validateEvidenceBundle,
   type ChangeId,
@@ -23,11 +25,14 @@ import {
   compileConfigToGovernance,
   containsPersonalData,
   containsSecret,
+  ledgerFile,
+  lockTenant,
   mergeGovernedWithConfig,
   openTenant,
   randomHex12,
   readFieldstationConfig,
   readGovernedFile,
+  readLedgerFile,
   readLocalRun,
   resolveGitHubToken,
   sha256Hex,
@@ -41,6 +46,7 @@ import {
   createSecretStore,
   loadAccessFromKeyring,
   normalizeOrigin,
+  replayManifestOrigins,
   runDeterministicRetest,
   validateReplayManifest,
   type AccessSettings,
@@ -55,6 +61,7 @@ import { sanitizeGitHubMentions, type OutputTier } from "./output.ts";
 export const AGENT_RETEST_SCHEMA = "fieldstation-retest/1" as const;
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
+const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DEFAULT_TENANT_DIR = ".fieldstation";
 const DEFAULT_CONFIG_FILE = ".fieldstation.json";
 
@@ -87,13 +94,25 @@ function errMessage(e: unknown): string {
 function hasEmbeddedUrlCredentials(raw: string): boolean {
   try {
     const u = new URL(raw);
-    return u.username !== "" || u.password !== "";
+    if (u.username !== "" || u.password !== "") return true;
+    if (u.hash.length > 1 && /[?&#=](?:token|access_token|secret|password|api_key|apikey)=/i.test(u.hash)) {
+      return true;
+    }
+    return false;
   } catch {
-    return /https?:\/\/[^/\s@]+:[^/\s@]+@/.test(raw);
+    return /https?:\/\/[^/\s@]+@/.test(raw);
   }
 }
 
 export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs | { readonly error: string } {
+  for (const rawArg of argv) {
+    if (hasEmbeddedUrlCredentials(rawArg) || containsSecret(rawArg)) {
+      return {
+        error: "Refusing raw secret or embedded URL credentials on the command line; use --credential-slot with `fst creds set`",
+      };
+    }
+  }
+
   let priorRunId: string | undefined;
   let targetUrl: string | undefined;
   let headSha: string | undefined;
@@ -117,11 +136,6 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
-    if (hasEmbeddedUrlCredentials(arg) || containsSecret(arg)) {
-      return {
-        error: "Refusing raw secret or embedded URL credentials on the command line; use --credential-slot with `fst creds set`",
-      };
-    }
     if (arg === "--json") {
       json = true;
     } else if (arg === "--full") {
@@ -129,17 +143,16 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
     } else if (arg === "--ingest") {
       ingest = true;
     } else if (arg === "--url") {
+      if (targetUrl !== undefined) return { error: "Duplicate flag: --url" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
-      if (hasEmbeddedUrlCredentials(r.value) || containsSecret(r.value)) {
-        return { error: "Refusing credentials embedded in --url" };
-      }
       if (normalizeOrigin(r.value) === "null") {
-        return { error: `Invalid --url ${JSON.stringify(r.value)}: expected http:// or https:// URL` };
+        return { error: "Invalid --url: expected http:// or https:// URL" };
       }
       targetUrl = r.value;
       i = r.next;
     } else if (arg === "--head-sha") {
+      if (headSha !== undefined) return { error: "Duplicate flag: --head-sha" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       if (!FULL_SHA.test(r.value)) {
@@ -148,31 +161,38 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
       headSha = r.value;
       i = r.next;
     } else if (arg === "--build-meta") {
+      if (buildMetaTag !== undefined) return { error: "Duplicate flag: --build-meta" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
+      if (r.value.trim() === "") return { error: "--build-meta must not be empty" };
       buildMetaTag = r.value;
       i = r.next;
     } else if (arg === "--credential-slot") {
+      if (credentialSlot !== undefined) return { error: "Duplicate flag: --credential-slot" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       credentialSlot = r.value;
       i = r.next;
     } else if (arg === "--tenant") {
+      if (tenantDir !== undefined) return { error: "Duplicate flag: --tenant" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       tenantDir = r.value;
       i = r.next;
     } else if (arg === "--tenant-id") {
+      if (tenantId !== undefined) return { error: "Duplicate flag: --tenant-id" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       tenantId = r.value;
       i = r.next;
     } else if (arg === "--config") {
+      if (config !== undefined) return { error: "Duplicate flag: --config" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       config = r.value;
       i = r.next;
     } else if (arg === "--governed") {
+      if (governed !== undefined) return { error: "Duplicate flag: --governed" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       governed = r.value;
@@ -242,10 +262,10 @@ export async function runRetestCommand(
   const retestRuntime = (runtime.verifyRuntime ?? {}) as RetestRuntime;
   const now = retestRuntime.now ?? utcNow;
 
-  const rawRoot = args.tenantDir ?? env.FIELDSTATION_TENANT_DIR ?? DEFAULT_TENANT_DIR;
+  const rawRoot = args.tenantDir ?? (env.FIELDSTATION_TENANT?.trim() || DEFAULT_TENANT_DIR);
   const tenantRoot = resolve(cwd, rawRoot);
 
-  // 1. Load optional config & prior local run
+  // 1. Load optional config & prior local run (does not require tenant.json when verify ran without --ingest)
   let config: FieldstationConfig | null = null;
   try {
     config = loadConfigOptional(args.config, cwd);
@@ -256,34 +276,95 @@ export async function runRetestCommand(
   let priorRun: ReturnType<typeof readLocalRun>;
   let priorReplay: ReplayManifest;
   try {
-    const tenant = openTenant(tenantRoot, args.tenantId);
-    priorRun = readLocalRun(tenant, args.priorRunId);
+    priorRun = readLocalRun(tenantRoot, args.priorRunId);
     priorReplay = readPriorReplaySafe(priorRun.runDir);
+    if (priorReplay.run_id !== priorRun.bundle.run.id) {
+      throw new Error(
+        `Replay manifest run_id (${priorReplay.run_id}) does not match prior bundle run.id (${priorRun.bundle.run.id})`,
+      );
+    }
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
 
-  // 2. Determine target origin for keyring binding
-  const firstOrigin =
+  // 2. Validate ALL target origins against OS keyring binding (prevents multi-origin credential exfiltration)
+  const targetOrigins =
     args.targetUrl !== undefined
-      ? normalizeOrigin(args.targetUrl)
-      : (() => {
-          for (const f of priorReplay.frames) {
-            const o = normalizeOrigin(f.url);
-            if (o !== "null") return o;
-          }
-          return "null";
-        })();
-  if (firstOrigin === "null") {
+      ? [normalizeOrigin(args.targetUrl)].filter((o) => o !== "null")
+      : [...replayManifestOrigins(priorReplay)];
+  if (targetOrigins.length === 0) {
     return { code: 1, stdout: "", stderr: "Could not determine valid http(s) origin from prior replay manifest.\n" };
   }
+  const firstOrigin = targetOrigins[0]!;
 
-  // 3. Load optional credentials from OS keyring
+  // Pre-validate --ingest preconditions BEFORE launching Chromium so we never waste a run or leak files.
+  let ingestChange: ChangeId | null = null;
+  let ingestToken: string | null = null;
+  let ingestGoverned: Governance | undefined;
+  if (args.ingest) {
+    const repoParts = priorRun.bundle.change.repo.split("/");
+    if (priorRun.bundle.change.host === "local" || repoParts.length !== 2) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr: "--ingest requires a prior run bound to a GitHub PR (<owner>/<repo>#<pr>).\n",
+      };
+    }
+    ingestChange = {
+      host: priorRun.bundle.change.host,
+      owner: repoParts[0]!,
+      repo: repoParts[1]!,
+      number: priorRun.bundle.change.pr,
+    };
+    try {
+      ingestToken = (runtime.resolveToken ?? resolveGitHubToken)(env);
+      const rawGov = args.governed !== undefined ? readGovernedFile(resolve(cwd, args.governed)) : undefined;
+      if (config !== null && rawGov !== undefined) {
+        ingestGoverned = mergeGovernedWithConfig(config, rawGov);
+      } else if (config !== null) {
+        ingestGoverned = compileConfigToGovernance(config);
+      } else {
+        ingestGoverned = rawGov;
+      }
+    } catch (e) {
+      return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
+    }
+  }
+
+  // Resolve expectedHeadSha: explicit --head-sha > current PR ledger head > prior bundle head_sha.
+  let expectedHeadSha: string | null = args.headSha ?? null;
+  if (expectedHeadSha === null && priorRun.bundle.change.host !== "local") {
+    const repoParts = priorRun.bundle.change.repo.split("/");
+    if (repoParts.length === 2 && existsSync(join(tenantRoot, "tenant.json"))) {
+      try {
+        const tenant = openTenant(tenantRoot, undefined);
+        const lPath = ledgerFile(tenant, {
+          host: priorRun.bundle.change.host,
+          owner: repoParts[0]!,
+          repo: repoParts[1]!,
+          number: priorRun.bundle.change.pr,
+        });
+        if (existsSync(lPath)) {
+          const read = readLedgerFile(lPath);
+          if (read.errors.length === 0) {
+            expectedHeadSha = handoffBrief(handoffReport(read)).head;
+          }
+        }
+      } catch {
+        // Fall through to prior bundle head_sha
+      }
+    }
+  }
+  if (expectedHeadSha === null) {
+    expectedHeadSha = priorRun.bundle.change.head_sha;
+  }
+
+  // 3. Load optional credentials from OS keyring (verifying EVERY origin in targetOrigins!)
   let access: AccessSettings | undefined;
   if (args.credentialSlot !== undefined) {
     try {
       const store = retestRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
-      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, firstOrigin);
+      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, targetOrigins);
       if (loaded === null) {
         return {
           code: 1,
@@ -295,6 +376,12 @@ export async function runRetestCommand(
     } catch (e) {
       return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
     }
+  }
+
+  // Validate newRunId and verify runsRoot containment BEFORE launching Chrome.
+  const newRunId = retestRuntime.runId ?? `retest-${randomHex12()}`;
+  if (!RUN_ID_PATTERN.test(newRunId)) {
+    return { code: 2, stdout: "", stderr: `Invalid retest run ID ${JSON.stringify(newRunId)}\n` };
   }
 
   // 4. Launch CDP transport
@@ -309,13 +396,19 @@ export async function runRetestCommand(
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
 
-  // 5. Exclusively create new run directory
-  const newRunId = retestRuntime.runId ?? `retest-${randomHex12()}`;
+  // 5. Exclusively create new run directory inside tenantRoot (rejecting runs symlink escape)
   const runsRoot = join(tenantRoot, "runs");
   const runDir = join(runsRoot, newRunId);
   const capturesDir = join(runDir, "captures");
   try {
+    mkdirSync(tenantRoot, { recursive: true, mode: 0o700 });
     mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
+    const tenantReal = realpathSync(tenantRoot);
+    const runsReal = realpathSync(runsRoot);
+    const relRuns = relative(tenantReal, runsReal);
+    if (relRuns === "" || relRuns.startsWith("..") || isAbsolute(relRuns)) {
+      throw new Error(`Runs directory ${runsRoot} escapes tenant directory ${tenantRoot}`);
+    }
     mkdirSync(runDir, { mode: 0o700 });
     mkdirSync(capturesDir, { mode: 0o700 });
   } catch (e) {
@@ -338,7 +431,7 @@ export async function runRetestCommand(
       priorReplay,
       transport,
       targetUrlOverride: args.targetUrl,
-      expectedHeadSha: args.headSha ?? priorRun.bundle.change.head_sha,
+      expectedHeadSha,
       buildMetaTag: args.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
       access,
       capturesDir,
@@ -359,84 +452,74 @@ export async function runRetestCommand(
       stderr: `Refusing to write invalid retest bundle:\n${bundleErrors.join("\n")}\n`,
     };
   }
+  const replayJson = JSON.stringify(result.replay, null, 2);
   const bundleJson = JSON.stringify(result.bundle, null, 2);
-  if (containsSecret(bundleJson) || containsPersonalData(bundleJson)) {
+  if (
+    containsSecret(bundleJson) ||
+    containsPersonalData(bundleJson) ||
+    containsSecret(replayJson) ||
+    containsPersonalData(replayJson)
+  ) {
     rmSync(runDir, { recursive: true, force: true });
     return {
       code: 1,
       stdout: "",
-      stderr: "Refusing to write retest bundle: detected potential secret or PII\n",
+      stderr: "Refusing to write retest artifacts: detected potential secret or PII\n",
     };
   }
 
   const replayPath = join(runDir, "replay.json");
   const bundlePath = join(runDir, "bundle.json");
-  writeFileSync(replayPath, `${JSON.stringify(result.replay, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(replayPath, `${replayJson}\n`, { mode: 0o600 });
   writeFileSync(bundlePath, `${bundleJson}\n`, { mode: 0o600 });
 
-  // 6. Optional ledger ingestion
+  // 6. Optional ledger ingestion (acquires exclusive tenant lock cleanly)
   let ingested = false;
-  if (args.ingest) {
-    const repoParts = result.bundle.change.repo.split("/");
-    if (result.bundle.change.host === "local" || repoParts.length !== 2) {
-      return {
-        code: 2,
-        stdout: "",
-        stderr: "--ingest requires a prior run bound to a GitHub PR (<owner>/<repo>#<pr>).\n",
-      };
-    }
-    const change: ChangeId = {
-      host: result.bundle.change.host,
-      owner: repoParts[0]!,
-      repo: repoParts[1]!,
-      number: result.bundle.change.pr,
-    };
-    let token: string;
+  if (args.ingest && ingestChange !== null && ingestToken !== null) {
     try {
-      token = (runtime.resolveToken ?? resolveGitHubToken)(env);
-    } catch (e) {
-      return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
-    }
-    let governedInput: Governance | undefined;
-    try {
-      const rawGov = args.governed !== undefined ? readGovernedFile(resolve(cwd, args.governed)) : undefined;
-      if (config !== null && rawGov !== undefined) {
-        governedInput = mergeGovernedWithConfig(config, rawGov);
-      } else if (config !== null) {
-        governedInput = compileConfigToGovernance(config);
-      } else {
-        governedInput = rawGov;
+      const tenant = openTenant(tenantRoot, args.tenantId);
+      const release = lockTenant(tenant);
+      try {
+        const collectDeps: CollectDeps = runtime.collectDeps ?? {
+          now: utcNow,
+          random: randomHex12,
+          fetchFn: async (url, init) => {
+            const res = await fetch(url, { method: init.method, headers: init.headers, redirect: init.redirect });
+            return { status: res.status, headers: res.headers, text: () => res.text() };
+          },
+        };
+        const collected = await collect(
+          ingestChange,
+          tenant,
+          ingestGoverned,
+          ingestToken,
+          collectDeps,
+          false,
+          true,
+          [bundlePath],
+        );
+        if (collected.ledger.outcome === "refused" || collected.problems.length > 0) {
+          const reason =
+            collected.problems.length > 0
+              ? collected.problems.join("; ")
+              : (collected.ledger.reason ?? "ledger refused the collection");
+          return {
+            code: 1,
+            stdout: "",
+            stderr: `Retest saved to ${runDir}, but ledger ingestion had errors: ${reason}\n`,
+          };
+        }
+        ingested = true;
+      } finally {
+        release();
       }
     } catch (e) {
-      return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
-    }
-    const tenant = openTenant(tenantRoot, args.tenantId);
-    const collectDeps: CollectDeps = runtime.collectDeps ?? {
-      now: utcNow,
-      random: randomHex12,
-      fetchFn: async (url, init) => {
-        const res = await fetch(url, { method: init.method, headers: init.headers, redirect: init.redirect });
-        return { status: res.status, headers: res.headers, text: () => res.text() };
-      },
-    };
-    const collected = await collect(
-      change,
-      tenant,
-      governedInput,
-      token,
-      collectDeps,
-      false,
-      true,
-      [bundlePath],
-    );
-    if (collected.ledger.outcome === "refused" || collected.problems.length > 0) {
       return {
         code: 1,
         stdout: "",
-        stderr: `Retest saved to ${runDir}, but ledger ingestion had errors: ${collected.problems.join("; ")}\n`,
+        stderr: `Retest saved to ${runDir}, but ledger ingestion failed: ${errMessage(e)}\n`,
       };
     }
-    ingested = true;
   }
 
   const grade = gradeEvidenceBundle(result.bundle, result.bundle.change.head_sha);

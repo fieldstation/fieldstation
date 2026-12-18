@@ -13,7 +13,7 @@ Fieldstation combines two complementary capabilities behind one CLI (`fst`) and 
 
 ## Quick Start
 
-Requires **Node.js 24+** and **pnpm 10+**.
+Requires **Node.js 24+** and **pnpm 12+** (`packageManager: pnpm@12.14.0`).
 
 ```bash
 pnpm install
@@ -23,7 +23,7 @@ pnpm fst --help
 
 ### 1. Headless CI Ledger Mode (100% of PRs)
 
-Add Fieldstation to any GitHub repository using the bundled headless GitHub Action ([`action.yml`](action.yml) — zero Chromium/Playwright dependencies):
+Add Fieldstation to any GitHub repository using the bundled headless GitHub Action ([`action.yml`](action.yml) — zero Chromium/Playwright dependencies). Always check out the **trusted base branch** (`ref: ${{ github.event.pull_request.base.ref }}`) so untrusted fork PRs cannot modify `.fieldstation.json`:
 
 ```yaml
 name: Fieldstation PR Brief
@@ -87,17 +87,20 @@ pnpm fst creds check staging-qa --origin https://staging.example.com
 pnpm fst verify owner/repo#42 \
   --url https://staging.example.com/checkout \
   --credential-slot staging-qa \
-  --restricted \
-  --ingest
+  --restricted
 
 # 3. Visually review non-withheld screenshots & record finding decisions locally
-#    (ephemeral 127.0.0.1 node:http page — zero Electron, auto-exits on Finish)
+#    (ephemeral 127.0.0.1 node:http page — zero Electron, auto-exits on Finish;
+#     triage before ingesting so the final re-sealed bundle digest is recorded)
 pnpm fst triage <run-id>
 
-# 4. After pushing a fix commit, replay the recorded steps at 0 LLM tokens
+# 4. Ingest the triaged local run into the PR ledger (or pass --ingest on verify/retest when skipping triage)
+pnpm fst collect owner/repo#42 --bundle .fieldstation/runs/<run-id>/bundle.json
+
+# 5. After pushing a fix commit, replay the recorded steps at 0 LLM tokens
 pnpm fst retest <run-id> --head-sha <new-40-char-sha> --credential-slot staging-qa --ingest
 
-# 5. Human-gated publish (SHA-bound commit status, sanitized comment, additive Markdown PR Artifact)
+# 6. Human-gated publish (SHA-bound commit status, sanitized comment, additive Markdown PR Artifact)
 pnpm fst publish owner/repo#42 --run-by person --confirm --run <run-id>
 ```
 
@@ -121,33 +124,23 @@ Place a single `.fieldstation.json` at your repository root (zero secrets, zero 
 
 ```json
 {
-  "schema": "fieldstation-config/1",
+  "version": "1",
   "profiles": {
     "staging": {
-      "url": "https://staging.example.com",
+      "origin": "https://staging.example.com",
+      "depth": "standard",
       "buildMetaTag": "fieldstation-build"
     }
-  },
-  "risk": {
-    "default_depth": "standard",
-    "high_risk_depth": "deep",
-    "low_risk_depth": "quick",
-    "areas": [
-      {
-        "name": "Checkout",
-        "risk": "high",
-        "description": "Cart totals, payment capture, and coupon discounts",
-        "paths": ["src/checkout/**"],
-        "guidance": "Verify discount clamping, tax calculation, and idempotency."
-      }
-    ]
   },
   "policies": [
     {
       "id": "checkout-verification",
       "version": "1",
-      "selector": { "paths": ["src/checkout/**"] },
-      "text": "Checkout changes require behavioral verification on the exact PR head commit."
+      "risk": "high",
+      "paths": ["src/checkout/**"],
+      "depth": "deep",
+      "text": "Checkout changes require behavioral verification on the exact PR head commit.",
+      "guidance": "Verify discount clamping, tax calculation, and idempotency."
     }
   ]
 }
@@ -159,21 +152,22 @@ External governed rosters/rules can be merged out-of-band via `--governed <file>
 
 ## CLI Commands & Three Output Tiers
 
-Every inspection command supports three output tiers:
+Brief, collection, verification, and retest commands support three output tiers (action/management commands `publish`, `creds`, and `triage` support human default and `--json`):
 - **Default (human):** ≤ 1 screen at a glance, `<details>` for raw hashes/timelines, backticked logins (zero `@`-mention spam).
 - **`--json` (agent):** Compact, bounded, deterministic structured JSON (`fieldstation-brief/1`, `fieldstation-verify/1`, `fieldstation-retest/1`, `fieldstation-triage/1`, `fieldstation-creds/1`).
 - **`--full` (auditor):** Complete hash-chained ledger report and replay metadata for SOC 2 CC8.1 archival.
 
-| Command | Mode | Purpose |
-| --- | --- | --- |
-| `fst collect <pr>` | CI / Local | Collect PR state (and optional `--bundle <file>`) into append-only ledger |
-| `fst brief <pr>` | CI / Local | Render 3-tier verification brief from local ledger |
-| `fst link \| judge \| accept-risk \| retract` | Local / Operator | Record explicit `--run-by person\|agent` judgments & links |
-| `fst publish <pr>` | Human-gated or `--ci` | Publish commit status, single upserted PR comment, and additive Markdown PR Artifact |
-| `fst creds <set\|check\|delete> <slot>` | Local only | Manage origin-bound credentials in OS Keychain / `libsecret` |
-| `fst verify <pr-or-url>` | Local only | Run credential-blind browser verification over raw CDP + MCP |
-| `fst retest <run-id>` | Local only | Replay recorded steps at 0 LLM tokens with same-build demotion |
-| `fst triage <run-id>` | Local only | Open ephemeral `localhost` review UI for screenshots & finding decisions |
+| Command | Mode | Output Tiers | Purpose |
+| --- | --- | --- | --- |
+| `fst collect <pr>` | CI / Local | default, `--json`, `--full` | Collect PR state (and optional `--bundle <file>`) into append-only ledger |
+| `fst brief <pr>` | CI / Local | default, `--json`, `--full` | Render 3-tier verification brief from local ledger |
+| `fst link \| judge \| accept-risk \| retract` | Local / Operator | default, `--json`, `--full` | Record explicit `--run-by person\|agent` judgments & links |
+| `fst publish <pr>` | Human-gated or `--ci` | default, `--json` | Publish commit status, single upserted PR comment, and additive Markdown PR Artifact |
+| `fst creds <set\|check\|delete> <slot>` | Local only | default, `--json` | Manage origin-bound credentials in OS Keychain / `libsecret` |
+| `fst verify <pr-or-url>` | Local only | default, `--json`, `--full` | Run credential-blind browser verification over raw CDP + MCP |
+| `fst retest <run-id>` | Local only | default, `--json`, `--full` | Replay recorded steps at 0 LLM tokens with same-build / unserved-head demotion |
+| `fst triage <run-id>` | Local only | default, `--json` | Open ephemeral `localhost` review UI for screenshots & finding decisions |
+| `fst mcp` | Local only | stdio JSON-RPC | Stdio MCP proxy launched by agent subprocesses for an active `fst verify` bridge |
 
 ---
 

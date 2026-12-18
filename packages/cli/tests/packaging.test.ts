@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
+import { parseFieldstationConfig } from "@fieldstation/github";
+
 const repoRoot = new URL("../../../", import.meta.url);
 const cliEntry = new URL("../src/main.ts", import.meta.url);
 
@@ -30,14 +32,27 @@ describe("v0.1 packaging, CLI bin entrypoint, and single-repo GitHub Action", ()
     }
   });
 
-  test("action.yml is headless CI-only, avoids direct inputs shell interpolation, and enforces --ci", () => {
+  test("README.md .fieldstation.json example parses cleanly against parseFieldstationConfig", () => {
+    const readme = readFileSync(new URL("README.md", repoRoot), "utf8");
+    const match = /## Configuration \(`\.fieldstation\.json`\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(readme);
+    assert.ok(match !== null, "README.md must contain a .fieldstation.json JSON code fence");
+    const parsed = parseFieldstationConfig(JSON.parse(match[1]!));
+    assert.equal(parsed.version, "1");
+    assert.equal(parsed.policies.length, 1);
+    assert.equal(parsed.profiles?.staging?.origin, "https://staging.example.com");
+  });
+
+  test("action.yml is headless CI-only, pins pnpm version, guards fork PRs, and avoids inputs shell interpolation", () => {
     const actionPath = new URL("action.yml", repoRoot);
     assert.equal(existsSync(actionPath), true, "action.yml must exist at repo root");
     const content = readFileSync(actionPath, "utf8");
 
     // Must never install browsers or load verifier
     assert.equal(/playwright|chromium|@fieldstation\/verifier|fst verify|fst triage/i.test(content), false);
-    // Must publish with --ci (never --run-by person)
+    // Must pin pnpm version explicitly, install --prod, guard fork PRs, and publish with --ci
+    assert.match(content, /version:\s*"12\.14\.0"/);
+    assert.match(content, /--prod\s+--frozen-lockfile\s+--ignore-scripts/);
+    assert.match(content, /head\.repo\.full_name == github\.repository/);
     assert.match(content, /--ci/);
     assert.equal(content.includes("--run-by person"), false);
 

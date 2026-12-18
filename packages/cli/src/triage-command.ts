@@ -11,7 +11,7 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { gradeEvidenceBundle } from "@fieldstation/core";
-import { openTenant, readLocalRun, utcNow } from "@fieldstation/github";
+import { readLocalRun, utcNow } from "@fieldstation/github";
 import {
   startTriageServer,
   validateReplayManifest,
@@ -65,11 +65,13 @@ export function parseTriageCommand(argv: readonly string[]): TriageCommandArgs |
     } else if (arg === "--json") {
       json = true;
     } else if (arg === "--tenant") {
+      if (tenantDir !== undefined) return { error: "Duplicate flag: --tenant" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       tenantDir = r.value;
       i = r.next;
     } else if (arg === "--tenant-id") {
+      if (tenantId !== undefined) return { error: "Duplicate flag: --tenant-id" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       tenantId = r.value;
@@ -100,6 +102,7 @@ function openSystemBrowser(url: string): void {
   const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
   try {
     const child = spawn(cmd, args, { stdio: "ignore", detached: true });
+    child.on("error", () => {});
     child.unref();
   } catch {
     // Best-effort browser launch; user can always open the printed localhost URL directly.
@@ -114,7 +117,9 @@ function readOptionalReplay(runDirReal: string): ReplayManifest | null {
   if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
     throw new Error(`Replay manifest ${replayPath} escapes run directory ${runDirReal}`);
   }
-  return validateReplayManifest(JSON.parse(readFileSync(replayReal, "utf8")) as unknown);
+  return validateReplayManifest(JSON.parse(readFileSync(replayReal, "utf8")) as unknown, {
+    allowEmptyFrames: true,
+  });
 }
 
 export async function runTriageCommand(
@@ -126,14 +131,13 @@ export async function runTriageCommand(
   const triageRuntime = (runtime.verifyRuntime ?? {}) as TriageRuntime;
   const now = triageRuntime.now ?? utcNow;
 
-  const rawRoot = args.tenantDir ?? env.FIELDSTATION_TENANT_DIR ?? DEFAULT_TENANT_DIR;
+  const rawRoot = args.tenantDir ?? (env.FIELDSTATION_TENANT?.trim() || DEFAULT_TENANT_DIR);
   const tenantRoot = resolve(cwd, rawRoot);
 
   let localRun: ReturnType<typeof readLocalRun>;
   let replay: ReplayManifest | null;
   try {
-    const tenant = openTenant(tenantRoot, args.tenantId);
-    localRun = readLocalRun(tenant, args.runId);
+    localRun = readLocalRun(tenantRoot, args.runId);
     replay = readOptionalReplay(localRun.runDir);
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
@@ -152,7 +156,7 @@ export async function runTriageCommand(
       captures: localRun.captures.map((c) => ({
         sha256: c.sha256,
         filePath: c.filePath,
-        mediaType: "image/png",
+        mediaType: "",
       })),
       actorId,
       now,
@@ -168,7 +172,8 @@ export async function runTriageCommand(
   process.once("SIGTERM", onSigint);
 
   try {
-    if (!args.json) {
+    // Always print URL to stderr (stdout stays clean JSON under --json) when running interactively.
+    if (triageRuntime.onServerReady === undefined) {
       process.stderr.write(`Fieldstation triage ready at ${handle.url}\nPress Finish in the page (or Ctrl+C) to exit.\n`);
     }
     if (args.openBrowser && triageRuntime.onServerReady === undefined) {

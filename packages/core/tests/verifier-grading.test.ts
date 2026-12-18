@@ -757,5 +757,67 @@ describe('fieldstation-evidence/1 validation, 6-dimension grading, and ledger in
       '2 fixed, 1 still reproduces, 1 not retested',
     );
     assert.equal(retestsLine([]), null);
+
+    // 5. Unserved PR head and missing evidence demote fixed -> inconclusive
+    const unserved = evaluateRetestOutcome({
+      reported: 'fixed',
+      runEnd: 'completed',
+      buildState: 'known',
+      checkedSha: C2,
+      priorBuildSha: C1,
+      prHeadServed: false,
+      hasEvidence: true,
+    });
+    assert.equal(unserved.counted, 'inconclusive');
+    assert.equal(unserved.demotion, 'unserved-head');
+
+    const noEv = evaluateRetestOutcome({
+      reported: 'fixed',
+      runEnd: 'completed',
+      buildState: 'known',
+      checkedSha: C2,
+      priorBuildSha: C1,
+      prHeadServed: true,
+      hasEvidence: false,
+    });
+    assert.equal(noEv.counted, 'inconclusive');
+    assert.equal(noEv.demotion, 'no-evidence');
+
+    // 6. Shell metacharacters in change.repo and @-mentions in dismissal_reason are rejected
+    const badRepo = sealEvidenceBundle(
+      sampleBody({
+        change: { ...sampleBody().change, repo: 'acme/shop;rm -rf /' },
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(badRepo, sha256).some((e) => e.includes('change.repo')));
+
+    const badDismissal = sealEvidenceBundle(
+      sampleBody({
+        findings: [
+          {
+            id: 'fnd-dismiss',
+            title_hash: sha256('Minor'),
+            check_id: 'chk-1',
+            basis: 'seen',
+            withdrawn_by_agent: false,
+            evidence_hashes: [],
+            retests: [],
+            human_decision: {
+              validity: 'dismissed',
+              dismissal_reason: 'Dup of @alice report',
+              severity: null,
+              plan: null,
+              decided_by_actor: 'act-reviewer',
+              decided_at: '2026-12-18T10:05:00Z',
+            },
+          },
+        ],
+      }),
+      sha256,
+      true,
+    );
+    assert.ok(validateEvidenceBundle(badDismissal, sha256).some((e) => e.includes('dismissal_reason')));
   });
 });

@@ -11,7 +11,7 @@
 // - Rejects secrets, emails, and `@`-mentions in any human triage note before re-sealing.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { extname, isAbsolute, join, relative } from "node:path";
 
@@ -29,7 +29,14 @@ import { Redactor } from "./harness/secrets.ts";
 
 const MAX_BODY_BYTES = 128 * 1024;
 const SHA256_RE = /^[0-9a-f]{64}$/;
-const MENTION_OR_EMAIL_RE = /(?:^|[^A-Za-z0-9._%+-])@[A-Za-z0-9]|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+// Strict parity with `@fieldstation/github` `personalDataPattern` + `containsSecret`
+const PERSONAL_DATA_RE = /@[A-Za-z0-9]/;
+const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /[?&#](?:token|access_token|api_key|apikey|secret|password|passwd|session|session_id|jwt|auth)=[^&#\s]+/i,
+  /\b(?:password|passwd|api[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token|session[_-]?token)\s*[:=]\s*["']?[^\s"']{6,}/i,
+];
+const ALLOWED_IMAGE_MIME = new Set(["image/png", "image/jpeg", "image/webp"]);
 
 const VALID_VALIDITY = new Set(["confirmed", "disputed", "dismissed"]);
 const VALID_PLAN = new Set(["fix", "later", "accept-risk", "wont-fix"]);
@@ -107,7 +114,7 @@ function mediaTypeFor(path: string): string {
 function applySecurityHeaders(res: ServerResponse, nonce: string): void {
   res.setHeader(
     "Content-Security-Policy",
-    `default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'none'; img-src 'self'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'`,
   );
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
@@ -174,12 +181,25 @@ export function applyTriageDecisions(
     if (d.severity !== null && !VALID_SEVERITY.has(d.severity)) {
       throw new Error(`Invalid severity ${String(d.severity)} for finding ${d.findingId}`);
     }
+    if (d.validity === null && (d.plan !== null || d.severity !== null)) {
+      throw new Error(`Finding ${d.findingId}: choose validity before setting severity or plan`);
+    }
+    if (d.validity === "dismissed" && d.plan === "fix") {
+      throw new Error(`Finding ${d.findingId}: a dismissed finding cannot have plan "fix"`);
+    }
     if (d.dismissalReason !== null && d.dismissalReason.trim() !== "") {
+      if (d.validity !== "dismissed") {
+        throw new Error(`Finding ${d.findingId}: dismissalReason is only valid when validity is "dismissed"`);
+      }
       const reason = d.dismissalReason.trim();
       if (reason.length > 240) {
         throw new Error("Dismissal reason must be <= 240 characters");
       }
-      if (MENTION_OR_EMAIL_RE.test(reason) || redactor.holds(reason)) {
+      if (
+        PERSONAL_DATA_RE.test(reason) ||
+        redactor.holds(reason) ||
+        EXTRA_SECRET_PATTERNS.some((p) => p.test(reason))
+      ) {
         throw new Error("Dismissal reason must not contain @-mentions, emails, or secrets");
       }
     }
@@ -190,26 +210,39 @@ export function applyTriageDecisions(
   const nextFindings = bundle.findings.map((f) => {
     const d = byId.get(f.id);
     if (d === undefined) return f;
-    updatedCount++;
     const cleanReason =
       d.validity === "dismissed" && d.dismissalReason !== null && d.dismissalReason.trim() !== ""
         ? d.dismissalReason.trim()
         : null;
+    const clearing = d.validity === null && d.plan === null && d.severity === null;
+    const prev = f.human_decision;
+    const unchanged = clearing
+      ? prev === null
+      : prev !== null &&
+        prev.validity === d.validity &&
+        prev.severity === d.severity &&
+        prev.plan === d.plan &&
+        prev.dismissal_reason === cleanReason;
+    if (unchanged) return f;
+    updatedCount++;
     return {
       ...f,
-      human_decision:
-        d.validity === null && d.plan === null && d.severity === null
-          ? null
-          : {
-              validity: d.validity,
-              dismissal_reason: cleanReason,
-              severity: d.severity,
-              plan: d.plan,
-              decided_by_actor: actorId,
-              decided_at: decidedAt,
-            },
+      human_decision: clearing
+        ? null
+        : {
+            validity: d.validity,
+            dismissal_reason: cleanReason,
+            severity: d.severity,
+            plan: d.plan,
+            decided_by_actor: actorId,
+            decided_at: decidedAt,
+          },
     };
   });
+
+  if (updatedCount === 0) {
+    return { bundle, updatedCount: 0 };
+  }
 
   const { integrity: _oldIntegrity, ...restBody } = bundle;
   const body: VerificationEvidenceBundleBody = {
@@ -247,9 +280,8 @@ function renderTriageHtml(
     .filter(({ frame }) => frame.action === "screenshot" || frame.capture_sha256 !== null);
 
   const captureCardsHtml =
-    screenshotFrames.length === 0
-      ? `<p class="muted">No screenshots recorded in this run.</p>`
-      : screenshotFrames
+    screenshotFrames.length > 0
+      ? screenshotFrames
           .map(({ frame, prev }) => {
             const cap = escapeHtml(frameCaption(frame, prev));
             const hash = frame.capture_sha256;
@@ -266,7 +298,18 @@ function renderTriageHtml(
               <figcaption>${cap} · <code>${escapeHtml(hash.slice(0, 12))}</code></figcaption>
             </figure>`;
           })
-          .join("\n");
+          .join("\n")
+      : allowedCaptureHashes.size > 0
+        ? [...allowedCaptureHashes]
+            .map((hash, idx) => {
+              const imgUrl = `/captures/${encodeURIComponent(hash)}?token=${encodeURIComponent(token)}`;
+              return `<figure class="card">
+                <img src="${imgUrl}" alt="Capture ${escapeHtml(hash.slice(0, 8))}" loading="lazy">
+                <figcaption>Capture #${idx + 1} · <code>${escapeHtml(hash.slice(0, 12))}</code></figcaption>
+              </figure>`;
+            })
+            .join("\n")
+        : `<p class="muted">No screenshots recorded in this run.</p>`;
 
   const findingsHtml =
     bundle.findings.length === 0
@@ -332,7 +375,7 @@ function renderTriageHtml(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Fieldstation Triage — ${escapeHtml(bundle.run.id)}</title>
-  <style>
+  <style nonce="${nonce}">
     :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
     body { max-width: 1040px; margin: 0 auto; padding: 24px 20px 64px; line-height: 1.5; }
     header { border-bottom: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding-bottom: 16px; margin-bottom: 20px; }
@@ -468,30 +511,51 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
   const token = randomBytes(32).toString("hex");
   const now = options.now ?? (() => new Date().toISOString().replace(/\.\d{3}Z$/, "Z"));
   const runDirReal = realpathSync(options.runDir);
+  if (!existsSync(options.bundlePath)) {
+    throw new Error(`Bundle path does not exist: ${options.bundlePath}`);
+  }
+  const bundlePathReal = realpathSync(options.bundlePath);
+  const relBundle = relative(runDirReal, bundlePathReal);
+  if (relBundle === "" || relBundle.startsWith("..") || isAbsolute(relBundle)) {
+    throw new Error(`Bundle path ${options.bundlePath} escapes run directory ${runDirReal}`);
+  }
 
-  // Build strict allowlist of non-withheld captures only (verified against replay.json and runDirReal).
+  // Build strict allowlist of non-withheld captures inside `captures/` only.
   const withheldHashes = new Set<string>();
   for (const f of options.replay?.frames ?? []) {
     if (f.capture_sha256 !== null && f.withheld_reason !== null) {
       withheldHashes.add(f.capture_sha256);
     }
   }
+  const capturesRoot = join(runDirReal, "captures");
+  const capturesRootReal = existsSync(capturesRoot) ? realpathSync(capturesRoot) : null;
   const captureMap = new Map<string, TriageCaptureItem>();
-  for (const cap of options.captures) {
-    if (!SHA256_RE.test(cap.sha256) || withheldHashes.has(cap.sha256)) continue;
-    if (!existsSync(cap.filePath)) continue;
-    const real = realpathSync(cap.filePath);
-    const rel = relative(runDirReal, real);
-    if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) continue;
-    captureMap.set(cap.sha256, {
-      sha256: cap.sha256,
-      filePath: real,
-      mediaType: cap.mediaType || mediaTypeFor(real),
-    });
+  if (capturesRootReal !== null) {
+    const relCapturesRoot = relative(runDirReal, capturesRootReal);
+    if (relCapturesRoot !== "" && !relCapturesRoot.startsWith("..") && !isAbsolute(relCapturesRoot)) {
+      for (const cap of options.captures) {
+        if (!SHA256_RE.test(cap.sha256) || withheldHashes.has(cap.sha256)) continue;
+        if (!existsSync(cap.filePath)) continue;
+        const real = realpathSync(cap.filePath);
+        const rel = relative(capturesRootReal, real);
+        if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) continue;
+        const candidateMime = cap.mediaType !== "" && ALLOWED_IMAGE_MIME.has(cap.mediaType)
+          ? cap.mediaType
+          : mediaTypeFor(real);
+        if (!ALLOWED_IMAGE_MIME.has(candidateMime)) continue;
+        captureMap.set(cap.sha256, {
+          sha256: cap.sha256,
+          filePath: real,
+          mediaType: candidateMime,
+        });
+      }
+    }
   }
 
   let currentBundle = options.bundle;
   let decisionsUpdated = 0;
+  let mutationChain: Promise<void> = Promise.resolve();
+  let expectedHost = "";
   let origin = "";
   let settled = false;
   let resolveDone!: (result: TriageResult) => void;
@@ -503,7 +567,19 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
     const nonce = randomBytes(16).toString("hex");
     applySecurityHeaders(res, nonce);
 
-    const parsedUrl = new URL(req.url ?? "/", origin || "http://127.0.0.1");
+    // Prevent DNS rebinding: require exact loopback Host header matching bound port.
+    if (expectedHost !== "" && req.headers.host !== expectedHost) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" }).end("Forbidden Host");
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(req.url ?? "/", origin || "http://127.0.0.1");
+    } catch {
+      res.writeHead(400, { "content-type": "text/plain; charset=utf-8" }).end("Malformed URL");
+      return;
+    }
     const pathname = parsedUrl.pathname;
 
     if (req.method === "GET") {
@@ -563,40 +639,60 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
         res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "Cross-origin request refused" }));
         return;
       }
+      const fetchSite = req.headers["sec-fetch-site"];
+      if (fetchSite !== undefined && fetchSite !== "same-origin" && fetchSite !== "none") {
+        res.writeHead(403, { "content-type": "application/json" }).end(JSON.stringify({ error: "Cross-site request refused" }));
+        return;
+      }
 
       if (pathname === "/api/decision") {
-        void readJsonBody(req)
-          .then((body) => {
-            const rawDecisions =
-              typeof body === "object" && body !== null && Array.isArray((body as { decisions?: unknown }).decisions)
-                ? ((body as { decisions: unknown[] }).decisions)
-                : null;
-            if (rawDecisions === null) {
-              res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: "Expected decisions array" }));
-              return;
+        const runMutation = async () => {
+          const body = await readJsonBody(req);
+          const rawDecisions =
+            typeof body === "object" && body !== null && Array.isArray((body as { decisions?: unknown }).decisions)
+              ? ((body as { decisions: unknown[] }).decisions)
+              : null;
+          if (rawDecisions === null) {
+            throw new Error("Expected decisions array");
+          }
+          const strOrNull = (val: unknown, field: string): string | null => {
+            if (val === null || val === undefined) return null;
+            if (typeof val !== "string") throw new Error(`Field ${field} must be a string or null`);
+            return val;
+          };
+          const parsed: TriageDecisionInput[] = rawDecisions.map((item) => {
+            if (typeof item !== "object" || item === null || Array.isArray(item)) {
+              throw new Error("Malformed decision object");
             }
-            const parsed: TriageDecisionInput[] = rawDecisions.map((item) => {
-              if (typeof item !== "object" || item === null || Array.isArray(item)) {
-                throw new Error("Malformed decision object");
-              }
-              const o = item as Record<string, unknown>;
-              if (typeof o.findingId !== "string" || o.findingId.trim() === "") {
-                throw new Error("Decision missing findingId");
-              }
-              return {
-                findingId: o.findingId,
-                validity: (typeof o.validity === "string" ? o.validity : null) as TriageDecisionInput["validity"],
-                severity: (typeof o.severity === "string" ? o.severity : null) as TriageDecisionInput["severity"],
-                plan: (typeof o.plan === "string" ? o.plan : null) as TriageDecisionInput["plan"],
-                dismissalReason: typeof o.dismissalReason === "string" ? o.dismissalReason : null,
-              };
-            });
-            const applied = applyTriageDecisions(currentBundle, parsed, options.actorId, now());
+            const o = item as Record<string, unknown>;
+            if (typeof o.findingId !== "string" || o.findingId.trim() === "") {
+              throw new Error("Decision missing findingId");
+            }
+            return {
+              findingId: o.findingId,
+              validity: strOrNull(o.validity, "validity") as TriageDecisionInput["validity"],
+              severity: strOrNull(o.severity, "severity") as TriageDecisionInput["severity"],
+              plan: strOrNull(o.plan, "plan") as TriageDecisionInput["plan"],
+              dismissalReason: strOrNull(o.dismissalReason, "dismissalReason"),
+            };
+          });
+          const applied = applyTriageDecisions(currentBundle, parsed, options.actorId, now());
+          if (applied.updatedCount > 0) {
             const tmpPath = join(runDirReal, `.bundle.${randomBytes(6).toString("hex")}.tmp`);
-            writeFileSync(tmpPath, `${JSON.stringify(applied.bundle, null, 2)}\n`, { mode: 0o600 });
-            renameSync(tmpPath, options.bundlePath);
+            try {
+              writeFileSync(tmpPath, `${JSON.stringify(applied.bundle, null, 2)}\n`, {
+                flag: "wx",
+                mode: 0o600,
+              });
+              renameSync(tmpPath, bundlePathReal);
+            } catch (writeErr) {
+              rmSync(tmpPath, { force: true });
+              throw writeErr;
+            }
             currentBundle = applied.bundle;
             decisionsUpdated += applied.updatedCount;
+          }
+          if (!res.destroyed && !res.writableEnded) {
             res.writeHead(200, { "content-type": "application/json" }).end(
               JSON.stringify({
                 ok: true,
@@ -604,17 +700,22 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
                 bundleSha256: currentBundle.integrity.bundle_sha256,
               }),
             );
-          })
-          .catch((e) => {
+          }
+        };
+        mutationChain = mutationChain.then(runMutation).catch((e) => {
+          if (!res.destroyed && !res.writableEnded) {
             const msg = e instanceof Error ? e.message : String(e);
             res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: msg }));
-          });
+          }
+        });
         return;
       }
 
       if (pathname === "/api/finish") {
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
-        void shutdown("user");
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true }), () => {
+          void shutdown("user");
+        });
         return;
       }
 
@@ -626,18 +727,18 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
   });
 
   const shutdown = async (finishedBy: "user" | "closed"): Promise<TriageResult> => {
-    const result: TriageResult = {
-      bundle: currentBundle,
-      decisionsUpdated,
-      finishedBy,
-    };
     if (!settled) {
       settled = true;
+      await mutationChain.catch(() => {});
       await new Promise<void>((resolve) => {
         server.closeAllConnections?.();
         server.close(() => resolve());
       });
-      resolveDone(result);
+      resolveDone({
+        bundle: currentBundle,
+        decisionsUpdated,
+        finishedBy,
+      });
     }
     return done;
   };
@@ -651,7 +752,8 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
     server.close();
     throw new Error("Could not bind ephemeral localhost triage server");
   }
-  origin = `http://127.0.0.1:${addr.port}`;
+  expectedHost = `127.0.0.1:${addr.port}`;
+  origin = `http://${expectedHost}`;
 
   return {
     origin,

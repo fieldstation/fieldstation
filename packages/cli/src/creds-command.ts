@@ -11,6 +11,7 @@ import type { Readable } from "node:stream";
 
 import { containsSecret } from "@fieldstation/github";
 import {
+  countHiddenCredentials,
   createSecretStore,
   deleteAccessFromKeyring,
   inspectAccessInKeyring,
@@ -63,9 +64,13 @@ function errMessage(e: unknown): string {
 function hasEmbeddedUrlCredentials(raw: string): boolean {
   try {
     const u = new URL(raw);
-    return u.username !== "" || u.password !== "";
+    if (u.username !== "" || u.password !== "") return true;
+    if (u.hash.length > 1 && /[?&#=](?:token|access_token|secret|password|api_key|apikey)=/i.test(u.hash)) {
+      return true;
+    }
+    return false;
   } catch {
-    return /https?:\/\/[^/\s@]+:[^/\s@]+@/.test(raw);
+    return /https?:\/\/[^/\s@]+@/.test(raw);
   }
 }
 
@@ -75,6 +80,21 @@ export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | {
     return {
       error: "Usage: fst creds <set|check|delete> <slot> [--origin <url>]... [--tenant <dir>] [--json]",
     };
+  }
+
+  // Pre-scan EVERY argv token (including flag values) for forbidden flags or raw secrets before echoing anything.
+  for (const rawArg of rest) {
+    const flagName = rawArg.includes("=") ? rawArg.slice(0, rawArg.indexOf("=")) : rawArg;
+    if (FORBIDDEN_SECRET_FLAGS.has(flagName)) {
+      return {
+        error: `Refusing ${flagName} on the command line: pipe credential JSON via stdin to \`fst creds set <slot>\` so secrets never appear in shell history or argv`,
+      };
+    }
+    if (hasEmbeddedUrlCredentials(rawArg) || containsSecret(rawArg)) {
+      return {
+        error: "Refusing raw secret or embedded URL credentials on the command line; pipe credential JSON via stdin to `fst creds set <slot>`",
+      };
+    }
   }
 
   let slot: string | undefined;
@@ -92,21 +112,10 @@ export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | {
 
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
-    const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    if (FORBIDDEN_SECRET_FLAGS.has(flagName)) {
-      return {
-        error: `Refusing ${flagName} on the command line: pipe credential JSON via stdin to \`fst creds set <slot>\` so secrets never appear in shell history or argv`,
-      };
-    }
-    if (hasEmbeddedUrlCredentials(arg) || containsSecret(arg)) {
-      return {
-        error: "Refusing raw secret or embedded URL credentials on the command line; pipe credential JSON via stdin to `fst creds set <slot>`",
-      };
-    }
-
     if (arg === "--json") {
       json = true;
     } else if (arg === "--tenant") {
+      if (tenantDir !== undefined) return { error: "Duplicate flag: --tenant" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
       tenantDir = r.value;
@@ -114,21 +123,18 @@ export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | {
     } else if (arg === "--origin") {
       const r = takeValue(i, arg);
       if ("error" in r) return r;
-      if (hasEmbeddedUrlCredentials(r.value) || containsSecret(r.value)) {
-        return { error: "Refusing credentials embedded in --origin URL" };
-      }
       const normalized = normalizeOrigin(r.value);
       if (normalized === "null") {
-        return { error: `Invalid --origin ${JSON.stringify(r.value)}: expected http:// or https:// URL` };
+        return { error: "Invalid --origin: expected http:// or https:// URL" };
       }
       if (!origins.includes(normalized)) origins.push(normalized);
       i = r.next;
     } else if (arg.startsWith("-")) {
-      return { error: `Unknown flag for fst creds: ${arg}` };
+      return { error: "Unknown flag for fst creds (run `fst --help` for usage)" };
     } else if (slot === undefined) {
       slot = arg;
     } else {
-      return { error: `Unexpected positional argument: ${arg}` };
+      return { error: "Unexpected positional argument for fst creds (pipe secrets via stdin, never argv)" };
     }
   }
 
@@ -187,7 +193,7 @@ export async function runCredsCommand(
 ): Promise<CliResult> {
   const env = runtime.env ?? process.env;
   const cwd = runtime.cwd ?? process.cwd();
-  const rawRoot = args.tenantDir ?? env.FIELDSTATION_TENANT_DIR ?? DEFAULT_TENANT_DIR;
+  const rawRoot = args.tenantDir ?? (env.FIELDSTATION_TENANT?.trim() || DEFAULT_TENANT_DIR);
   const tenantRoot = resolve(cwd, rawRoot);
   const credsRuntime = (runtime.verifyRuntime ?? {}) as CredsRuntime;
   const store = credsRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
@@ -286,11 +292,21 @@ export async function runCredsCommand(
     if (baseObj === null) {
       return { code: 2, stdout: "", stderr: "Credential payload must be a JSON object.\n" };
     }
+    if (baseObj.allowedOrigins !== undefined) {
+      if (!Array.isArray(baseObj.allowedOrigins) || !baseObj.allowedOrigins.every((x) => typeof x === "string")) {
+        return { code: 1, stdout: "", stderr: "allowedOrigins must be an array of http(s) origin URLs\n" };
+      }
+      if (baseObj.allowedOrigins.length === 0 && args.origins.length === 0) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "allowedOrigins cannot be empty (omit allowedOrigins or pass --origin <url>)\n",
+        };
+      }
+    }
     const mergedOrigins = [
       ...args.origins,
-      ...(Array.isArray(baseObj.allowedOrigins)
-        ? baseObj.allowedOrigins.filter((x): x is string => typeof x === "string")
-        : []),
+      ...((baseObj.allowedOrigins as string[] | undefined) ?? []),
     ];
     const candidate =
       mergedOrigins.length > 0
@@ -302,16 +318,24 @@ export async function runCredsCommand(
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
 
-  const summary = await inspectAccessInKeyring(store, args.slot);
+  const summary = {
+    slot: args.slot,
+    backend: store.backend,
+    allowedOrigins: validated.allowedOrigins ?? null,
+    hasBasicAuth: validated.basicAuth !== undefined,
+    headerNames: Object.keys(validated.headers ?? {}).sort(),
+    cookieCount: validated.cookies?.length ?? 0,
+    hiddenCredentialCount: countHiddenCredentials(validated),
+  };
   if (args.json) {
     return {
       code: 0,
-      stdout: `${JSON.stringify({ schema: AGENT_CREDS_SCHEMA, action: "set", saved: true, ...(summary ?? { slot: args.slot, backend: store.backend }) }, null, 2)}\n`,
+      stdout: `${JSON.stringify({ schema: AGENT_CREDS_SCHEMA, action: "set", saved: true, ...summary }, null, 2)}\n`,
       stderr: "",
     };
   }
   const originsLine =
-    summary?.allowedOrigins && summary.allowedOrigins.length > 0
+    summary.allowedOrigins !== null && summary.allowedOrigins.length > 0
       ? summary.allowedOrigins.join(", ")
       : "unrestricted (bind with --origin recommended)";
   return {
@@ -319,7 +343,7 @@ export async function runCredsCommand(
     stdout: [
       `Saved credential slot \`${args.slot}\` in ${store.backend} (never written to plaintext config).`,
       `- **Origins:** ${originsLine}`,
-      `- **Hidden credentials:** ${summary?.hiddenCredentialCount ?? 0}`,
+      `- **Hidden credentials:** ${summary.hiddenCredentialCount}`,
       `- **Use with:** \`fst verify <pr-or-url> --credential-slot ${args.slot} --restricted\``,
     ].join("\n") + "\n",
     stderr: "",
