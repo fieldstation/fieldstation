@@ -1,0 +1,234 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test } from "node:test";
+
+import {
+  EVIDENCE_BUNDLE_SCHEMA,
+  gradeEvidenceBundle,
+  sealEvidenceBundle,
+  validateEvidenceBundle,
+  type VerificationEvidenceBundle,
+} from "@fieldstation/core";
+
+import { REPLAY_MANIFEST_SCHEMA, startTriageServer, type ReplayManifest } from "../src/index.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "fieldstation-triage-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+const HEAD_SHA = "a".repeat(40);
+
+describe("ephemeral localhost human triage server (triage-server.ts)", () => {
+  test("enforces token auth, CSRF origin, strict CSP, withheld capture refusal, and bundle re-sealing", async () => {
+    const runDir = join(dir, "run-triage-1");
+    mkdirSync(join(runDir, "captures"), { recursive: true });
+
+    const cleanBytes = "clean-png-bytes-123";
+    const secretBytes = "withheld-secret-png-bytes-999";
+    const cleanHash = sha256(cleanBytes);
+    const secretHash = sha256(secretBytes);
+    const cleanPath = join(runDir, "captures", "01-clean.png");
+    const secretPath = join(runDir, "captures", "02-secret.png");
+    writeFileSync(cleanPath, cleanBytes);
+    writeFileSync(secretPath, secretBytes);
+
+    const bundle = sealEvidenceBundle(
+      {
+        schema: EVIDENCE_BUNDLE_SCHEMA,
+        exported_at: "2026-12-18T10:00:00Z",
+        change: {
+          host: "github.com",
+          repo: "acme/shop",
+          pr: 9,
+          head_sha: HEAD_SHA,
+          checked_sha: HEAD_SHA,
+          build_state: "known",
+          pr_head_served: true,
+        },
+        run: {
+          id: "run-triage-1",
+          kind: "review",
+          follows: null,
+          started_at: "2026-12-18T09:58:00Z",
+          ended_at: "2026-12-18T10:00:00Z",
+          end: "completed",
+          change_verified: true,
+        },
+        execution: {
+          executor_kind: "claude-code",
+          model: "claude-sonnet-4-6",
+          confinement: "agent-settings",
+          guarantees: {
+            confined: false,
+            fenced: true,
+            captures_by_fieldstation: 1,
+            passwords_hidden_count: 1,
+            own_agent: false,
+          },
+          initiated_by: { actor_id: "act-123456789abc", github_login_hash: null, is_pr_author: null },
+        },
+        risk_and_scope: { depth: "standard", tier: "standard", matched_areas: [], skipped_reason: null },
+        checks: [
+          {
+            id: "chk-1",
+            text_hash: sha256("Checkout renders"),
+            source: "ticket",
+            outcome: "passed",
+            basis: "seen",
+            evidence_hashes: [cleanHash],
+          },
+        ],
+        limits: [],
+        findings: [
+          {
+            id: "fnd-1",
+            title_hash: sha256("Discount rounding edge case"),
+            check_id: "chk-1",
+            basis: "seen",
+            withdrawn_by_agent: false,
+            evidence_hashes: [cleanHash],
+            retests: [],
+            human_decision: null,
+          },
+        ],
+        human_post: null,
+      },
+      sha256,
+      true,
+    );
+    const bundlePath = join(runDir, "bundle.json");
+    writeFileSync(bundlePath, JSON.stringify(bundle, null, 2));
+
+    const replay: ReplayManifest = {
+      schema: REPLAY_MANIFEST_SCHEMA,
+      run_id: "run-triage-1",
+      redaction_enforced: true,
+      frames: [
+        { seq: 1, at: "2026-12-18T09:58:01Z", action: "click", url: "https://staging.example.com/cart", target: "#apply", detail: null, build_sha: HEAD_SHA, build_state: "known", capture_sha256: null, withheld_reason: null },
+        { seq: 2, at: "2026-12-18T09:58:02Z", action: "screenshot", url: "https://staging.example.com/cart", target: null, detail: "clean-view", build_sha: HEAD_SHA, build_state: "known", capture_sha256: cleanHash, withheld_reason: null },
+        { seq: 3, at: "2026-12-18T09:58:03Z", action: "screenshot", url: "https://staging.example.com/cart", target: null, detail: "secret-view", build_sha: HEAD_SHA, build_state: "known", capture_sha256: secretHash, withheld_reason: "page displays a session or credential secret" },
+      ],
+    };
+
+    const handle = await startTriageServer({
+      runDir,
+      bundlePath,
+      bundle,
+      replay,
+      captures: [
+        { sha256: cleanHash, filePath: cleanPath, mediaType: "image/png" },
+        // Even if caller accidentally passes withheld capture, server must refuse it!
+        { sha256: secretHash, filePath: secretPath, mediaType: "image/png" },
+      ],
+      actorId: "act-reviewer01",
+      now: () => "2026-12-18T10:05:00Z",
+    });
+
+    try {
+      // 1. Unauthorized GET refused
+      const unauthGet = await fetch(`${handle.origin}/`);
+      assert.equal(unauthGet.status, 401);
+
+      // 2. Authorized GET returns escaped HTML with strict CSP + withheld placeholder + publish handoff cmd
+      const pageRes = await fetch(handle.url);
+      assert.equal(pageRes.status, 200);
+      assert.match(pageRes.headers.get("content-security-policy") ?? "", /default-src 'none'/);
+      assert.equal(pageRes.headers.get("x-frame-options"), "DENY");
+      assert.equal(pageRes.headers.get("x-content-type-options"), "nosniff");
+      const html = await pageRes.text();
+      assert.match(html, /Screenshot withheld/);
+      assert.match(html, /fst publish acme\/shop#9 --run-by person --confirm --run run-triage-1/);
+      assert.equal(html.includes(secretHash), false, "withheld capture hash must not be linked in HTML");
+
+      // 3. Clean capture is served; withheld capture returns 404 even by direct hash
+      const cleanCapRes = await fetch(`${handle.origin}/captures/${cleanHash}?token=${handle.token}`);
+      assert.equal(cleanCapRes.status, 200);
+      assert.equal(await cleanCapRes.text(), cleanBytes);
+
+      const withheldCapRes = await fetch(`${handle.origin}/captures/${secretHash}?token=${handle.token}`);
+      assert.equal(withheldCapRes.status, 404);
+
+      // 4. POST without token -> 401; POST with cross-origin Origin -> 403
+      const unauthPost = await fetch(`${handle.origin}/api/decision`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ decisions: [] }),
+      });
+      assert.equal(unauthPost.status, 401);
+
+      const csrfPost = await fetch(`${handle.origin}/api/decision`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fieldstation-token": handle.token,
+          origin: "https://evil.example",
+        },
+        body: JSON.stringify({ decisions: [] }),
+      });
+      assert.equal(csrfPost.status, 403);
+
+      // 5. Rejects @-mention in dismissalReason (zero PII invariant)
+      const piiPost = await fetch(`${handle.origin}/api/decision`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fieldstation-token": handle.token,
+        },
+        body: JSON.stringify({
+          decisions: [
+            { findingId: "fnd-1", validity: "dismissed", severity: null, plan: null, dismissalReason: "Duplicate of @alice issue" },
+          ],
+        }),
+      });
+      assert.equal(piiPost.status, 400);
+
+      // 6. Valid decision updates & re-seals bundle.json cleanly
+      const savePost = await fetch(`${handle.origin}/api/decision`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fieldstation-token": handle.token,
+        },
+        body: JSON.stringify({
+          decisions: [
+            { findingId: "fnd-1", validity: "confirmed", severity: "high", plan: "fix", dismissalReason: null },
+          ],
+        }),
+      });
+      assert.equal(savePost.status, 200);
+      const saveJson = (await savePost.json()) as { ok: boolean; updatedCount: number; bundleSha256: string };
+      assert.equal(saveJson.ok, true);
+      assert.equal(saveJson.updatedCount, 1);
+
+      // 7. Finish closes server cleanly
+      const finishPost = await fetch(`${handle.origin}/api/finish`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fieldstation-token": handle.token,
+        },
+        body: "{}",
+      });
+      assert.equal(finishPost.status, 200);
+
+      const result = await handle.done;
+      assert.equal(result.finishedBy, "user");
+      assert.equal(result.decisionsUpdated, 1);
+
+      const diskBundle = JSON.parse(readFileSync(bundlePath, "utf8")) as VerificationEvidenceBundle;
+      assert.deepEqual(validateEvidenceBundle(diskBundle, sha256), []);
+      assert.equal(diskBundle.integrity.bundle_sha256, saveJson.bundleSha256);
+      assert.equal(diskBundle.findings[0]!.human_decision?.validity, "confirmed");
+      assert.equal(diskBundle.findings[0]!.human_decision?.plan, "fix");
+      assert.equal(diskBundle.findings[0]!.human_decision?.decided_by_actor, "act-reviewer01");
+      const grade = gradeEvidenceBundle(diskBundle, HEAD_SHA);
+      assert.equal(grade.claim, "reported-failure");
+      assert.equal(grade.sufficiency, "unknown");
+    } finally {
+      await handle.close();
+    }
+  });
+});

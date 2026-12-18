@@ -508,6 +508,6 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     const cliFiles = readdirSync(cliSrcDir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts"));
     const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
     const importers = cliFiles.filter((f) => importVerifier.test(readFileSync(new URL(f, cliSrcDir), "utf8"))).sort();
-    assert.deepEqual(importers, ["creds-command.ts", "retest-command.ts", "verify-command.ts"]);
+    assert.deepEqual(importers, ["creds-command.ts", "retest-command.ts", "triage-command.ts", "verify-command.ts"]);
   });
 });

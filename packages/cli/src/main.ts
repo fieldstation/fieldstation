@@ -14,7 +14,6 @@ import {
   type CliResult,
   type CliRuntime,
 } from "./commands.ts";
-import { parseOutputTier } from "./output.ts";
 
 export { buildAgentBrief, formatLedgerOutput, AGENT_BRIEF_SCHEMA, DEFAULT_AGENT_BOUNDS } from "./brief-format.ts";
 export type { AgentBrief, AgentBounds, FormatOptions, FormattedOutput } from "./brief-format.ts";
@@ -36,7 +35,7 @@ export const USAGE = [
   "  fst verify <pr-or-url> [--url <url>] [--pr <ref>] [--profile <name>] [--depth <tier>] [--executor <slug>] [--agent-cmd <bin>] [--agent-arg <arg>]... [--model <name>] [--restricted] [--build-meta <name>] [--head-sha <sha>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst retest <run-id> [--url <url>] [--head-sha <sha>] [--build-meta <name>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst mcp                                           Run stdio MCP proxy for an active `fst verify` bridge",
-  "  fst triage <run-id>                               Open ephemeral localhost review page for human-gated publish",
+  "  fst triage <run-id> [--tenant <dir>] [--tenant-id <id>] [--no-open] [--json]   Open ephemeral localhost review page",
   "",
   "Output tiers:",
   "  default   Human-friendly brief (<= 1 screen, collapsible <details>, backticked logins)",
@@ -124,13 +123,14 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
     return runMcpProxyCommand(runtime);
   }
 
-  const tier = parseOutputTier(rest);
   if (command === "triage") {
-    return {
-      code: 2,
-      stdout: "",
-      stderr: `fst ${command} (tier: ${tier}) is scaffolded and ready for implementation — see docs/architecture.md\n`,
-    };
+    // Lazy-load ephemeral localhost triage UI only when `fst triage` is invoked (AGENTS.md DAG).
+    const { parseTriageCommand, runTriageCommand } = await import("./triage-command.ts");
+    const parsed = parseTriageCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runTriageCommand(parsed, runtime);
   }
   return { code: 1, stdout: "", stderr: `Unknown command: ${command}\n\n${USAGE}\n` };
 }
