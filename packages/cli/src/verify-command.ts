@@ -654,14 +654,18 @@ export async function runVerifyCommand(
     } else {
       // Live loopback MCP bridge connecting the spawned agent (`fst mcp`) to our in-process harness.
       bridge = await startMcpLoopbackBridge(mcp);
-      const cliEntry = fileURLToPath(new URL("./main.ts", import.meta.url));
+      const isTsSource = import.meta.url.endsWith(".ts");
+      const cliEntry = fileURLToPath(new URL(isTsSource ? "./main.ts" : "./main.js", import.meta.url));
+      const mcpServerArgs = isTsSource
+        ? ["--conditions=@fieldstation/source", cliEntry, "mcp"]
+        : [cliEntry, "mcp"];
       const execResult = await runExecutorAdapter(
         adapter!,
         {
           runId,
           prompt,
           mcpServerCommand: process.execPath,
-          mcpServerArgs: [cliEntry, "mcp"],
+          mcpServerArgs,
           mcpServerEnv: {
             FIELDSTATION_MCP_URL: bridge.url,
             FIELDSTATION_MCP_TOKEN: bridge.token,

@@ -1,0 +1,52 @@
+{
+  "name": "fieldstation",
+  "version": "0.2.0",
+  "description": "Fieldstation (fst) — Proof-before-review for every pull request.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fieldstation/fieldstation.git",
+    "directory": "packages/fieldstation"
+  },
+  "homepage": "https://github.com/fieldstation/fieldstation#readme",
+  "bugs": {
+    "url": "https://github.com/fieldstation/fieldstation/issues"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "@fieldstation/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "fieldstation": "./dist/cli.js",
+    "fst": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "dependencies": {
+    "@fieldstation/cli": "workspace:*"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\" && tsc -p tsconfig.build.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/cli.js', 0o755))\"",
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node -e \"import('./dist/index.js').then((m) => { if (typeof m.runCli !== 'function') process.exit(1); })\""
+  }
+}

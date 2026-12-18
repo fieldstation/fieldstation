@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build, Test, Pack & Publish (npm OIDC + GitHub Release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: "12.14.0"
+
+      - name: Setup Node.js 24 (npm OIDC Trusted Publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+
+      - name: Install dependencies (zero browser binaries)
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify release tag matches all package versions
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          EXPECTED_VERSION="${TAG_NAME#v}"
+          node -e '
+            const fs = require("node:fs");
+            const expected = process.env.TAG_NAME.replace(/^v/, "");
+            const dirs = ["core", "github", "verifier", "cli", "fieldstation"];
+            for (const dir of dirs) {
+              const pkg = JSON.parse(fs.readFileSync(`packages/${dir}/package.json`, "utf8"));
+              if (pkg.version !== expected) {
+                console.error(`Version mismatch in packages/${dir}/package.json: expected ${expected}, found ${pkg.version}`);
+                process.exit(1);
+              }
+            }
+            console.log(`Verified all 5 packages match release version ${expected}`);
+          '
+
+      - name: Build dist/, typecheck, test, and run isolated tarball smoke test
+        run: pnpm build && pnpm check
+
+      - name: Pack release tarballs
+        run: |
+          set -euo pipefail
+          PACK_DIR="$(mktemp -d "${RUNNER_TEMP}/fieldstation-pack-XXXXXX")"
+          for pkg in @fieldstation/core @fieldstation/github @fieldstation/verifier @fieldstation/cli fieldstation; do
+            pnpm --filter "${pkg}" pack --pack-destination "${PACK_DIR}"
+          done
+          ls -la "${PACK_DIR}"
+
+      - name: Publish packages to npm via OIDC Trusted Publishing (--provenance)
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          DIST_TAG="latest"
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            DIST_TAG="next"
+          fi
+          for pkg in @fieldstation/core @fieldstation/github @fieldstation/verifier @fieldstation/cli fieldstation; do
+            pnpm --filter "${pkg}" publish --access public --provenance --no-git-checks --tag "${DIST_TAG}"
+          done
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          RELEASE_ARGS=(release create "${TAG_NAME}" --generate-notes --verify-tag)
+          if [[ "${TAG_NAME}" == *-* ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          gh "${RELEASE_ARGS[@]}"

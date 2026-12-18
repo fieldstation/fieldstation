@@ -13,17 +13,39 @@ Fieldstation combines two complementary capabilities behind one CLI (`fst`) and 
 
 ## Quick Start
 
-Requires **Node.js 24+** and **pnpm 12+** (`packageManager: pnpm@12.14.0`).
+Requires **Node.js 24+**.
+
+```bash
+# Install globally (exposes both `fieldstation` and `fst`)
+npm install -g fieldstation
+fst --help
+
+# Or run directly without installing
+npx fieldstation init --yes --with-workflow --gitignore
+npx fieldstation doctor
+
+# Scoped CLI package also works directly
+npx @fieldstation/cli --help
+```
+
+Developing from a source checkout (requires **pnpm 12+**, `packageManager: pnpm@12.14.0`):
 
 ```bash
 pnpm install
-pnpm check
+pnpm build && pnpm check
 pnpm fst --help
 ```
 
 ### 1. Headless CI Ledger Mode (100% of PRs)
 
-Add Fieldstation to any GitHub repository using the bundled headless GitHub Action ([`action.yml`](action.yml) — zero Chromium/Playwright dependencies). Always check out the **trusted base branch** (`ref: ${{ github.event.pull_request.base.ref }}`) so untrusted fork PRs cannot modify `.fieldstation.json`:
+Scaffold `.fieldstation.json` and a fork-safe GitHub Actions workflow in one command:
+
+```bash
+fst init --yes --with-workflow --gitignore
+fst doctor --ci
+```
+
+Or add the bundled headless GitHub Action ([`action.yml`](action.yml) — zero Chromium/Playwright dependencies) manually. Always check out the **trusted base branch** (`ref: ${{ github.event.pull_request.base.ref }}`) so untrusted fork PRs cannot modify `.fieldstation.json`:
 
 ```yaml
 name: Fieldstation PR Brief
@@ -49,7 +71,7 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
-      - uses: fieldstation/fieldstation@v0.1.0
+      - uses: fieldstation/fieldstation@v0.2.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -58,13 +80,13 @@ Or run directly from the CLI:
 
 ```bash
 # Collect PR state & render <= 1 screen human brief
-pnpm fst collect owner/repo#42 --tenant .fieldstation --tenant-id my-org
+fst collect owner/repo#42 --tenant .fieldstation --tenant-id my-org
 
 # Agent-friendly deterministic JSON (fieldstation-brief/1)
-pnpm fst brief owner/repo#42 --tenant .fieldstation --json
+fst brief owner/repo#42 --tenant .fieldstation --json
 
 # Full SOC 2 CC8.1 auditor/handoff record
-pnpm fst brief owner/repo#42 --tenant .fieldstation --full
+fst brief owner/repo#42 --tenant .fieldstation --full
 ```
 
 ### 2. Local Credential-Blind Verification, Triage & Retest
@@ -152,13 +174,15 @@ External governed rosters/rules can be merged out-of-band via `--governed <file>
 
 ## CLI Commands & Three Output Tiers
 
-Brief, collection, verification, and retest commands support three output tiers (action/management commands `publish`, `creds`, and `triage` support human default and `--json`):
+Brief, collection, verification, and retest commands support three output tiers (onboarding, diagnostics, and action commands `init`, `doctor`, `publish`, `creds`, and `triage` support human default and `--json`):
 - **Default (human):** ≤ 1 screen at a glance, `<details>` for raw hashes/timelines, backticked logins (zero `@`-mention spam).
-- **`--json` (agent):** Compact, bounded, deterministic structured JSON (`fieldstation-brief/1`, `fieldstation-verify/1`, `fieldstation-retest/1`, `fieldstation-triage/1`, `fieldstation-creds/1`).
+- **`--json` (agent):** Compact, bounded, deterministic structured JSON (`fieldstation-init/1`, `fieldstation-doctor/1`, `fieldstation-brief/1`, `fieldstation-verify/1`, `fieldstation-retest/1`, `fieldstation-triage/1`, `fieldstation-creds/1`).
 - **`--full` (auditor):** Complete hash-chained ledger report and replay metadata for SOC 2 CC8.1 archival.
 
 | Command | Mode | Output Tiers | Purpose |
 | --- | --- | --- | --- |
+| `fst init` | Local / Repo setup | default, `--json` | Scaffold `.fieldstation.json`, fork-safe GitHub Actions workflow (`--with-workflow`), and `.gitignore` |
+| `fst doctor` | CI (`--ci`) / Local | default, `--json` | Non-destructive environment diagnostics (Core/CI + lazy-loaded Local Verifier checks) |
 | `fst collect <pr>` | CI / Local | default, `--json`, `--full` | Collect PR state (and optional `--bundle <file>`) into append-only ledger |
 | `fst brief <pr>` | CI / Local | default, `--json`, `--full` | Render 3-tier verification brief from local ledger |
 | `fst link \| judge \| accept-risk \| retract` | Local / Operator | default, `--json`, `--full` | Record explicit `--run-by person\|agent` judgments & links |
@@ -176,10 +200,11 @@ Brief, collection, verification, and retest commands support three output tiers 
 See [docs/architecture.md](docs/architecture.md) and [AGENTS.md](AGENTS.md) for the full design specification.
 
 ```
-packages/core     (zero runtime deps, pure ES2024, no node:* / DOM / clock / crypto)
-  ├── packages/github   (GitHub API, patch-id, commit statuses, additive Markdown PR Artifacts)
-  ├── packages/verifier (local-only raw-CDP harness, OS keyring, MCP bridge, retest, localhost triage)
-  └── packages/cli      (unified `fst` CLI; lazy-loads `verifier` only on local verify/retest/triage/creds/mcp)
+packages/core         (zero runtime deps, pure ES2024, no node:* / DOM / clock / crypto)
+  ├── packages/github       (GitHub API, patch-id, commit statuses, additive Markdown PR Artifacts)
+  ├── packages/verifier     (local-only raw-CDP harness, OS keyring, MCP bridge, retest, localhost triage)
+  └── packages/cli          (unified `fst` CLI; lazy-loads `verifier` only on local verify/retest/triage/creds/mcp/doctor)
+        └── packages/fieldstation (unscoped `fieldstation` / `fst` wrapper for npm / npx)
 ```
 
 Hard invariants enforced in code and tests:

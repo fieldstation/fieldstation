@@ -187,6 +187,12 @@ importers:
 
   packages/core: {}
 
+  packages/fieldstation:
+    dependencies:
+      '@fieldstation/cli':
+        specifier: workspace:*
+        version: link:../cli
+
   packages/github:
     dependencies:
       '@fieldstation/core':

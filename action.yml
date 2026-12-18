@@ -83,7 +83,11 @@ runs:
         TENANT_DIR="${WORK_DIR}/tenant"
         BRIEF_MD="${WORK_DIR}/brief.md"
         BRIEF_JSON="${WORK_DIR}/brief.json"
-        CLI="${ACTION_PATH}/packages/cli/src/main.ts"
+        if [[ -f "${ACTION_PATH}/packages/cli/dist/main.js" ]]; then
+          CLI_CMD=(node "${ACTION_PATH}/packages/cli/dist/main.js")
+        else
+          CLI_CMD=(node --conditions=@fieldstation/source "${ACTION_PATH}/packages/cli/src/main.ts")
+        fi
 
         COLLECT_ARGS=(collect "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --tenant-id "${TENANT_ID}")
         if [[ -n "${INPUT_CONFIG}" ]]; then
@@ -91,13 +95,13 @@ runs:
         fi
 
         COLLECT_STATUS=0
-        node "${CLI}" "${COLLECT_ARGS[@]}" > "${BRIEF_MD}" || COLLECT_STATUS=$?
+        "${CLI_CMD[@]}" "${COLLECT_ARGS[@]}" > "${BRIEF_MD}" || COLLECT_STATUS=$?
         if [[ -s "${BRIEF_MD}" ]]; then
           cat "${BRIEF_MD}" >> "${GITHUB_STEP_SUMMARY}"
         fi
 
         if [[ -f "${TENANT_DIR}/tenant.json" ]]; then
-          node "${CLI}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}" || true
+          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}" || true
         fi
 
         echo "work-dir=${WORK_DIR}" >> "${GITHUB_OUTPUT}"
@@ -119,10 +123,14 @@ runs:
       run: |
         set -euo pipefail
         PR_NUM="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
-        CLI="${ACTION_PATH}/packages/cli/src/main.ts"
+        if [[ -f "${ACTION_PATH}/packages/cli/dist/main.js" ]]; then
+          CLI_CMD=(node "${ACTION_PATH}/packages/cli/dist/main.js")
+        else
+          CLI_CMD=(node --conditions=@fieldstation/source "${ACTION_PATH}/packages/cli/src/main.ts")
+        fi
 
         PUB_ARGS=(publish "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --ci)
         if [[ "${INPUT_PUBLISH_ARTIFACT}" != "true" ]]; then
           PUB_ARGS+=(--no-artifact)
         fi
-        node "${CLI}" "${PUB_ARGS[@]}"
+        "${CLI_CMD[@]}" "${PUB_ARGS[@]}"

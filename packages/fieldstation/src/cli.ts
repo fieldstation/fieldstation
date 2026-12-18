@@ -1,0 +1,7 @@
+#!/usr/bin/env node
+import { runCli } from "@fieldstation/cli";
+
+const res = await runCli(process.argv.slice(2));
+if (res.stdout) process.stdout.write(res.stdout);
+if (res.stderr) process.stderr.write(res.stderr);
+process.exit(res.code);

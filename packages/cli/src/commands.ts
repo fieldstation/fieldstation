@@ -72,6 +72,10 @@ export interface CliRuntime {
   readonly execGh?: GhExec;
   /** Opaque runtime overrides forwarded exclusively to the lazy-loaded `verify-command.ts`. */
   readonly verifyRuntime?: unknown;
+  /** Opaque runtime overrides forwarded to `init-command.ts`. */
+  readonly initRuntime?: unknown;
+  /** Opaque runtime overrides forwarded to `doctor-command.ts`. */
+  readonly doctorRuntime?: unknown;
 }
 
 export interface CollectCommandArgs {

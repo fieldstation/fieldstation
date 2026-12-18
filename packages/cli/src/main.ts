@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 import {
@@ -14,16 +14,38 @@ import {
   type CliResult,
   type CliRuntime,
 } from "./commands.ts";
+import { parseDoctorCommand, runDoctorCommand } from "./doctor-command.ts";
+import { parseInitCommand, runInitCommand } from "./init-command.ts";
 
 export { buildAgentBrief, formatLedgerOutput, AGENT_BRIEF_SCHEMA, DEFAULT_AGENT_BOUNDS } from "./brief-format.ts";
 export type { AgentBrief, AgentBounds, FormatOptions, FormattedOutput } from "./brief-format.ts";
 export type { CliResult, CliRuntime } from "./commands.ts";
+export {
+  AGENT_DOCTOR_SCHEMA,
+  type DoctorCheck,
+  type DoctorExec,
+  type DoctorExecResult,
+  type DoctorJsonOutput,
+  type DoctorRuntime,
+} from "./doctor-command.ts";
+export { AGENT_INIT_SCHEMA, type InitJsonOutput, type InitRuntime } from "./init-command.ts";
 export { parseOutputTier, sanitizeGitHubMentions, type OutputTier } from "./output.ts";
+
+function readCliVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: unknown };
+    return typeof pkg.version === "string" ? pkg.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
 
 export const USAGE = [
   "Fieldstation (fst) — Proof-before-review for every pull request",
   "",
   "Usage:",
+  "  fst init [--with-workflow] [--gitignore] [--yes] [--dry-run] [--force] [--workflow-ref <ref>] [--json]",
+  "  fst doctor [--ci] [--config <file>] [--json]",
   "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file>]... [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
   "  fst link <owner>/<repo>#<pr> --run-by person|agent --evidence <id> --obligation <id> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
@@ -53,6 +75,26 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
   const [command, ...rest] = argv;
   if (command === undefined || command === "--help" || command === "-h" || command === "help") {
     return { code: 0, stdout: `${USAGE}\n`, stderr: "" };
+  }
+
+  if (command === "--version" || command === "-v") {
+    return { code: 0, stdout: `${readCliVersion()}\n`, stderr: "" };
+  }
+
+  if (command === "init") {
+    const parsed = parseInitCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runInitCommand(parsed, runtime);
+  }
+
+  if (command === "doctor") {
+    const parsed = parseDoctorCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runDoctorCommand(parsed, runtime);
   }
 
   if (command === "collect") {
