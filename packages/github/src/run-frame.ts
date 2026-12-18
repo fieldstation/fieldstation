@@ -9,7 +9,7 @@ import { canonicalize, type ChangeId, type Governance, type LedgerEntry, type Re
 
 import { deletionOf, headsNotInLedger, logEntryId, userLookup, type LogEntry } from './collection-log.ts';
 import { RateLimited } from './github-request.ts';
-import { noGovernedInputs, readGovernedFile } from './governed-file.ts';
+import { noGovernedInputs, readGovernedFile, validateGovernedInputs } from './governed-file.ts';
 import { sha256Hex } from './hash.ts';
 import { readIdentityMap, type IdentityMap } from './identity-map.ts';
 import { readLedgerFile } from './ledger-file.ts';
@@ -69,7 +69,7 @@ export function beforeRequests(
   change: ChangeId,
   ledger: { path: string; read: ReadResult | null },
   tenant: TenantDir,
-  governedFile: string | undefined,
+  governedInput: string | Governance | undefined,
   log: readonly LogEntry[],
 ): { map: IdentityMap; governed: Governance } {
   refuseDeleted(change, log);
@@ -87,14 +87,14 @@ export function beforeRequests(
     throw new Stop("the identity map isn't well formed", message(e));
   }
   let governed = noGovernedInputs;
-  if (governedFile !== undefined) {
+  if (governedInput !== undefined) {
     try {
-      governed = readGovernedFile(governedFile);
+      governed = typeof governedInput === 'string' ? readGovernedFile(governedInput) : validateGovernedInputs(governedInput);
     } catch (e) {
       throw new Stop("the governed file isn't well-formed governed inputs", message(e));
     }
   } else if (read !== null && !pins(inForce(read.entries), noGovernedInputs)) {
-    throw new Stop(`the ledger has governed inputs in force (${inForce(read.entries).version}), and the run was given none: pass --governed`);
+    throw new Stop(`the ledger has governed inputs in force (${inForce(read.entries).version}), and the run was given none: pass --governed or --config`);
   }
   return { map, governed };
 }

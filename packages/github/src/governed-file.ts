@@ -29,9 +29,8 @@ export const noGovernedInputs: Governance = {
   ciConfig: [],
 };
 
-/** Reads a governed file, its roster still naming logins. Throws when it isn't well-formed governed inputs. */
-export function readGovernedFile(path: string): Governance {
-  const governed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+/** Validates governed inputs (its roster still naming logins). Throws when invalid. */
+export function validateGovernedInputs(governed: unknown, label = 'governed inputs'): Governance {
   const checked = validateCollectedInput({ change: { host: 'github.com', owner: 'o', repo: 'r', number: 1 }, tenant: { id: 't', governed }, steps: [] });
   const problems = checked.ok ? [] : checked.problems.map((p) => p.replace(/^tenant\.governed\.?/, ''));
   // Core's problems already cover a roster that isn't well formed; only its string actors are checked as logins.
@@ -40,8 +39,14 @@ export function readGovernedFile(path: string): Governance {
     const actor = (r as { actor?: unknown } | null)?.actor;
     if (typeof actor === 'string' && !loginPattern.test(actor)) problems.push(`roster[${i}].actor ${JSON.stringify(actor)} is not a GitHub login`);
   }
-  if (problems.length > 0) throw new Error(`${path} is not a governed file:\n${problems.join('\n')}`);
+  if (problems.length > 0) throw new Error(`${label} is not a governed file:\n${problems.join('\n')}`);
   return governed as Governance;
+}
+
+/** Reads a governed file, its roster still naming logins. Throws when it isn't well-formed governed inputs. */
+export function readGovernedFile(path: string): Governance {
+  const governed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  return validateGovernedInputs(governed, path);
 }
 
 /** The request that looks up each login on the roster, by login. */

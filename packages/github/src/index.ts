@@ -1,4 +1,13 @@
 export {
+  act,
+  personalDataPattern,
+  recordedByFor,
+  whoHoldsTheToken,
+  type ActionContext,
+  type ActionResult,
+  type Command,
+} from './act.ts';
+export {
   buildPrArtifactArgs,
   type ArtifactAttachment,
   type MarkdownArtifactPublish,
@@ -10,6 +19,22 @@ export {
   type CollectDeps,
   type CollectResult,
 } from './collect.ts';
+export {
+  compileConfigToGovernance,
+  containsPersonalData,
+  containsSecret,
+  freeTextProblem,
+  mergeGovernedWithConfig,
+  parseFieldstationConfig,
+  readFieldstationConfig,
+  REVIEW_DEPTHS,
+  RISK_TIERS,
+  type ConfigPolicy,
+  type FieldstationConfig,
+  type LocalVerifyProfile,
+  type ReviewDepth,
+  type RiskTier,
+} from './config.ts';
 export {
   actionProblems,
   actorDiffersUnrecorded,
@@ -88,6 +113,7 @@ export {
   readGovernedFile,
   resolveRoster,
   rosterLookups,
+  validateGovernedInputs,
 } from './governed-file.ts';
 export { sha256Hex } from './hash.ts';
 export {
@@ -118,6 +144,14 @@ export {
   newStepsOnly,
   type ActorDiffers,
 } from './new-steps.ts';
+export {
+  acceptRisk,
+  authorize,
+  judge,
+  link,
+  retract,
+  split,
+} from './operator-commands.ts';
 export { diffFiles, patchId } from './patch-id.ts';
 export {
   awaitsMerge,

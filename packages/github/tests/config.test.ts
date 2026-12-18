@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, test } from 'node:test';
+
+import {
+  compileConfigToGovernance,
+  containsPersonalData,
+  containsSecret,
+  freeTextProblem,
+  mergeGovernedWithConfig,
+  noGovernedInputs,
+  parseFieldstationConfig,
+  readFieldstationConfig,
+} from '../src/index.ts';
+
+const dir = mkdtempSync(join(tmpdir(), 'fieldstation-config-'));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const validRaw = {
+  version: '2026-12-17',
+  policies: [
+    {
+      id: 'payments-risk',
+      risk: 'high',
+      paths: ['src/checkout.ts', 'src/payments/**'],
+      text: 'Verify payment calculation edge cases and negative inputs before merge.',
+      depth: 'deep',
+      guidance: 'Check negative cents and refund paths.',
+    },
+  ],
+  sufficiencyRules: [{ id: 'any-independent-human', role: null }],
+  trustRules: [],
+  ciConfig: [{ id: 'gha', covers: { source: 'actions' }, paths: ['.github/workflows/**'] }],
+  aiApps: ['coderabbitai[bot]'],
+  automationApps: ['dependabot[bot]'],
+  claims: {
+    places: ['pr-body'],
+    checkboxes: [{ id: 'staging-qa', text: 'Verified checkout flow on staging' }],
+    grammar: 'claims-table-1',
+  },
+  profiles: {
+    staging: {
+      origin: 'https://staging.example.com',
+      depth: 'standard',
+      buildMetaTag: 'app-commit',
+    },
+  },
+};
+
+describe('unified .fieldstation.json config schema', () => {
+  test('parses valid config and compiles path-based policies to Governance', () => {
+    const cfg = parseFieldstationConfig(validRaw);
+    assert.equal(cfg.version, '2026-12-17');
+    assert.equal(cfg.policies.length, 1);
+    assert.equal(cfg.policies[0]!.risk, 'high');
+    assert.equal(cfg.profiles?.staging?.origin, 'https://staging.example.com');
+
+    const gov = compileConfigToGovernance(cfg);
+    assert.equal(gov.approval, 'operator-supplied');
+    assert.deepEqual(gov.roster, []);
+    assert.deepEqual(gov.policies, [
+      {
+        id: 'payments-risk',
+        version: '2026-12-17',
+        selector: { paths: ['src/checkout.ts', 'src/payments/**'] },
+        text: 'Verify payment calculation edge cases and negative inputs before merge.',
+      },
+    ]);
+    assert.deepEqual(gov.sufficiencyRules, [{ id: 'any-independent-human', role: null }]);
+    assert.equal(gov.claims?.grammar, 'claims-table-1');
+  });
+
+  test('reads from disk and merges external roster without putting PII in repo config', () => {
+    const file = join(dir, '.fieldstation.json');
+    writeFileSync(file, JSON.stringify(validRaw));
+    const cfg = readFieldstationConfig(file);
+    const external = {
+      ...noGovernedInputs,
+      version: 'tenant-roster-v1',
+      roster: [{ actor: 'bob-reviewer', human: 'yes' as const, ai: 'no' as const, roles: ['maintainer'] }],
+    };
+    const merged = mergeGovernedWithConfig(cfg, external);
+    assert.equal(merged.version, '2026-12-17+tenant-roster-v1');
+    assert.deepEqual(merged.roster, external.roster);
+    assert.equal(merged.policies.length, 1);
+    assert.equal(merged.sufficiencyRules.length, 1);
+  });
+
+  test('refuses personal roster PII inside .fieldstation.json', () => {
+    assert.throws(
+      () => parseFieldstationConfig({ ...validRaw, roster: [{ actor: 'alice', human: 'yes', ai: 'no', roles: [] }] }),
+      /personal roster PII must not be stored in \.fieldstation\.json/,
+    );
+  });
+
+  test('refuses secrets, URL credentials, and @-mentions anywhere in .fieldstation.json', () => {
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          policies: [{ id: 'p1', risk: 'low', paths: ['src/**'], text: 'Ping @alice to check' }],
+        }),
+      /@-mention or email/,
+    );
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          policies: [{ id: 'p1', risk: 'low', paths: ['src/**'], text: 'Use token ghp_1234567890abcdefghij1234567890' }],
+        }),
+      /secret or credential/,
+    );
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          profiles: { staging: { origin: 'https://user:pass@staging.example.com' } },
+        }),
+      /credentials|username or password/,
+    );
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          profiles: { staging: { origin: 'https://staging.example.com/app?token=abc123' } },
+        }),
+      /credentials|query/,
+    );
+  });
+
+  test('refuses invalid risk tiers and invalid policy globs', () => {
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          policies: [{ id: 'p1', risk: 'critical', paths: ['src/**'], text: 'Check' }],
+        }),
+      /expected one of low, standard, high/,
+    );
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          policies: [{ id: 'p1', risk: 'high', paths: ['/abs/path'], text: 'Check' }],
+        }),
+      /invalid \.fieldstation\.json/,
+    );
+  });
+});
+
+describe('free-text PII and secret guard', () => {
+  test('accepts normal engineering prose', () => {
+    assert.equal(freeTextProblem('Verified checkout refund flow on staging build 6030aa0'), null);
+    assert.equal(containsPersonalData('No mentions here (100% clean)'), false);
+    assert.equal(containsSecret('Checked error handling for invalid inputs'), false);
+  });
+
+  test('rejects @-mentions, emails, and secrets', () => {
+    for (const pii of ['Checked with @alice', 'Reviewed by @coderabbitai[bot]', 'Contact bob@example.com']) {
+      assert.match(freeTextProblem(pii) ?? '', /@ before a letter or digit/, pii);
+    }
+    for (const secret of [
+      'Token ghp_1234567890abcdefghij1234567890',
+      'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+      'Key sk-proj-abcdefghijklmnopqrstuvwxyz1234',
+      'AWS AKIAIOSFODNN7EXAMPLE',
+      'api_key=supersecretvalue',
+      'Visit https://staging.example.com?token=secret123',
+      '-----BEGIN RSA PRIVATE KEY-----',
+    ]) {
+      assert.match(freeTextProblem(secret) ?? '', /secret or credential/, secret);
+    }
+  });
+});

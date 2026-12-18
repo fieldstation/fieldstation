@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import {
+  parseActionCommand,
   parseBriefCommand,
   parseCollectCommand,
+  runActionCommand,
   runBriefCommand,
   runCollectCommand,
   type CliResult,
@@ -18,9 +20,12 @@ export const USAGE = [
   "Fieldstation (fst) — Proof-before-review for every pull request",
   "",
   "Usage:",
-  "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--governed <file>] [--json | --full]",
+  "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
-  "  fst judge <owner>/<repo>#<pr> --run-by person     Record an explicit human sufficiency judgment",
+  "  fst link <owner>/<repo>#<pr> --run-by person|agent --evidence <id> --obligation <id> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
+  "  fst judge <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --value human-confirmed-in-scope|needs-review|insufficient --scope <text> --reason <text> [--evidence <id>]... [--covers-whole-criterion] [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
+  "  fst accept-risk <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --scope <text> --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
+  "  fst retract <owner>/<repo>#<pr> <item-id> --run-by person|agent --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst verify <pr-or-url>                            Run local credential-blind behavioral verification",
   "  fst triage <run-id>                               Open ephemeral localhost review page for human-gated publish",
   "",
@@ -28,7 +33,13 @@ export const USAGE = [
   "  default   Human-friendly brief (<= 1 screen, collapsible <details>, backticked logins)",
   "  --json    Agent-friendly compact, bounded, deterministic structured JSON",
   "  --full    Complete compliance/auditor record (SOC 2 CC8.1)",
+  "",
+  "Invariants:",
+  "  --run-by person|agent is required on all operator commands and never defaulted.",
+  "  Free text recorded to ledgers must not contain @-mentions, emails, or secrets.",
 ].join("\n");
+
+const OPERATOR_COMMANDS = new Set(["link", "judge", "accept-risk", "retract"]);
 
 export async function runCli(argv: readonly string[], runtime: CliRuntime = {}): Promise<CliResult> {
   const [command, ...rest] = argv;
@@ -52,8 +63,16 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
     return runBriefCommand(parsed, runtime);
   }
 
+  if (OPERATOR_COMMANDS.has(command)) {
+    const parsed = parseActionCommand(command, rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runActionCommand(parsed, runtime);
+  }
+
   const tier = parseOutputTier(rest);
-  if (["judge", "verify", "triage"].includes(command)) {
+  if (["verify", "triage"].includes(command)) {
     return {
       code: 2,
       stdout: "",

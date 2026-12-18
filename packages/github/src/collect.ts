@@ -49,7 +49,7 @@ export type CollectResult = {
  * One collection run for `change`, with the tenant directory's lock already held.
  * Returns what the run did. Throws only when the run can't be logged at all.
  */
-export async function collect(change: ChangeId, tenant: TenantDir, governedFile: string | undefined, token: string, deps: CollectDeps, full = false): Promise<CollectResult> {
+export async function collect(change: ChangeId, tenant: TenantDir, governedInput: string | Governance | undefined, token: string, deps: CollectDeps, full = false): Promise<CollectResult> {
   const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
   if (log.errors.length > 0) {
     throw new Error(`${tenant.collectionLog} reports ${log.errors.length} read error(s), the first at line ${log.errors[0]!.line} (${log.errors[0]!.kind}), so no run can be logged. Nothing was sent.`);
@@ -77,7 +77,7 @@ export async function collect(change: ChangeId, tenant: TenantDir, governedFile:
   let found: { governed: Governance; step: CollectionStep; sources: Source[]; unrecorded: Unrecorded[]; seen: ReturnType<typeof resolver>; map: IdentityMap };
   try {
     read = readPrLedger(change, tenant).read;
-    const { map, governed } = beforeRequests(change, { path, read }, tenant, governedFile, log.entries);
+    const { map, governed } = beforeRequests(change, { path, read }, tenant, governedInput, log.entries);
     const seen = resolver(map, deps.random);
     actorFor = seen.actorFor;
     for (const request of rosterLookups(governed).values()) lookups.set(request, await sendGet(request, token, deps.fetchFn));
