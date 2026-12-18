@@ -1,0 +1,16 @@
+{
+  "name": "@fieldstation/github",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@fieldstation/core": "workspace:*"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p .",
+    "test": "node --test tests/*.test.ts"
+  }
+}

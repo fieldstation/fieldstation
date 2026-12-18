@@ -1,0 +1,9 @@
+{
+  // Core source: ES lib only, no Node or DOM types, so I/O APIs don't exist here (ADR 0002).
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024"],
+    "types": []
+  },
+  "include": ["src"]
+}

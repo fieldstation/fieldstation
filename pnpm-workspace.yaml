@@ -1,0 +1,8 @@
+packages:
+  - packages/*
+
+# Supply-chain guardrails for every resolved package and transitive dependency.
+minimumReleaseAge: 20160 # 14 days in minutes
+trustPolicy: no-downgrade
+blockExoticSubdeps: true
+strictDepBuilds: true

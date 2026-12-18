@@ -1,0 +1,10 @@
+{
+  // Core tests run on Node (node:test, the TypeScript compiler API), so they get Node types.
+  // The ES-only restriction applies to core/src, which ../tsconfig.json checks on its own.
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2024"],
+    "types": ["node"]
+  },
+  "include": ["."]
+}
