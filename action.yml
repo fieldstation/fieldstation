@@ -1,0 +1,116 @@
+name: "Fieldstation PR Verification Brief"
+description: "Headless, revision-bound PR verification ledger, 3-tier handoff brief, commit status, and additive Markdown PR Artifact (zero browser dependencies)."
+author: "Fieldstation"
+
+branding:
+  icon: "check-circle"
+  color: "blue"
+
+inputs:
+  pr-number:
+    description: "Pull request number to collect and evaluate (defaults to triggering pull_request number)."
+    required: false
+    default: ""
+  tenant-id:
+    description: "Tenant identifier recorded in the local CI ledger (defaults to repository owner)."
+    required: false
+    default: ""
+  config:
+    description: "Optional path to .fieldstation.json in the checked-out repository."
+    required: false
+    default: ""
+  publish:
+    description: "Publish SHA-bound commit status, sanitized PR comment, and additive Markdown PR Artifact ('true' or 'false')."
+    required: false
+    default: "true"
+  publish-artifact:
+    description: "Attempt additive Markdown PR Artifact upload when publishing ('true' or 'false'; degrades gracefully if unavailable)."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token with read access to checks/actions/contents/issues and write access to statuses/pull-requests when publishing."
+    required: true
+
+outputs:
+  brief-path:
+    description: "Path to the rendered human-friendly Markdown verification brief."
+    value: ${{ steps.collect.outputs.brief-path }}
+  json-brief-path:
+    description: "Path to the deterministic agent JSON brief (fieldstation-brief/1)."
+    value: ${{ steps.collect.outputs.json-brief-path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup pnpm
+      uses: pnpm/action-setup@v4
+
+    - name: Setup Node.js 24
+      uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+
+    - name: Install Fieldstation headless dependencies (zero browser binaries)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        pnpm --dir "${ACTION_PATH}" install --frozen-lockfile --ignore-scripts
+
+    - name: Collect PR state and render 3-tier verification brief
+      id: collect
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        INPUT_TENANT_ID: ${{ inputs.tenant-id }}
+        REPO_OWNER: ${{ github.repository_owner }}
+        INPUT_CONFIG: ${{ inputs.config }}
+      run: |
+        set -euo pipefail
+        PR_NUM="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
+        if [[ -z "${PR_NUM}" ]]; then
+          echo "pr-number input is required when not triggered by a pull_request event." >&2
+          exit 2
+        fi
+        TENANT_ID="${INPUT_TENANT_ID:-$REPO_OWNER}"
+        TENANT_DIR="${RUNNER_TEMP}/fieldstation-tenant"
+        BRIEF_MD="${RUNNER_TEMP}/fieldstation-brief.md"
+        BRIEF_JSON="${RUNNER_TEMP}/fieldstation-brief.json"
+        CLI="${ACTION_PATH}/packages/cli/src/main.ts"
+
+        COLLECT_ARGS=(collect "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --tenant-id "${TENANT_ID}")
+        if [[ -n "${INPUT_CONFIG}" ]]; then
+          COLLECT_ARGS+=(--config "${INPUT_CONFIG}")
+        fi
+
+        node "${CLI}" "${COLLECT_ARGS[@]}" > "${BRIEF_MD}"
+        cat "${BRIEF_MD}" >> "${GITHUB_STEP_SUMMARY}"
+        node "${CLI}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}"
+
+        echo "brief-path=${BRIEF_MD}" >> "${GITHUB_OUTPUT}"
+        echo "json-brief-path=${BRIEF_JSON}" >> "${GITHUB_OUTPUT}"
+
+    - name: Publish Fieldstation commit status and PR brief (CI-gated)
+      if: inputs.publish == 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_PR_NUMBER: ${{ inputs.pr-number }}
+        EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
+        INPUT_PUBLISH_ARTIFACT: ${{ inputs.publish-artifact }}
+      run: |
+        set -euo pipefail
+        PR_NUM="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
+        TENANT_DIR="${RUNNER_TEMP}/fieldstation-tenant"
+        CLI="${ACTION_PATH}/packages/cli/src/main.ts"
+
+        PUB_ARGS=(publish "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --ci)
+        if [[ "${INPUT_PUBLISH_ARTIFACT}" != "true" ]]; then
+          PUB_ARGS+=(--no-artifact)
+        fi
+        node "${CLI}" "${PUB_ARGS[@]}"
