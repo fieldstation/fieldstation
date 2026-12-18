@@ -1,0 +1,87 @@
+// The governed file the operator passes with --governed: the tenant's Governance
+// JSON, with roster entries naming GitHub accounts by login. Each login resolves
+// to its account (`GET /users/{login}`) and then to a pseudonym through the
+// identity map, so the ledger holds only pseudonyms. A login that doesn't resolve
+// stops the run: a roster resolved in part would change the governed set silently.
+
+import { readFileSync } from 'node:fs';
+
+import { validateCollectedInput, type Governance } from '@fieldstation/core';
+
+import { userLookup, type Source } from './collection-log.ts';
+import { resultOf, type ActorFor, type GitHubResponse } from './github-mapping.ts';
+
+/** A GitHub login: letters, digits, and hyphens, up to 39, or an app's bot account (`name[bot]`). */
+const loginPattern = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?$/;
+
+/** The governed inputs used without --governed: the empty set, so facts that need them stay unknown. */
+export const noGovernedInputs: Governance = {
+  version: 'none',
+  approval: 'operator-supplied',
+  roster: [],
+  aiApps: [],
+  automationApps: [],
+  prompterSources: [],
+  authorizationRules: [],
+  sufficiencyRules: [],
+  policies: [],
+  trustRules: [],
+  ciConfig: [],
+};
+
+/** Reads a governed file, its roster still naming logins. Throws when it isn't well-formed governed inputs. */
+export function readGovernedFile(path: string): Governance {
+  const governed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+  const checked = validateCollectedInput({ change: { host: 'github.com', owner: 'o', repo: 'r', number: 1 }, tenant: { id: 't', governed }, steps: [] });
+  const problems = checked.ok ? [] : checked.problems.map((p) => p.replace(/^tenant\.governed\.?/, ''));
+  // Core's problems already cover a roster that isn't well formed; only its string actors are checked as logins.
+  const roster = (governed as { roster?: unknown } | null)?.roster;
+  for (const [i, r] of (Array.isArray(roster) ? roster : []).entries()) {
+    const actor = (r as { actor?: unknown } | null)?.actor;
+    if (typeof actor === 'string' && !loginPattern.test(actor)) problems.push(`roster[${i}].actor ${JSON.stringify(actor)} is not a GitHub login`);
+  }
+  if (problems.length > 0) throw new Error(`${path} is not a governed file:\n${problems.join('\n')}`);
+  return governed as Governance;
+}
+
+/** The request that looks up each login on the roster, by login. */
+export function rosterLookups(governed: Governance): Map<string, string> {
+  return new Map(governed.roster.map((r) => [r.actor, `GET /users/${encodeURIComponent(r.actor)}`]));
+}
+
+/**
+ * The governed inputs with each roster login replaced by its account's pseudonym, the
+ * log's record of each lookup (with the login left out), and what stops the run. A
+ * problem names a roster entry by position, never by login, since the log keeps it.
+ */
+export function resolveRoster(governed: Governance, responses: ReadonlyMap<string, GitHubResponse>, actorFor: ActorFor): { governed: Governance; sources: Source[]; problems: string[] } {
+  const sources: Source[] = [];
+  const problems: string[] = [];
+  const pseudonyms = new Map<string, string | null>();
+  for (const [login, request] of rosterLookups(governed)) {
+    const r = responses.get(request);
+    if (r === undefined) throw new Error(`no response to the lookup of roster login ${login}`);
+    const source = lookupSource(r, actorFor);
+    pseudonyms.set(login, source.actor);
+    sources.push(source);
+  }
+  const first = new Map<string, number>();
+  const roster = governed.roster.map((r, i) => {
+    const actor = pseudonyms.get(r.actor)!;
+    if (actor === null) problems.push(`roster entry ${i + 1} doesn't resolve to a GitHub account`);
+    else if (first.has(actor)) problems.push(`roster entries ${first.get(actor)! + 1} and ${i + 1} are the same GitHub account`);
+    else first.set(actor, i);
+    return { ...r, actor: actor ?? r.actor };
+  });
+  return { governed: { ...governed, roster }, sources, problems };
+}
+
+/** The log's record of one roster lookup, with the account's pseudonym when it resolves. */
+export function lookupSource(r: GitHubResponse, actorFor: ActorFor): Source {
+  const u = r.body as { id?: unknown; login?: unknown; type?: unknown } | null;
+  const ok = r.status !== null && r.status >= 200 && r.status <= 299;
+  const account = ok && typeof u === 'object' && u !== null && Number.isSafeInteger(u.id) && typeof u.login === 'string' && typeof u.type === 'string';
+  const actor = account ? actorFor({ kind: 'account', id: u.id as number, login: u.login as string, type: u.type as string }) : null;
+  // A 2xx that isn't an account was read but resolves nothing, so it's an error, like a failed lookup.
+  return { request: userLookup, result: account ? 'ok' : ok ? 'error' : resultOf(r.status), status: r.status, actor };
+}
