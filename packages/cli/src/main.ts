@@ -32,6 +32,7 @@ export const USAGE = [
   "  fst accept-risk <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --scope <text> --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst retract <owner>/<repo>#<pr> <item-id> --run-by person|agent --reason <text> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst publish <owner>/<repo>#<pr> (--run-by person --confirm | --ci) [--tenant <dir>] [--run <run-id>] [--artifact-name <name>] [--attach <file[#alt]>]... [--no-artifact] [--no-comment] [--no-status] [--json]",
+  "  fst creds <set|check|delete> <slot> [--origin <url>]... [--tenant <dir>] [--json]",
   "  fst verify <pr-or-url> [--url <url>] [--pr <ref>] [--profile <name>] [--depth <tier>] [--executor <slug>] [--agent-cmd <bin>] [--agent-arg <arg>]... [--model <name>] [--restricted] [--build-meta <name>] [--head-sha <sha>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst mcp                                           Run stdio MCP proxy for an active `fst verify` bridge",
   "  fst triage <run-id>                               Open ephemeral localhost review page for human-gated publish",
@@ -84,6 +85,16 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
       return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
     }
     return runActionCommand(parsed, runtime);
+  }
+
+  if (command === "creds") {
+    // Lazy-load OS keyring CLI only when `fst creds` is invoked (AGENTS.md DAG).
+    const { parseCredsCommand, runCredsCommand } = await import("./creds-command.ts");
+    const parsed = parseCredsCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runCredsCommand(parsed, runtime);
   }
 
   if (command === "verify") {

@@ -503,11 +503,11 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     assert.equal(existsSync(join(tenantDir, "runs", "verify-bridge-fail", "bundle.json")), true);
   });
 
-  test("AGENTS.md DAG: only verify-command.ts in packages/cli imports @fieldstation/verifier", () => {
+  test("AGENTS.md DAG: only lazy-loaded local CLI commands import @fieldstation/verifier", () => {
     const cliSrcDir = new URL("../src/", import.meta.url);
     const cliFiles = readdirSync(cliSrcDir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts"));
     const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
-    const importers = cliFiles.filter((f) => importVerifier.test(readFileSync(new URL(f, cliSrcDir), "utf8")));
-    assert.deepEqual(importers, ["verify-command.ts"]);
+    const importers = cliFiles.filter((f) => importVerifier.test(readFileSync(new URL(f, cliSrcDir), "utf8"))).sort();
+    assert.deepEqual(importers, ["creds-command.ts", "verify-command.ts"]);
   });
 });

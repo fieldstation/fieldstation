@@ -7,7 +7,7 @@
 // - Tests / ephemeral runs: `MemorySecretStore` or injectable `CommandRunner`.
 
 import { spawn } from "node:child_process";
-import { normalizeOrigin, type AccessSettings } from "./harness/access.ts";
+import { countHiddenCredentials, normalizeOrigin, type AccessSettings } from "./harness/access.ts";
 
 const SLOT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const KEYCHAIN_NOT_FOUND = 44;
@@ -307,6 +307,128 @@ export interface KeyringAccessSettings extends AccessSettings {
   readonly allowedOrigins?: readonly string[];
 }
 
+/** Non-secret metadata summary for an OS keyring credential slot. */
+export interface KeyringSlotSummary {
+  readonly slot: string;
+  readonly backend: string;
+  readonly allowedOrigins: readonly string[] | null;
+  readonly hasBasicAuth: boolean;
+  readonly headerNames: readonly string[];
+  readonly cookieCount: number;
+  readonly hiddenCredentialCount: number;
+}
+
+/** Validates untrusted `KeyringAccessSettings` before storing in OS keyring. */
+export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettings {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new SecretStoreError("Credential payload must be a JSON object");
+  }
+  const rec = raw as Record<string, unknown>;
+  const allowedKeys = new Set(["basicAuth", "headers", "cookies", "allowedOrigins"]);
+  for (const k of Object.keys(rec)) {
+    if (!allowedKeys.has(k)) {
+      throw new SecretStoreError(`Unknown credential field ${JSON.stringify(k)}`);
+    }
+  }
+
+  let basicAuth: AccessSettings["basicAuth"];
+  if (rec.basicAuth !== undefined) {
+    if (typeof rec.basicAuth !== "object" || rec.basicAuth === null || Array.isArray(rec.basicAuth)) {
+      throw new SecretStoreError("basicAuth must be an object with username and password");
+    }
+    const ba = rec.basicAuth as Record<string, unknown>;
+    if (typeof ba.username !== "string" || ba.username === "" || typeof ba.password !== "string" || ba.password === "") {
+      throw new SecretStoreError("basicAuth requires non-empty username and password strings");
+    }
+    basicAuth = { username: ba.username, password: ba.password };
+  }
+
+  let headers: Record<string, string> | undefined;
+  if (rec.headers !== undefined) {
+    if (typeof rec.headers !== "object" || rec.headers === null || Array.isArray(rec.headers)) {
+      throw new SecretStoreError("headers must be a string-to-string object");
+    }
+    headers = {};
+    for (const [k, v] of Object.entries(rec.headers as Record<string, unknown>)) {
+      if (k.trim() === "" || typeof v !== "string" || v === "") {
+        throw new SecretStoreError(`Header ${JSON.stringify(k)} must map to a non-empty string`);
+      }
+      if (/[\r\n]/.test(k) || /[\r\n]/.test(v)) {
+        throw new SecretStoreError(`Header ${JSON.stringify(k)} must not contain line breaks`);
+      }
+      headers[k] = v;
+    }
+  }
+
+  let allowedOrigins: string[] | undefined;
+  if (rec.allowedOrigins !== undefined) {
+    if (!Array.isArray(rec.allowedOrigins) || !rec.allowedOrigins.every((x) => typeof x === "string")) {
+      throw new SecretStoreError("allowedOrigins must be an array of http(s) origin URLs");
+    }
+    allowedOrigins = [];
+    for (const rawOrigin of rec.allowedOrigins) {
+      const norm = normalizeOrigin(rawOrigin);
+      if (norm === "null") {
+        throw new SecretStoreError(`Invalid allowedOrigin ${JSON.stringify(rawOrigin)}: expected http:// or https:// URL`);
+      }
+      if (!allowedOrigins.includes(norm)) allowedOrigins.push(norm);
+    }
+  }
+
+  let cookies: AccessSettings["cookies"];
+  if (rec.cookies !== undefined) {
+    if (!Array.isArray(rec.cookies)) {
+      throw new SecretStoreError("cookies must be an array");
+    }
+    const validatedCookies: NonNullable<AccessSettings["cookies"]>[number][] = [];
+    const allowedSet = allowedOrigins !== undefined && allowedOrigins.length > 0 ? new Set(allowedOrigins) : null;
+    for (const item of rec.cookies) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        throw new SecretStoreError("Each cookie entry must be an object");
+      }
+      const c = item as Record<string, unknown>;
+      if (typeof c.name !== "string" || c.name === "" || typeof c.value !== "string" || c.value === "") {
+        throw new SecretStoreError("Each cookie requires non-empty name and value strings");
+      }
+      if (typeof c.url !== "string" || normalizeOrigin(c.url) === "null") {
+        throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} requires a valid http(s) url`);
+      }
+      if (allowedSet !== null && !allowedSet.has(normalizeOrigin(c.url))) {
+        throw new SecretStoreError(
+          `Cookie ${JSON.stringify(c.name)} origin ${normalizeOrigin(c.url)} is not in allowedOrigins`,
+        );
+      }
+      if (c.sameSite !== undefined && c.sameSite !== "Strict" && c.sameSite !== "Lax" && c.sameSite !== "None") {
+        throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} has invalid sameSite`);
+      }
+      validatedCookies.push({
+        name: c.name,
+        value: c.value,
+        url: c.url,
+        ...(typeof c.httpOnly === "boolean" ? { httpOnly: c.httpOnly } : {}),
+        ...(typeof c.secure === "boolean" ? { secure: c.secure } : {}),
+        ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
+      });
+    }
+    cookies = validatedCookies;
+  }
+
+  if (
+    basicAuth === undefined &&
+    (headers === undefined || Object.keys(headers).length === 0) &&
+    (cookies === undefined || cookies.length === 0)
+  ) {
+    throw new SecretStoreError("Credential payload must include at least one of basicAuth, headers, or cookies");
+  }
+
+  return {
+    ...(basicAuth !== undefined ? { basicAuth } : {}),
+    ...(headers !== undefined ? { headers } : {}),
+    ...(cookies !== undefined ? { cookies } : {}),
+    ...(allowedOrigins !== undefined && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+  };
+}
+
 /** Saves per-profile/origin `AccessSettings` into the OS keyring under `slot:<name>`. */
 export async function saveAccessToKeyring(
   store: SecretStore,
@@ -314,12 +436,73 @@ export async function saveAccessToKeyring(
   access: KeyringAccessSettings,
 ): Promise<void> {
   const safe = validateCredentialSlotName(slot);
-  const normalizedOrigins = access.allowedOrigins?.map(normalizeOrigin).filter((o) => o !== "null");
-  const payload: KeyringAccessSettings = {
-    ...access,
-    ...(normalizedOrigins !== undefined ? { allowedOrigins: normalizedOrigins } : {}),
+  const validated = validateKeyringAccessSettings(access);
+  await store.set(`slot:${safe}`, JSON.stringify(validated));
+}
+
+/** Removes a credential slot from the OS keyring. */
+export async function deleteAccessFromKeyring(store: SecretStore, slot: string): Promise<void> {
+  const safe = validateCredentialSlotName(slot);
+  await store.delete(`slot:${safe}`);
+}
+
+/**
+ * Inspects a stored keyring slot and returns non-secret metadata only (or null if absent).
+ * Enforces `expectedOrigin` binding if provided.
+ */
+export async function inspectAccessInKeyring(
+  store: SecretStore,
+  slot: string,
+  expectedOrigin?: string,
+): Promise<KeyringSlotSummary | null> {
+  const safe = validateCredentialSlotName(slot);
+  const raw = await store.get(`slot:${safe}`);
+  if (raw === null) return null;
+  const loaded = parseKeyringSlotPayload(safe, raw, expectedOrigin);
+  return {
+    slot: safe,
+    backend: store.backend,
+    allowedOrigins: loaded.allowedOrigins,
+    hasBasicAuth: loaded.access.basicAuth !== undefined,
+    headerNames: Object.keys(loaded.access.headers ?? {}).sort(),
+    cookieCount: loaded.access.cookies?.length ?? 0,
+    hiddenCredentialCount: countHiddenCredentials(loaded.access),
   };
-  await store.set(`slot:${safe}`, JSON.stringify(payload));
+}
+
+function parseKeyringSlotPayload(
+  safeSlot: string,
+  raw: string,
+  expectedOrigin?: string,
+): { readonly access: AccessSettings; readonly allowedOrigins: readonly string[] | null } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new SecretStoreError(`Keyring slot ${safeSlot} does not hold valid JSON access settings`);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new SecretStoreError(`Keyring slot ${safeSlot} must hold a JSON object`);
+  }
+  const rec = parsed as Record<string, unknown>;
+  let allowedOrigins: readonly string[] | null = null;
+  if (rec.allowedOrigins !== undefined) {
+    if (!Array.isArray(rec.allowedOrigins) || !rec.allowedOrigins.every((x) => typeof x === "string")) {
+      throw new SecretStoreError(`Keyring slot ${safeSlot} has invalid allowedOrigins`);
+    }
+    allowedOrigins = rec.allowedOrigins.map(normalizeOrigin).filter((o) => o !== "null");
+    if (expectedOrigin !== undefined) {
+      const target = normalizeOrigin(expectedOrigin);
+      const allowed = new Set(allowedOrigins);
+      if (target === "null" || !allowed.has(target)) {
+        throw new SecretStoreError(
+          `Keyring slot ${safeSlot} is bound to ${rec.allowedOrigins.join(", ")} and cannot be used for ${target}`,
+        );
+      }
+    }
+  }
+  const { allowedOrigins: _origins, ...access } = rec;
+  return { access: access as AccessSettings, allowedOrigins };
 }
 
 /**
@@ -334,30 +517,5 @@ export async function loadAccessFromKeyring(
   const safe = validateCredentialSlotName(slot);
   const raw = await store.get(`slot:${safe}`);
   if (raw === null) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    throw new SecretStoreError(`Keyring slot ${safe} does not hold valid JSON access settings`);
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new SecretStoreError(`Keyring slot ${safe} must hold a JSON object`);
-  }
-  const rec = parsed as Record<string, unknown>;
-  if (rec.allowedOrigins !== undefined) {
-    if (!Array.isArray(rec.allowedOrigins) || !rec.allowedOrigins.every((x) => typeof x === "string")) {
-      throw new SecretStoreError(`Keyring slot ${safe} has invalid allowedOrigins`);
-    }
-    if (expectedOrigin !== undefined) {
-      const target = normalizeOrigin(expectedOrigin);
-      const allowed = new Set(rec.allowedOrigins.map(normalizeOrigin));
-      if (target === "null" || !allowed.has(target)) {
-        throw new SecretStoreError(
-          `Keyring slot ${safe} is bound to ${rec.allowedOrigins.join(", ")} and cannot be used for ${target}`,
-        );
-      }
-    }
-  }
-  const { allowedOrigins: _origins, ...access } = rec;
-  return access as AccessSettings;
+  return parseKeyringSlotPayload(safe, raw, expectedOrigin).access;
 }
