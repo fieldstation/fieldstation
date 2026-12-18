@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 
-import { parseFieldstationConfig } from "@fieldstation/github";
+import { parseFieldstationConfig, readFieldstationConfig } from "@fieldstation/github";
 
 const repoRoot = new URL("../../../", import.meta.url);
 const cliEntry = new URL("../src/main.ts", import.meta.url);
@@ -40,6 +40,13 @@ describe("v0.1 packaging, CLI bin entrypoint, and single-repo GitHub Action", ()
     assert.equal(parsed.version, "1");
     assert.equal(parsed.policies.length, 1);
     assert.equal(parsed.profiles?.staging?.origin, "https://staging.example.com");
+
+    // Validate this repository's own dogfooded .fieldstation.json too
+    const repoConfigPath = new URL(".fieldstation.json", repoRoot);
+    assert.equal(existsSync(repoConfigPath), true, ".fieldstation.json must exist at repo root");
+    const repoConfig = readFieldstationConfig(repoConfigPath.pathname);
+    assert.equal(repoConfig.version, "1");
+    assert.ok(repoConfig.policies.length >= 1);
   });
 
   test("action.yml is headless CI-only, pins pnpm version, guards fork PRs, and avoids inputs shell interpolation", () => {
