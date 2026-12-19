@@ -352,7 +352,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         assert.equal(existsSync(tgzPath), true, `packed tarball missing: ${tgzPath}`);
         tarballs.set(spec.name, tgzPath);
 
-        // Verify tarball contents: has dist/, README.md, LICENSE, and zero src/*.ts files
+        // Verify tarball contents: has dist/, README.md, LICENSE, and zero src/*.ts or Dockerfile files
         const tarList = spawnSync("tar", ["-tzf", tgzPath], { encoding: "utf8" });
         assert.equal(tarList.status, 0, tarList.stderr);
         const entries = tarList.stdout.trim().split(/\r?\n/);
@@ -360,7 +360,20 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         assert.ok(entries.some((e) => e.endsWith("/README.md")), `${spec.name} tarball must contain README.md`);
         assert.ok(entries.some((e) => e.includes("/dist/") && e.endsWith(".js")), `${spec.name} tarball must contain compiled dist/*.js`);
         assert.equal(entries.some((e) => e.includes("/src/")), false, `${spec.name} tarball must not ship raw src/`);
+        assert.equal(entries.some((e) => /Dockerfile/i.test(e)), false, `${spec.name} tarball must not ship Dockerfiles`);
       }
+
+      // Verify reference non-root Dockerfile exists in-repo and drops root
+      const dockerfilePath = new URL("docker/verifier-agent.Dockerfile", repoRoot);
+      assert.equal(existsSync(dockerfilePath), true, "docker/verifier-agent.Dockerfile must exist");
+      const dockerfile = readFileSync(dockerfilePath, "utf8");
+      const dockerfileCode = dockerfile
+        .split(/\r?\n/)
+        .filter((line) => !line.trim().startsWith("#"))
+        .join("\n");
+      assert.match(dockerfileCode, /^FROM node:24-slim/m);
+      assert.match(dockerfileCode, /^USER node$/m);
+      assert.equal(/chromium|playwright/i.test(dockerfileCode), false, "agent container must not bundle Chromium");
 
       // 2. Install ONLY the unscoped `fieldstation` wrapper directly (transitively pulling @fieldstation/* via overrides)
       const tgzSpec = (name: string) => `file:${tarballs.get(name)!}`;

@@ -4,6 +4,8 @@ import { spawn } from "node:child_process";
 import { rmSync } from "node:fs";
 
 import { ClaudeCodeAdapter } from "./claude-code.ts";
+import { CodexAdapter } from "./codex.ts";
+import { GeminiCliAdapter } from "./gemini-cli.ts";
 import { OwnAgentAdapter } from "./own-agent.ts";
 import type {
   AgentExecutionSpec,
@@ -46,7 +48,12 @@ export class ExecutorRegistry {
 }
 
 export function createDefaultExecutorRegistry(): ExecutorRegistry {
-  return new ExecutorRegistry([new ClaudeCodeAdapter(), new OwnAgentAdapter()]);
+  return new ExecutorRegistry([
+    new ClaudeCodeAdapter(),
+    new CodexAdapter(),
+    new GeminiCliAdapter(),
+    new OwnAgentAdapter(),
+  ]);
 }
 
 const MAX_CAPTURED_OUTPUT = 4 * 1024 * 1024;
