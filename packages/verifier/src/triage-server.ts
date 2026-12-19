@@ -7,7 +7,8 @@
 // Hard invariants enforced here:
 // - Never serves withheld screenshot bytes (even by direct hash request).
 // - Never auto-emits `sufficiency: "human-confirmed-in-scope"`.
-// - Never publishes to GitHub autonomously (displays human-gated `fst publish` command).
+// - Never publishes to GitHub autonomously (requires explicit human confirmation
+//   in a modal `<dialog>` + `--run-by person` + CSRF/session token, or copyable CLI).
 // - Rejects secrets, emails, and `@`-mentions in any human triage note before re-sealing.
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
@@ -57,6 +58,54 @@ export interface TriageDecisionInput {
   readonly dismissalReason: string | null;
 }
 
+export interface TriagePublishPreview {
+  readonly eligible: boolean;
+  readonly blockedReason: string | null;
+  readonly pr: string;
+  readonly targetSha: string | null;
+  readonly statusState: "success" | "failure" | "pending";
+  readonly statusSummary: string;
+  readonly attachmentCount: number;
+  readonly withheldCount: number;
+  readonly willIngest: boolean;
+  readonly ingested: boolean;
+}
+
+export interface TriagePublishRequest {
+  readonly bundle: VerificationEvidenceBundle;
+  readonly confirmed: true;
+  readonly runBy: "person";
+  readonly expectedBundleSha256: string;
+}
+
+export interface TriagePublishOutcome {
+  readonly ok: true;
+  readonly ingested: boolean;
+  readonly commitSha: string;
+  readonly commitStatus:
+    | {
+        readonly status: "published";
+        readonly context: string;
+        readonly state: "success" | "failure" | "pending";
+        readonly description: string;
+        readonly targetUrl: string | null;
+      }
+    | { readonly status: "disabled" };
+  readonly comment:
+    | { readonly status: "created" | "updated"; readonly id: string; readonly url: string }
+    | { readonly status: "disabled"; readonly url: null };
+  readonly artifact:
+    | { readonly status: "published"; readonly url: string | null }
+    | { readonly status: "skipped"; readonly reason: string; readonly url: null }
+    | { readonly status: "disabled"; readonly url: null };
+  readonly notices: readonly string[];
+}
+
+export interface TriagePublishHandler {
+  preview(bundle: VerificationEvidenceBundle): TriagePublishPreview;
+  publish(req: TriagePublishRequest): Promise<TriagePublishOutcome>;
+}
+
 export interface TriageServerOptions {
   readonly runDir: string;
   readonly bundlePath: string;
@@ -64,6 +113,8 @@ export interface TriageServerOptions {
   readonly bundleDisplayPath?: string;
   /** Optional SHA-256 of this run if already ingested in the PR ledger (`bundle-<run-id>`). */
   readonly ingestedBundleSha256?: string | null;
+  /** Optional human-gated direct publish handler for PR-bound runs. */
+  readonly publishHandler?: TriagePublishHandler;
   readonly bundle: VerificationEvidenceBundle;
   readonly replay: ReplayManifest | null;
   readonly notes?: RunNotesManifest | null;
@@ -77,6 +128,7 @@ export interface TriageResult {
   readonly bundle: VerificationEvidenceBundle;
   readonly decisionsUpdated: number;
   readonly finishedBy: "user" | "closed";
+  readonly published: TriagePublishOutcome | null;
 }
 
 export interface TriageServerHandle {
@@ -400,6 +452,23 @@ interface LightboxCaptureItem {
   readonly caption: string;
 }
 
+function redactServerError(raw: string): string {
+  const redactor = new Redactor();
+  let safe = redactor.redact(raw);
+  for (const pat of EXTRA_SECRET_PATTERNS) {
+    safe = safe.replace(new RegExp(pat.source, pat.flags.includes("g") ? pat.flags : `${pat.flags}g`), "[REDACTED]");
+  }
+  return safe;
+}
+
+class TriagePublishHttpError extends Error {
+  readonly statusCode: number;
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+  }
+}
+
 function renderTriageHtml(
   bundle: VerificationEvidenceBundle,
   replay: ReplayManifest | null,
@@ -407,6 +476,8 @@ function renderTriageHtml(
   notesWarning: string | null | undefined,
   bundleDisplayPath: string,
   ingestedBundleSha256: string | null | undefined,
+  publishPreview: TriagePublishPreview | null,
+  lastPublished: TriagePublishOutcome | null,
   allowedCaptureHashes: ReadonlySet<string>,
   token: string,
   nonce: string,
@@ -969,6 +1040,49 @@ function renderTriageHtml(
       padding: 16px;
       background: var(--surface);
     }
+    .publish-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px 12px;
+      margin-bottom: 12px;
+    }
+    .publish-blocked {
+      margin: 0 0 12px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--warn);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    .publish-error {
+      margin: 0 0 12px;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--danger);
+      background: var(--bg);
+      color: var(--danger);
+      font-size: 0.88rem;
+      font-weight: 500;
+    }
+    .publish-result {
+      margin: 0 0 14px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--ok);
+      background: var(--bg);
+      font-size: 0.88rem;
+    }
+    .publish-result h3 { margin: 0 0 8px; font-size: 0.94rem; color: var(--ok); }
+    .publish-result ul { margin: 0; padding-left: 18px; }
+    .publish-result li { margin-bottom: 4px; }
+    .publish-result a { color: var(--accent); font-weight: 500; }
+    .handoff-divider {
+      border: 0;
+      border-top: 1px solid var(--border);
+      margin: 14px 0 12px;
+    }
     .handoff-note { margin: 0 0 10px; font-size: 0.9rem; color: var(--muted); }
     .cmd-row {
       display: flex;
@@ -985,6 +1099,10 @@ function renderTriageHtml(
       overflow-x: auto;
       font-size: 0.85rem;
       line-height: 1.45;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
     }
 
     details.audit-details {
@@ -1017,6 +1135,15 @@ function renderTriageHtml(
     .audit-body code { overflow-wrap: anywhere; }
     .audit-body ul { margin: 4px 0 0; padding-left: 18px; }
 
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog::backdrop {
+      background-color: rgba(0, 0, 0, 0.72);
+      backdrop-filter: blur(2px);
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
     dialog.lightbox {
       width: min(94vw, 1180px);
       max-height: 92vh;
@@ -1027,14 +1154,59 @@ function renderTriageHtml(
       color: var(--text);
       overflow: hidden;
     }
-    dialog.lightbox:modal {
-      overscroll-behavior: contain;
+    dialog.confirm-dialog {
+      width: min(92vw, 540px);
+      max-height: 90vh;
+      padding: 0;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg);
+      color: var(--text);
+      overflow: auto;
     }
-    dialog.lightbox::backdrop {
-      background-color: rgba(0, 0, 0, 0.75);
-      backdrop-filter: blur(2px);
-      overflow: hidden;
-      overscroll-behavior: contain;
+    .confirm-body {
+      padding: 20px;
+    }
+    .confirm-body h1 {
+      margin: 0 0 8px;
+      font-size: 1.15rem;
+      font-weight: 700;
+    }
+    .confirm-lead {
+      margin: 0 0 14px;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    .confirm-summary {
+      margin: 0 0 14px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 8px 14px;
+      font-size: 0.88rem;
+    }
+    .confirm-summary dt {
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .confirm-summary dd {
+      margin: 0;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .confirm-guardrail {
+      margin: 0 0 16px;
+      font-size: 0.83rem;
+      color: var(--muted);
+    }
+    .confirm-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 10px;
     }
     .lightbox-bar {
       display: flex;
@@ -1126,6 +1298,18 @@ function renderTriageHtml(
       ? `<section class="section">
           <h2>Post to GitHub (human-gated)</h2>
           <div class="handoff-box">
+            ${
+              publishPreview !== null
+                ? `<div class="publish-row">
+                    <button id="publish-open-btn" class="primary" type="button"${publishPreview.eligible ? "" : ' disabled aria-describedby="publish-blocked-reason"'}>Post to GitHub…</button>
+                    <span id="publish-inline-status" class="muted" role="status" aria-live="polite"></span>
+                  </div>
+                  <p id="publish-blocked-reason" class="publish-blocked" role="status"${publishPreview.eligible || publishPreview.blockedReason === null ? " hidden" : ""}>${escapeHtml(publishPreview.blockedReason ?? "")}</p>
+                  <p id="publish-error" class="publish-error" role="alert" hidden></p>
+                  <div id="publish-result" class="publish-result" role="status" aria-live="polite"${lastPublished === null ? " hidden" : ""}></div>
+                  <hr class="handoff-divider">`
+                : ""
+            }
             <p id="handoff-note" class="handoff-note">${
               handoff.ingested
                 ? "Fieldstation never posts automatically. Copy and run this command when you're ready:"
@@ -1161,6 +1345,43 @@ function renderTriageHtml(
     </div>
   </details>
 
+  ${
+    publishPreview !== null
+      ? `<dialog id="publish-dialog" class="confirm-dialog" aria-labelledby="publish-dialog-title">
+          <div class="confirm-body">
+            <h1 id="publish-dialog-title">Post verification to GitHub?</h1>
+            <p class="confirm-lead">Nothing is sent until you confirm below. Review what will be published:</p>
+            <dl class="confirm-summary">
+              <dt>Pull request</dt>
+              <dd><code id="pub-dlg-pr">${escapeHtml(publishPreview.pr)}</code></dd>
+              <dt>Target commit</dt>
+              <dd><code id="pub-dlg-sha">${escapeHtml(publishPreview.targetSha ?? "unknown")}</code></dd>
+              <dt>Commit status</dt>
+              <dd><span id="pub-dlg-status-pill" class="pill ${publishPreview.statusState === "success" ? "ok" : publishPreview.statusState === "failure" ? "danger" : "warn"}">${escapeHtml(publishPreview.statusState)}</span> <span id="pub-dlg-status-summary">${escapeHtml(publishPreview.statusSummary)}</span></dd>
+              <dt>Attachments</dt>
+              <dd id="pub-dlg-attachments">${escapeHtml(
+                publishPreview.withheldCount > 0
+                  ? `${publishPreview.attachmentCount} screenshot${publishPreview.attachmentCount === 1 ? "" : "s"} (${publishPreview.withheldCount} withheld & notes.json excluded)`
+                  : `${publishPreview.attachmentCount} screenshot${publishPreview.attachmentCount === 1 ? "" : "s"} (notes.json excluded)`,
+              )}</dd>
+              <dt>Local ledger</dt>
+              <dd id="pub-dlg-ledger">${escapeHtml(
+                publishPreview.willIngest
+                  ? "Will record this run in the local PR ledger first, then publish"
+                  : "Already recorded in the local PR ledger",
+              )}</dd>
+            </dl>
+            <p class="confirm-guardrail">Published locally as <code>claimed</code> verification by a human operator. Never marks human sign-off automatically, and never uploads withheld screenshots or <code>notes.json</code>.</p>
+            <p id="pub-dlg-error" class="publish-error" role="alert" hidden></p>
+            <div class="confirm-actions">
+              <button id="pub-dlg-cancel" type="button" autofocus>Cancel</button>
+              <button id="pub-dlg-confirm" class="primary" type="button">Confirm &amp; post to GitHub</button>
+            </div>
+          </div>
+        </dialog>`
+      : ""
+  }
+
   <dialog id="lightbox" class="lightbox" closedby="any" aria-labelledby="lightbox-caption">
     <div class="lightbox-bar">
       <div class="lightbox-meta">
@@ -1183,6 +1404,9 @@ function renderTriageHtml(
   <script nonce="${nonce}">
     const TOKEN = ${safeJsonScript(token)};
     const CAPTURES = ${safeJsonScript(lightboxCaptures)};
+    let currentBundleSha = ${safeJsonScript(bundle.integrity.bundle_sha256)};
+    let currentPublishPreview = ${safeJsonScript(publishPreview)};
+    let currentPublished = ${safeJsonScript(lastPublished)};
     const statusEl = document.getElementById("status");
     const dirtyPill = document.getElementById("dirty-pill");
     const saveBtn = document.getElementById("save-btn");
@@ -1195,6 +1419,21 @@ function renderTriageHtml(
     const verdictDetailEl = document.getElementById("verdict-detail");
     const auditClaimEl = document.getElementById("audit-claim");
     const auditBundleShaEl = document.getElementById("audit-bundle-sha");
+    const publishOpenBtn = document.getElementById("publish-open-btn");
+    const publishInlineStatusEl = document.getElementById("publish-inline-status");
+    const publishBlockedEl = document.getElementById("publish-blocked-reason");
+    const publishErrorEl = document.getElementById("publish-error");
+    const publishResultEl = document.getElementById("publish-result");
+    const publishDialog = document.getElementById("publish-dialog");
+    const pubDlgPrEl = document.getElementById("pub-dlg-pr");
+    const pubDlgShaEl = document.getElementById("pub-dlg-sha");
+    const pubDlgStatusPillEl = document.getElementById("pub-dlg-status-pill");
+    const pubDlgStatusSummaryEl = document.getElementById("pub-dlg-status-summary");
+    const pubDlgAttachmentsEl = document.getElementById("pub-dlg-attachments");
+    const pubDlgLedgerEl = document.getElementById("pub-dlg-ledger");
+    const pubDlgErrorEl = document.getElementById("pub-dlg-error");
+    const pubDlgCancelBtn = document.getElementById("pub-dlg-cancel");
+    const pubDlgConfirmBtn = document.getElementById("pub-dlg-confirm");
 
     const cards = Array.from(document.querySelectorAll(".finding"));
     let finishWarnedDirty = false;
@@ -1300,7 +1539,13 @@ function renderTriageHtml(
             verdictDetailEl.textContent = data.verdict.detail;
           }
           if (data.claim && auditClaimEl) auditClaimEl.textContent = data.claim;
-          if (data.bundleSha256 && auditBundleShaEl) auditBundleShaEl.textContent = data.bundleSha256;
+          if (data.bundleSha256) {
+            currentBundleSha = data.bundleSha256;
+            if (auditBundleShaEl) auditBundleShaEl.textContent = data.bundleSha256;
+          }
+          if (data.publishPreview) {
+            applyPublishPreview(data.publishPreview);
+          }
           statusEl.textContent =
             data.updatedCount === 0
               ? "No changes to save."
@@ -1330,6 +1575,249 @@ function renderTriageHtml(
           statusEl.textContent = "Closed.";
         }
       });
+    }
+
+    // Human-gated one-click Post to GitHub via native <dialog> confirmation
+    function isSafeHttpUrl(raw) {
+      return typeof raw === "string" && /^https?:\/\//.test(raw);
+    }
+
+    function appendLinkOrText(parent, label, url) {
+      if (isSafeHttpUrl(url)) {
+        const a = document.createElement("a");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = label;
+        parent.appendChild(a);
+      } else {
+        parent.appendChild(document.createTextNode(label));
+      }
+    }
+
+    function renderPublishResult(outcome) {
+      if (!publishResultEl) return;
+      if (!outcome) {
+        publishResultEl.hidden = true;
+        publishResultEl.textContent = "";
+        return;
+      }
+      publishResultEl.textContent = "";
+      const heading = document.createElement("h3");
+      heading.textContent =
+        "Published to GitHub on " +
+        String(outcome.commitSha || "").slice(0, 7) +
+        (outcome.ingested ? " (recorded in local PR ledger)" : "");
+      publishResultEl.appendChild(heading);
+
+      const list = document.createElement("ul");
+
+      const statusLi = document.createElement("li");
+      const statusStrong = document.createElement("strong");
+      statusStrong.textContent = "Commit status: ";
+      statusLi.appendChild(statusStrong);
+      if (outcome.commitStatus && outcome.commitStatus.status === "published") {
+        statusLi.appendChild(
+          document.createTextNode(
+            outcome.commitStatus.context +
+              " = " +
+              outcome.commitStatus.state +
+              " (" +
+              outcome.commitStatus.description +
+              ")",
+          ),
+        );
+      } else {
+        statusLi.appendChild(document.createTextNode("disabled"));
+      }
+      list.appendChild(statusLi);
+
+      const commentLi = document.createElement("li");
+      const commentStrong = document.createElement("strong");
+      commentStrong.textContent = "PR comment: ";
+      commentLi.appendChild(commentStrong);
+      if (outcome.comment && outcome.comment.status !== "disabled") {
+        commentLi.appendChild(document.createTextNode(outcome.comment.status + " — "));
+        appendLinkOrText(commentLi, outcome.comment.url, outcome.comment.url);
+      } else {
+        commentLi.appendChild(document.createTextNode("disabled"));
+      }
+      list.appendChild(commentLi);
+
+      const artLi = document.createElement("li");
+      const artStrong = document.createElement("strong");
+      artStrong.textContent = "PR Artifact: ";
+      artLi.appendChild(artStrong);
+      if (outcome.artifact && outcome.artifact.status === "published") {
+        if (outcome.artifact.url) {
+          artLi.appendChild(document.createTextNode("published — "));
+          appendLinkOrText(artLi, outcome.artifact.url, outcome.artifact.url);
+        } else {
+          artLi.appendChild(document.createTextNode("published"));
+        }
+      } else if (outcome.artifact && outcome.artifact.status === "skipped") {
+        artLi.appendChild(document.createTextNode("skipped (" + outcome.artifact.reason + ")"));
+      } else {
+        artLi.appendChild(document.createTextNode("disabled"));
+      }
+      list.appendChild(artLi);
+
+      if (Array.isArray(outcome.notices)) {
+        for (const notice of outcome.notices) {
+          const nLi = document.createElement("li");
+          nLi.textContent = "Notice: " + String(notice);
+          list.appendChild(nLi);
+        }
+      }
+
+      publishResultEl.appendChild(list);
+      publishResultEl.hidden = false;
+    }
+
+    function applyPublishPreview(preview) {
+      currentPublishPreview = preview;
+      if (!preview) return;
+      if (publishOpenBtn) {
+        publishOpenBtn.disabled = !preview.eligible;
+        if (preview.eligible) {
+          publishOpenBtn.removeAttribute("aria-describedby");
+        } else {
+          publishOpenBtn.setAttribute("aria-describedby", "publish-blocked-reason");
+        }
+      }
+      if (publishBlockedEl) {
+        publishBlockedEl.textContent = preview.blockedReason || "";
+        publishBlockedEl.hidden = preview.eligible || !preview.blockedReason;
+      }
+      if (pubDlgPrEl) pubDlgPrEl.textContent = preview.pr;
+      if (pubDlgShaEl) pubDlgShaEl.textContent = preview.targetSha || "unknown";
+      if (pubDlgStatusPillEl) {
+        const tone =
+          preview.statusState === "success" ? "ok" : preview.statusState === "failure" ? "danger" : "warn";
+        pubDlgStatusPillEl.className = "pill " + tone;
+        pubDlgStatusPillEl.textContent = preview.statusState;
+      }
+      if (pubDlgStatusSummaryEl) pubDlgStatusSummaryEl.textContent = preview.statusSummary;
+      if (pubDlgAttachmentsEl) {
+        const countWord = preview.attachmentCount + " screenshot" + (preview.attachmentCount === 1 ? "" : "s");
+        pubDlgAttachmentsEl.textContent =
+          preview.withheldCount > 0
+            ? countWord + " (" + preview.withheldCount + " withheld & notes.json excluded)"
+            : countWord + " (notes.json excluded)";
+      }
+      if (pubDlgLedgerEl) {
+        pubDlgLedgerEl.textContent = preview.willIngest
+          ? "Will record this run in the local PR ledger first, then publish"
+          : "Already recorded in the local PR ledger";
+      }
+    }
+
+    if (currentPublished) {
+      renderPublishResult(currentPublished);
+    }
+
+    if (publishOpenBtn && publishDialog) {
+      let publishInFlight = false;
+
+      publishDialog.addEventListener("cancel", (event) => {
+        if (publishInFlight) event.preventDefault();
+      });
+
+      publishDialog.addEventListener("close", () => {
+        publishDialog.returnValue = "";
+      });
+
+      publishOpenBtn.addEventListener("click", () => {
+        if (publishErrorEl) {
+          publishErrorEl.textContent = "";
+          publishErrorEl.hidden = true;
+        }
+        if (updateDirtyState()) {
+          if (publishInlineStatusEl) {
+            publishInlineStatusEl.textContent =
+              "Save your decision changes first before posting to GitHub.";
+          }
+          return;
+        }
+        if (publishInlineStatusEl) publishInlineStatusEl.textContent = "";
+        if (pubDlgErrorEl) {
+          pubDlgErrorEl.textContent = "";
+          pubDlgErrorEl.hidden = true;
+        }
+        if (currentPublishPreview) applyPublishPreview(currentPublishPreview);
+        if (!publishDialog.open) publishDialog.showModal();
+      });
+
+      if (pubDlgCancelBtn) {
+        pubDlgCancelBtn.addEventListener("click", () => {
+          if (!publishInFlight) publishDialog.close("cancel");
+        });
+      }
+
+      if (pubDlgConfirmBtn) {
+        pubDlgConfirmBtn.addEventListener("click", async () => {
+          if (publishInFlight) return;
+          publishInFlight = true;
+          pubDlgConfirmBtn.disabled = true;
+          if (pubDlgCancelBtn) pubDlgCancelBtn.disabled = true;
+          pubDlgConfirmBtn.textContent = "Posting to GitHub…";
+          if (pubDlgErrorEl) {
+            pubDlgErrorEl.textContent = "";
+            pubDlgErrorEl.hidden = true;
+          }
+          if (publishErrorEl) {
+            publishErrorEl.textContent = "";
+            publishErrorEl.hidden = true;
+          }
+          try {
+            const res = await fetch("/api/publish", {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-fieldstation-token": TOKEN },
+              body: JSON.stringify({
+                confirmed: true,
+                runBy: "person",
+                bundleSha256: currentBundleSha,
+              }),
+            });
+            const data = await res.json();
+            if (!res.ok) {
+              const msg = data.error || res.statusText || "Failed to publish to GitHub";
+              if (pubDlgErrorEl) {
+                pubDlgErrorEl.textContent = msg;
+                pubDlgErrorEl.hidden = false;
+              }
+              if (publishErrorEl) {
+                publishErrorEl.textContent = "Could not post to GitHub: " + msg;
+                publishErrorEl.hidden = false;
+              }
+              if (data.publishPreview) applyPublishPreview(data.publishPreview);
+              return;
+            }
+            currentPublished = data.published || null;
+            renderPublishResult(currentPublished);
+            if (data.publishPreview) applyPublishPreview(data.publishPreview);
+            if (data.handoffCmd && handoffCmdEl) handoffCmdEl.textContent = data.handoffCmd;
+            if (handoffNoteEl && typeof data.ingested === "boolean") {
+              handoffNoteEl.textContent = data.ingested
+                ? "Fieldstation never posts automatically. Copy and run this command when you're ready:"
+                : "Fieldstation never posts automatically. Copy and run this command to record this run and publish to the PR:";
+            }
+            if (publishInlineStatusEl) publishInlineStatusEl.textContent = "Posted to GitHub.";
+            publishDialog.close("confirm");
+          } catch (err) {
+            const msg = "Request failed: " + String(err);
+            if (pubDlgErrorEl) {
+              pubDlgErrorEl.textContent = msg;
+              pubDlgErrorEl.hidden = false;
+            }
+          } finally {
+            publishInFlight = false;
+            pubDlgConfirmBtn.disabled = false;
+            if (pubDlgCancelBtn) pubDlgCancelBtn.disabled = false;
+            pubDlgConfirmBtn.textContent = "Confirm & post to GitHub";
+          }
+        });
+      }
     }
 
     // One-click copy for human-gated publish command
@@ -1494,6 +1982,8 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
   }
 
   let currentBundle = options.bundle;
+  let currentIngestedBundleSha256 = options.ingestedBundleSha256 ?? null;
+  let lastPublished: TriagePublishOutcome | null = null;
   let decisionsUpdated = 0;
   let mutationChain: Promise<void> = Promise.resolve();
   let expectedHost = "";
@@ -1503,6 +1993,30 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
   const done = new Promise<TriageResult>((resolve) => {
     resolveDone = resolve;
   });
+
+  const safePublishPreview = (): TriagePublishPreview | null => {
+    if (options.publishHandler === undefined || currentBundle.change.host === "local") {
+      return null;
+    }
+    try {
+      return options.publishHandler.preview(currentBundle);
+    } catch (e) {
+      const msg = redactServerError(e instanceof Error ? e.message : String(e));
+      const prRef = `${currentBundle.change.repo}#${currentBundle.change.pr}`;
+      return {
+        eligible: false,
+        blockedReason: msg,
+        pr: prRef,
+        targetSha: currentBundle.change.head_sha,
+        statusState: "pending",
+        statusSummary: "Unavailable",
+        attachmentCount: captureMap.size,
+        withheldCount: withheldHashes.size,
+        willIngest: currentIngestedBundleSha256 !== currentBundle.integrity.bundle_sha256,
+        ingested: currentIngestedBundleSha256 === currentBundle.integrity.bundle_sha256,
+      };
+    }
+  };
 
   const server: Server = createServer((req, res) => {
     const nonce = randomBytes(16).toString("hex");
@@ -1537,7 +2051,9 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
           options.notes,
           options.notesWarning,
           options.bundleDisplayPath ?? options.bundlePath,
-          options.ingestedBundleSha256,
+          currentIngestedBundleSha256,
+          safePublishPreview(),
+          lastPublished,
           new Set(captureMap.keys()),
           token,
           nonce,
@@ -1641,7 +2157,7 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
             const nextHandoff = computeHandoffCommand(
               currentBundle,
               options.bundleDisplayPath ?? options.bundlePath,
-              options.ingestedBundleSha256,
+              currentIngestedBundleSha256,
             );
             const nextGrade = gradeEvidenceBundle(currentBundle, currentBundle.change.head_sha);
             res.writeHead(200, { "content-type": "application/json" }).end(
@@ -1653,16 +2169,89 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
                 ingested: nextHandoff?.ingested ?? false,
                 verdict: humanVerdict(currentBundle),
                 claim: nextGrade.claim,
+                publishPreview: safePublishPreview(),
               }),
             );
           }
         };
         mutationChain = mutationChain.then(runMutation).catch((e) => {
           if (!res.destroyed && !res.writableEnded) {
-            const msg = e instanceof Error ? e.message : String(e);
+            const msg = redactServerError(e instanceof Error ? e.message : String(e));
             const findingId = e instanceof TriageDecisionValidationError ? e.findingId : undefined;
             res.writeHead(400, { "content-type": "application/json" }).end(
               JSON.stringify({ error: msg, ...(findingId !== undefined ? { findingId } : {}) }),
+            );
+          }
+        });
+        return;
+      }
+
+      if (pathname === "/api/publish") {
+        const runPublish = async () => {
+          if (options.publishHandler === undefined || currentBundle.change.host === "local") {
+            throw new TriagePublishHttpError(400, "Direct GitHub publishing is unavailable for this run.");
+          }
+          const body = await readJsonBody(req);
+          if (typeof body !== "object" || body === null || Array.isArray(body)) {
+            throw new TriagePublishHttpError(400, "Expected JSON object body for publish confirmation.");
+          }
+          const o = body as Record<string, unknown>;
+          if (o.runBy !== "person") {
+            throw new TriagePublishHttpError(
+              400,
+              "Publishing to GitHub is strictly human-gated: runBy must be \"person\".",
+            );
+          }
+          if (o.confirmed !== true) {
+            throw new TriagePublishHttpError(
+              400,
+              "Explicit human confirmation (confirmed: true) is required before publishing to GitHub.",
+            );
+          }
+          if (typeof o.bundleSha256 !== "string" || o.bundleSha256 !== currentBundle.integrity.bundle_sha256) {
+            throw new TriagePublishHttpError(
+              409,
+              "This run changed since the confirmation dialog opened. Refresh and confirm again before posting.",
+            );
+          }
+          const preview = options.publishHandler.preview(currentBundle);
+          if (!preview.eligible) {
+            throw new TriagePublishHttpError(
+              400,
+              preview.blockedReason ?? "This run is not eligible to publish to GitHub.",
+            );
+          }
+          const outcome = await options.publishHandler.publish({
+            bundle: currentBundle,
+            confirmed: true,
+            runBy: "person",
+            expectedBundleSha256: currentBundle.integrity.bundle_sha256,
+          });
+          lastPublished = outcome;
+          currentIngestedBundleSha256 = currentBundle.integrity.bundle_sha256;
+          if (!res.destroyed && !res.writableEnded) {
+            const nextHandoff = computeHandoffCommand(
+              currentBundle,
+              options.bundleDisplayPath ?? options.bundlePath,
+              currentIngestedBundleSha256,
+            );
+            res.writeHead(200, { "content-type": "application/json" }).end(
+              JSON.stringify({
+                ok: true,
+                published: outcome,
+                handoffCmd: nextHandoff?.cmd ?? null,
+                ingested: nextHandoff?.ingested ?? true,
+                publishPreview: safePublishPreview(),
+              }),
+            );
+          }
+        };
+        mutationChain = mutationChain.then(runPublish).catch((e) => {
+          if (!res.destroyed && !res.writableEnded) {
+            const status = e instanceof TriagePublishHttpError ? e.statusCode : 400;
+            const msg = redactServerError(e instanceof Error ? e.message : String(e));
+            res.writeHead(status, { "content-type": "application/json" }).end(
+              JSON.stringify({ error: msg, publishPreview: safePublishPreview() }),
             );
           }
         });
@@ -1696,6 +2285,7 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
         bundle: currentBundle,
         decisionsUpdated,
         finishedBy,
+        published: lastPublished,
       });
     }
     return done;

@@ -111,9 +111,10 @@ pnpm fst verify owner/repo#42 \
   --credential-slot staging-qa \
   --restricted
 
-# 3. Visually review non-withheld screenshots & record finding decisions locally
-#    (ephemeral 127.0.0.1 node:http page — zero Electron, auto-exits on Finish;
-#     triage before ingesting so the final re-sealed bundle digest is recorded)
+# 3. Visually review non-withheld screenshots, record finding decisions, and optionally
+#    confirm one-click human-gated "Post to GitHub" locally (ephemeral 127.0.0.1 node:http
+#    page — zero Electron, auto-exits on Finish; triage before ingesting so the final
+#    re-sealed bundle digest is recorded)
 pnpm fst triage <run-id>
 
 # 4. Ingest the triaged local run into the PR ledger (or pass --ingest on verify/retest when skipping triage)
@@ -211,7 +212,7 @@ Brief, collection, verification, and retest commands support three output tiers 
 | `fst creds <set\|check\|delete> <slot>` | Local only | default, `--json` | Manage origin-bound credentials in OS Keychain / `libsecret` |
 | `fst verify <pr-or-url>` | Local only | default, `--json`, `--full` | Run credential-blind browser verification over raw CDP + MCP |
 | `fst retest <run-id>` | Local only | default, `--json`, `--full` | Replay recorded steps at 0 LLM tokens with same-build / unserved-head demotion |
-| `fst triage <run-id>` | Local only | default, `--json` | Open ephemeral `localhost` review UI for screenshots & finding decisions |
+| `fst triage <run-id>` | Local only | default, `--json` | Open ephemeral `localhost` review UI for screenshots, finding decisions, and confirmation-gated GitHub publishing |
 | `fst mcp` | Local only | stdio JSON-RPC | Stdio MCP proxy launched by agent subprocesses for an active `fst verify` bridge |
 
 ---

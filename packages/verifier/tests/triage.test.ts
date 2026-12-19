@@ -453,4 +453,258 @@ describe("ephemeral localhost human triage server (triage-server.ts)", () => {
       await tamperedHandle.close();
     }
   });
+
+  test("gates POST /api/publish behind CSRF/token, explicit human confirmation, bundle SHA match, and redacts errors", async () => {
+    const runDir = join(dir, "run-triage-publish-unit");
+    mkdirSync(join(runDir, "captures"), { recursive: true });
+    const cleanBytes = "unit-clean-png";
+    const cleanHash = sha256(cleanBytes);
+    const cleanPath = join(runDir, "captures", "01-clean.png");
+    writeFileSync(cleanPath, cleanBytes);
+
+    const bundle = sealEvidenceBundle(
+      {
+        schema: EVIDENCE_BUNDLE_SCHEMA,
+        exported_at: "2026-12-18T10:00:00Z",
+        change: {
+          host: "github.com",
+          repo: "acme/shop",
+          pr: 20,
+          head_sha: HEAD_SHA,
+          checked_sha: HEAD_SHA,
+          build_state: "known",
+          pr_head_served: true,
+        },
+        run: {
+          id: "run-triage-publish-unit",
+          kind: "review",
+          follows: null,
+          started_at: "2026-12-18T09:58:00Z",
+          ended_at: "2026-12-18T10:00:00Z",
+          end: "completed",
+          change_verified: true,
+        },
+        execution: {
+          executor_kind: "claude-code",
+          model: "claude-sonnet-4-6",
+          confinement: "agent-settings",
+          guarantees: {
+            confined: false,
+            fenced: true,
+            captures_by_fieldstation: 1,
+            passwords_hidden_count: 0,
+            own_agent: false,
+          },
+          initiated_by: { actor_id: "act-123456789abc", github_login_hash: null, is_pr_author: null },
+        },
+        risk_and_scope: { depth: "standard", tier: "standard", matched_areas: [], skipped_reason: null },
+        checks: [
+          {
+            id: "chk-1",
+            text_hash: sha256("Flow works"),
+            source: "ticket",
+            outcome: "passed",
+            basis: "seen",
+            evidence_hashes: [cleanHash],
+          },
+        ],
+        limits: [],
+        findings: [],
+        human_post: null,
+      },
+      sha256,
+      true,
+    );
+    const bundlePath = join(runDir, "bundle.json");
+    writeFileSync(bundlePath, JSON.stringify(bundle, null, 2));
+
+    let eligible = true;
+    let shouldFailWithSecret = false;
+    let publishCalls = 0;
+    const handle = await startTriageServer({
+      runDir,
+      bundlePath,
+      bundle,
+      replay: null,
+      captures: [{ sha256: cleanHash, filePath: cleanPath, mediaType: "image/png" }],
+      actorId: "act-reviewer01",
+      publishHandler: {
+        preview: (b) => ({
+          eligible,
+          blockedReason: eligible ? null : "Run is stale.",
+          pr: `${b.change.repo}#${b.change.pr}`,
+          targetSha: b.change.head_sha,
+          statusState: "pending",
+          statusSummary: "Needs attention · no standing approval",
+          attachmentCount: 1,
+          withheldCount: 1,
+          willIngest: publishCalls === 0,
+          ingested: publishCalls > 0,
+        }),
+        publish: async (req) => {
+          publishCalls++;
+          assert.equal(req.confirmed, true);
+          assert.equal(req.runBy, "person");
+          assert.equal(req.expectedBundleSha256, bundle.integrity.bundle_sha256);
+          if (shouldFailWithSecret) {
+            throw new Error("GitHub rejected token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456 on request");
+          }
+          return {
+            ok: true,
+            ingested: true,
+            commitSha: HEAD_SHA,
+            commitStatus: {
+              status: "published",
+              context: "Fieldstation",
+              state: "pending",
+              description: "Needs attention on aaaaaaa",
+              targetUrl: "https://github.com/acme/shop/pull/20#issuecomment-501",
+            },
+            comment: {
+              status: "created",
+              id: "501",
+              url: "https://github.com/acme/shop/pull/20#issuecomment-501",
+            },
+            artifact: {
+              status: "skipped",
+              reason: "gh-pr-artifact extension not installed",
+              url: null,
+            },
+            notices: ["gh-pr-artifact extension not installed"],
+          };
+        },
+      },
+    });
+
+    try {
+      // HTML renders accessible confirmation <dialog> without role="dialog"/aria-modal, autofocus on Cancel, and valid JS
+      const html = await (await fetch(handle.url)).text();
+      assert.match(html, /id="publish-open-btn"/);
+      assert.match(html, /<dialog id="publish-dialog" class="confirm-dialog" aria-labelledby="publish-dialog-title">/);
+      assert.match(html, /<h1 id="publish-dialog-title">Post verification to GitHub\?<\/h1>/);
+      assert.match(html, /<button id="pub-dlg-cancel" type="button" autofocus>Cancel<\/button>/);
+      assert.equal(html.includes('role="dialog"'), false);
+      assert.equal(html.includes("aria-modal"), false);
+      const scriptMatch = /<script nonce="[0-9a-f]+">([\s\S]*?)<\/script>/.exec(html);
+      assert.ok(scriptMatch !== null);
+      assert.doesNotThrow(() => new Function(scriptMatch[1]!));
+      const visibleHtml = html
+        .replace(/<details[\s\S]*?<\/details>/g, "")
+        .replace(/<script[\s\S]*?<\/script>/g, "")
+        .replace(/<style[\s\S]*?<\/style>/g, "");
+      assert.equal(visibleHtml.includes("Claim:"), false);
+      assert.equal(visibleHtml.includes("Provenance:"), false);
+      assert.equal(visibleHtml.includes("Sufficiency:"), false);
+
+      // 1. CSRF & token gating on /api/publish
+      const unauth = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(unauth.status, 401);
+
+      const badOrigin = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fieldstation-token": handle.token,
+          origin: "https://evil.example",
+        },
+        body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(badOrigin.status, 403);
+
+      const crossSite = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-fieldstation-token": handle.token,
+          "sec-fetch-site": "cross-site",
+        },
+        body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(crossSite.status, 403);
+
+      // 2. Confirmation, runBy, and bundleSha256 enforcement
+      const noConfirm = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({ confirmed: false, runBy: "person", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(noConfirm.status, 400);
+
+      const agentRunBy = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({ confirmed: true, runBy: "agent", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(agentRunBy.status, 400);
+
+      const wrongSha = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: "0".repeat(64) }),
+      });
+      assert.equal(wrongSha.status, 409);
+      assert.equal(publishCalls, 0);
+
+      // 3. Refuses when preview reports ineligible
+      eligible = false;
+      const blocked = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(blocked.status, 400);
+      assert.equal(publishCalls, 0);
+      eligible = true;
+
+      // 4. Redacts any secret leaked in handler error messages
+      shouldFailWithSecret = true;
+      const errRes = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(errRes.status, 400);
+      const errJson = (await errRes.json()) as { error: string };
+      assert.equal(errJson.error.includes("ghp_"), false, "secret token must be redacted from error response");
+      assert.match(errJson.error, /\[REDACTED\]/);
+      shouldFailWithSecret = false;
+
+      // 5. Confirmed human publish succeeds and records result in handle.done
+      const okRes = await fetch(`${handle.origin}/api/publish`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: bundle.integrity.bundle_sha256 }),
+      });
+      assert.equal(okRes.status, 200);
+      const okJson = (await okRes.json()) as {
+        ok: boolean;
+        ingested: boolean;
+        handoffCmd: string;
+        published: { comment: { url: string }; artifact: { status: string } };
+      };
+      assert.equal(okJson.ok, true);
+      assert.equal(okJson.ingested, true);
+      assert.equal(okJson.published.comment.url, "https://github.com/acme/shop/pull/20#issuecomment-501");
+      assert.equal(okJson.published.artifact.status, "skipped");
+      assert.equal(
+        okJson.handoffCmd,
+        "fst publish acme/shop#20 --run-by person --confirm --run run-triage-publish-unit",
+      );
+
+      await fetch(`${handle.origin}/api/finish`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+        body: "{}",
+      });
+      const result = await handle.done;
+      assert.equal(result.published?.commitSha, HEAD_SHA);
+      assert.equal(result.published?.comment.url, "https://github.com/acme/shop/pull/20#issuecomment-501");
+    } finally {
+      await handle.close();
+    }
+  });
 });
