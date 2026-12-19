@@ -11,17 +11,32 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import { gradeEvidenceBundle } from "@fieldstation/core";
-import { ledgerFile, openTenant, readLedgerFile, readLocalRun, utcNow } from "@fieldstation/github";
+import {
+  assertBundleMatchesChange,
+  bundleMatchesPublishHead,
+  computeCommitStatus,
+  ledgerFile,
+  openTenant,
+  parsePrRef,
+  readLedgerFile,
+  readLocalRun,
+  resolveGitHubToken,
+  utcNow,
+  type PublishBriefResult,
+} from "@fieldstation/github";
 import {
   readOptionalRunNotes,
   startTriageServer,
   validateReplayManifest,
   type ReplayManifest,
   type RunNotesManifest,
+  type TriagePublishHandler,
+  type TriagePublishOutcome,
+  type TriagePublishPreview,
   type TriageServerHandle,
 } from "@fieldstation/verifier";
 
-import type { CliResult, CliRuntime } from "./commands.ts";
+import { runCollectCommand, runPublishCommand, type CliResult, type CliRuntime } from "./commands.ts";
 
 export const AGENT_TRIAGE_SCHEMA = "fieldstation-triage/1" as const;
 
@@ -151,6 +166,218 @@ function readIngestedBundleSha(
   }
 }
 
+function hasGitHubAuth(
+  env: Readonly<Record<string, string | undefined>>,
+  runtime: CliRuntime,
+): boolean {
+  try {
+    const token = (runtime.resolveToken ?? resolveGitHubToken)(env);
+    return typeof token === "string" && token.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function createTriagePublishHandler(
+  args: TriageCommandArgs,
+  tenantRoot: string,
+  attachmentCount: number,
+  withheldCount: number,
+  env: Readonly<Record<string, string | undefined>>,
+  runtime: CliRuntime,
+): TriagePublishHandler {
+  const preview = (bundle: ReturnType<typeof readLocalRun>["bundle"]): TriagePublishPreview => {
+    const pr = `${bundle.change.repo}#${bundle.change.pr}`;
+    const targetSha = bundle.change.head_sha;
+    const ingestedSha = readIngestedBundleSha(tenantRoot, bundle);
+    const ingested = ingestedSha !== null && ingestedSha === bundle.integrity.bundle_sha256;
+    const willIngest = !ingested;
+    const grade = gradeEvidenceBundle(bundle, targetSha);
+
+    let blockedReason: string | null = null;
+    if (targetSha === null) {
+      blockedReason = "This run has no PR head SHA; re-verify against the PR before posting.";
+    } else {
+      const staleReason = bundleMatchesPublishHead(bundle, targetSha);
+      if (staleReason !== null) {
+        blockedReason = staleReason;
+      }
+    }
+
+    if (blockedReason === null && ingestedSha !== null && ingestedSha !== bundle.integrity.bundle_sha256) {
+      blockedReason = `Local run ${bundle.run.id} digest differs from the PR ledger's recorded bundle-${bundle.run.id}. Retract bundle-${bundle.run.id} or re-verify before posting.`;
+    }
+
+    let computedLedger: ReturnType<typeof computeCommitStatus> | null = null;
+    if (existsSync(join(tenantRoot, "tenant.json"))) {
+      try {
+        const change = parsePrRef(pr, bundle.change.host);
+        const tenant = openTenant(tenantRoot, undefined);
+        const lPath = ledgerFile(tenant, change);
+        if (existsSync(lPath)) {
+          const read = readLedgerFile(lPath);
+          if (read.errors.length > 0) {
+            if (blockedReason === null) {
+              blockedReason = `Local PR ledger has ${read.errors.length} integrity error(s); refusing to publish.`;
+            }
+          } else {
+            computedLedger = computeCommitStatus(read);
+            if (blockedReason === null && bundle.change.checked_sha !== computedLedger.sha) {
+              blockedReason = `Run ${bundle.run.id} checked ${bundle.change.checked_sha?.slice(0, 7) ?? "unknown"}, not local PR ledger head ${computedLedger.sha.slice(0, 7)}: re-verify on the latest commit before posting.`;
+            }
+          }
+        }
+      } catch (e) {
+        if (blockedReason === null) {
+          blockedReason = errMessage(e);
+        }
+      }
+    }
+
+    if (blockedReason === null && !hasGitHubAuth(env, runtime)) {
+      blockedReason =
+        "GitHub authentication not found. Set GITHUB_TOKEN or run `gh auth login`, or use the copyable CLI command below.";
+    }
+
+    const shortSha = (computedLedger?.sha ?? targetSha)?.slice(0, 7) ?? "head";
+    let statusState: "success" | "failure" | "pending";
+    let statusSummary: string;
+    if (computedLedger !== null) {
+      if (ingested) {
+        statusState = computedLedger.state;
+        statusSummary = computedLedger.description;
+      } else if (grade.claim === "reported-failure") {
+        statusState = "failure";
+        statusSummary = `Issues reported in this run on ${shortSha}`;
+      } else if (computedLedger.state === "failure") {
+        statusState = "failure";
+        statusSummary = computedLedger.description;
+      } else if (grade.claim !== "reported-pass") {
+        statusState = "pending";
+        statusSummary = `Needs attention on ${shortSha} · verification incomplete`;
+      } else {
+        statusState = computedLedger.state;
+        statusSummary = computedLedger.description;
+      }
+    } else if (grade.claim === "reported-failure") {
+      statusState = "failure";
+      statusSummary = "Issues reported in this run (full PR status computed on collect)";
+    } else if (grade.claim === "reported-pass") {
+      statusState = "pending";
+      statusSummary = "Computed from PR checks and approvals on collect (this run passed, claimed)";
+    } else {
+      statusState = "pending";
+      statusSummary = "Incomplete run (full PR status computed on collect)";
+    }
+
+    return {
+      eligible: blockedReason === null,
+      blockedReason,
+      pr,
+      targetSha: computedLedger?.sha ?? targetSha,
+      statusState,
+      statusSummary,
+      attachmentCount,
+      withheldCount,
+      willIngest,
+      ingested,
+    };
+  };
+
+  const publish = async (req: {
+    readonly bundle: ReturnType<typeof readLocalRun>["bundle"];
+    readonly confirmed: true;
+    readonly runBy: "person";
+    readonly expectedBundleSha256: string;
+  }): Promise<TriagePublishOutcome> => {
+    if (req.confirmed !== true || req.runBy !== "person") {
+      throw new Error("Publishing is strictly human-gated (--run-by person and explicit confirmation required).");
+    }
+    const freshRun = readLocalRun(tenantRoot, args.runId);
+    if (freshRun.bundle.integrity.bundle_sha256 !== req.expectedBundleSha256) {
+      throw new Error("Local run bundle changed on disk before publishing; refresh triage and confirm again.");
+    }
+    const prRef = `${freshRun.bundle.change.repo}#${freshRun.bundle.change.pr}`;
+    const change = parsePrRef(prRef, freshRun.bundle.change.host);
+    assertBundleMatchesChange(freshRun.bundle, change);
+
+    if (freshRun.bundle.change.head_sha === null) {
+      throw new Error("This run has no PR head SHA; re-verify against the PR before publishing.");
+    }
+    const staleReason = bundleMatchesPublishHead(freshRun.bundle, freshRun.bundle.change.head_sha);
+    if (staleReason !== null) {
+      throw new Error(staleReason);
+    }
+
+    const ingestedSha = readIngestedBundleSha(tenantRoot, freshRun.bundle);
+    if (ingestedSha !== null && ingestedSha !== freshRun.bundle.integrity.bundle_sha256) {
+      throw new Error(
+        `Local run ${args.runId} digest differs from the ledger's recorded bundle-${args.runId}; refusing to publish mismatched evidence.`,
+      );
+    }
+
+    let didIngest = false;
+    if (ingestedSha === null) {
+      const collectRes = await runCollectCommand(
+        {
+          change,
+          tenantDir: tenantRoot,
+          tenantId: args.tenantId,
+          config: undefined,
+          governed: undefined,
+          bundles: [freshRun.bundlePath],
+          tier: "agent",
+        },
+        runtime,
+      );
+      if (collectRes.code !== 0) {
+        throw new Error(collectRes.stderr.trim() || "Failed to ingest run into local PR ledger before publishing.");
+      }
+      didIngest = true;
+    }
+
+    const publishRes = await runPublishCommand(
+      {
+        change,
+        tenantDir: tenantRoot,
+        ci: false,
+        runBy: "person",
+        confirmed: true,
+        runId: args.runId,
+        artifactName: undefined,
+        attachments: [],
+        skipArtifact: false,
+        skipComment: false,
+        skipStatus: false,
+        json: true,
+      },
+      runtime,
+    );
+    if (publishRes.code !== 0) {
+      throw new Error(publishRes.stderr.trim() || "Failed to publish to GitHub.");
+    }
+
+    const parsed = JSON.parse(publishRes.stdout) as PublishBriefResult;
+    const artifact: TriagePublishOutcome["artifact"] =
+      parsed.artifact.status === "published"
+        ? { status: "published", url: parsed.artifact.url }
+        : parsed.artifact.status === "skipped"
+          ? { status: "skipped", reason: parsed.artifact.reason, url: null }
+          : { status: "disabled", url: null };
+    return {
+      ok: true,
+      ingested: didIngest,
+      commitSha: parsed.commitSha,
+      commitStatus: parsed.commitStatus,
+      comment: parsed.comment,
+      artifact,
+      notices: parsed.notices,
+    };
+  };
+
+  return { preview, publish };
+}
+
 function displayBundlePath(cwd: string, bundlePath: string): string {
   try {
     const cwdReal = realpathSync(cwd);
@@ -191,6 +418,11 @@ export async function runTriageCommand(
   const actorId = `act-${createHash("sha256").update(actorSeed).digest("hex").slice(0, 12)}`;
   const ingestedBundleSha256 = readIngestedBundleSha(tenantRoot, localRun.bundle);
   const bundleDisplayPath = displayBundlePath(cwd, localRun.bundlePath);
+  const withheldCount = (replay?.frames ?? []).filter((f) => f.withheld_reason !== null).length;
+  const publishHandler =
+    localRun.bundle.change.host === "local"
+      ? undefined
+      : createTriagePublishHandler(args, tenantRoot, localRun.captures.length, withheldCount, env, runtime);
 
   let handle: TriageServerHandle;
   try {
@@ -199,6 +431,7 @@ export async function runTriageCommand(
       bundlePath: localRun.bundlePath,
       bundleDisplayPath,
       ingestedBundleSha256,
+      ...(publishHandler !== undefined ? { publishHandler } : {}),
       bundle: localRun.bundle,
       replay,
       notes: notesResult.notes,
@@ -246,6 +479,7 @@ export async function runTriageCommand(
           bundleSha256: result.bundle.integrity.bundle_sha256,
           grade,
           bundlePath: localRun.bundlePath,
+          published: result.published,
         }, null, 2)}\n`,
         stderr: "",
       };
@@ -256,23 +490,45 @@ export async function runTriageCommand(
         ? null
         : `${result.bundle.change.repo}#${result.bundle.change.pr}`;
     const alreadyIngested =
-      ingestedBundleSha256 !== null &&
-      ingestedBundleSha256 === result.bundle.integrity.bundle_sha256;
+      result.published !== null ||
+      (ingestedBundleSha256 !== null &&
+        ingestedBundleSha256 === result.bundle.integrity.bundle_sha256);
     const quotedBundlePath = /^[A-Za-z0-9._/@:-]+$/.test(bundleDisplayPath)
       ? bundleDisplayPath
       : `'${bundleDisplayPath.replaceAll("'", "'\\''")}'`;
     const nextCmd =
-      prRef === null
+      prRef === null || result.published !== null
         ? null
         : alreadyIngested
           ? `fst publish ${prRef} --run-by person --confirm --run ${args.runId}`
           : `fst collect ${prRef} --bundle ${quotedBundlePath} && fst publish ${prRef} --run-by person --confirm --run ${args.runId}`;
+    const publishedLines =
+      result.published === null
+        ? []
+        : [
+            `- **Published to GitHub:** \`${result.published.commitSha.slice(0, 7)}\`${
+              result.published.commitStatus.status === "published"
+                ? ` · status \`${result.published.commitStatus.state}\``
+                : ""
+            }${
+              result.published.comment.status !== "disabled"
+                ? ` · comment ${result.published.comment.url}`
+                : ""
+            }${
+              result.published.artifact.status === "published" && result.published.artifact.url !== null
+                ? ` · artifact ${result.published.artifact.url}`
+                : result.published.artifact.status === "skipped"
+                  ? ` · artifact skipped (${result.published.artifact.reason})`
+                  : ""
+            }`,
+          ];
     return {
       code: 0,
       stdout: [
         `Triage finished for \`${args.runId}\` (${result.decisionsUpdated} decision(s) recorded).`,
         `- **Claim:** \`${grade.claim}\` · **Provenance:** \`${grade.provenance}\` · **Sufficiency:** \`${grade.sufficiency}\``,
         `- **Bundle SHA-256:** \`${result.bundle.integrity.bundle_sha256.slice(0, 12)}\``,
+        ...publishedLines,
         ...(nextCmd !== null ? [`- **Next (human-gated):** \`${nextCmd}\``] : []),
       ].join("\n") + "\n",
       stderr: "",
