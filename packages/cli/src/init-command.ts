@@ -2,16 +2,17 @@
 //
 // Scaffolds a validated, zero-secret, zero-PII `.fieldstation.json` with
 // starter risk policies matched to detected high-risk paths in the repository,
-// plus optional fork-safe `.github/workflows/fieldstation.yml` (`--with-workflow`)
-// and `.gitignore` entry (`--gitignore`).
+// plus optional fork-safe `.github/workflows/fieldstation.yml` (`--with-workflow`
+// or `--workflow-only`) and `.gitignore` entry (`--gitignore`).
 //
 // Stays 100% verifier-free: never imports `@fieldstation/verifier` (AGENTS.md DAG).
 
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, posix } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join, posix, relative, resolve, sep } from "node:path";
 
 import {
+  containsPersonalData,
   containsSecret,
   parseFieldstationConfig,
   type ConfigPolicy,
@@ -21,9 +22,23 @@ import {
 import type { CliResult, CliRuntime } from "./commands.ts";
 
 export const AGENT_INIT_SCHEMA = "fieldstation-init/1" as const;
-export const DEFAULT_WORKFLOW_REF = "v0.2.0" as const;
+
+function readDefaultWorkflowRef(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: unknown };
+    if (typeof pkg.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version)) {
+      return `v${pkg.version}`;
+    }
+  } catch {
+    // Fall back below.
+  }
+  return "v0.2.0";
+}
+
+export const DEFAULT_WORKFLOW_REF: string = readDefaultWorkflowRef();
 
 const WORKFLOW_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$/;
+const GLOB_DISALLOWED_CHARS = /[\[\]!{}?\\]/;
 const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
@@ -43,6 +58,7 @@ const IGNORED_DIRS = new Set([
 
 export interface InitCommandArgs {
   readonly withWorkflow: boolean;
+  readonly workflowOnly: boolean;
   readonly gitignore: boolean;
   readonly yes: boolean;
   readonly dryRun: boolean;
@@ -71,11 +87,25 @@ export interface InitJsonOutput {
     readonly version: string;
     readonly profiles: Readonly<Record<string, LocalVerifyProfile>>;
     readonly policies: readonly ConfigPolicy[];
-  };
+  } | null;
+}
+
+function safeDisplayArg(raw: string): string {
+  return containsSecret(raw) || containsPersonalData(raw) ? "<redacted>" : raw;
+}
+
+function validateWorkflowRef(raw: string): string {
+  if (!WORKFLOW_REF_PATTERN.test(raw) || raw.includes("..")) {
+    throw new Error(
+      `Invalid --workflow-ref ${JSON.stringify(safeDisplayArg(raw))}; expected a release tag or commit SHA`,
+    );
+  }
+  return raw;
 }
 
 export function parseInitCommand(argv: readonly string[]): InitCommandArgs | { readonly error: string } {
   let withWorkflow = false;
+  let workflowOnly = false;
   let gitignore = false;
   let yes = false;
   let dryRun = false;
@@ -88,6 +118,9 @@ export function parseInitCommand(argv: readonly string[]): InitCommandArgs | { r
     if (arg === "--with-workflow") {
       if (withWorkflow) return { error: "Duplicate flag: --with-workflow" };
       withWorkflow = true;
+    } else if (arg === "--workflow-only") {
+      if (workflowOnly) return { error: "Duplicate flag: --workflow-only" };
+      workflowOnly = true;
     } else if (arg === "--gitignore") {
       if (gitignore) return { error: "Duplicate flag: --gitignore" };
       gitignore = true;
@@ -107,21 +140,28 @@ export function parseInitCommand(argv: readonly string[]): InitCommandArgs | { r
       if (workflowRef !== undefined) return { error: "Duplicate flag: --workflow-ref" };
       const val = argv[++i];
       if (val === undefined || val.startsWith("--")) {
-        return { error: "Flag --workflow-ref requires a value (e.g. v0.2.0)" };
+        return { error: `Flag --workflow-ref requires a value (e.g. ${DEFAULT_WORKFLOW_REF})` };
       }
-      if (!WORKFLOW_REF_PATTERN.test(val) || val.includes("..")) {
-        return {
-          error: `Invalid --workflow-ref ${JSON.stringify(val)}; expected a release tag or commit SHA`,
-        };
+      try {
+        workflowRef = validateWorkflowRef(val);
+      } catch (e) {
+        return { error: e instanceof Error ? e.message : String(e) };
       }
-      workflowRef = val;
     } else {
-      return { error: `Unknown argument for fst init: ${arg}` };
+      return { error: `Unknown argument for fst init: ${safeDisplayArg(arg)}` };
     }
+  }
+
+  if (withWorkflow && workflowOnly) {
+    return { error: "Cannot combine --with-workflow and --workflow-only; choose one" };
+  }
+  if (workflowRef !== undefined && !withWorkflow && !workflowOnly) {
+    return { error: "--workflow-ref requires --with-workflow or --workflow-only" };
   }
 
   return {
     withWorkflow,
+    workflowOnly,
     gitignore,
     yes,
     dryRun,
@@ -131,19 +171,29 @@ export function parseInitCommand(argv: readonly string[]): InitCommandArgs | { r
   };
 }
 
+function hasIgnoredDirSegment(filePath: string): boolean {
+  const segments = filePath.split("/");
+  return segments.slice(0, -1).some((seg) => IGNORED_DIRS.has(seg));
+}
+
 function defaultListRepoFiles(cwd: string): readonly string[] {
   try {
-    const out = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard"], {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 5_000,
-    });
+    const out = execFileSync(
+      "git",
+      ["-c", "core.quotepath=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+      {
+        cwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 5_000,
+      },
+    );
     const files = out
-      .split(/\r?\n/)
+      .split("\0")
       .map((line) => line.trim())
       .filter((line) => line.length > 0)
-      .map((line) => line.replace(/\\/g, "/"));
+      .map((line) => line.replace(/\\/g, "/"))
+      .filter((line) => !hasIgnoredDirSegment(line));
     if (files.length > 0) {
       return [...new Set(files)].sort();
     }
@@ -182,18 +232,54 @@ function defaultListRepoFiles(cwd: string): readonly string[] {
   return collected;
 }
 
-function collapseToDirectoryGlobs(matchedFiles: readonly string[], maxGlobs = 5): readonly string[] {
+/** Walks up past segments with glob-disallowed characters (e.g. Next.js `[...nextauth]`, SvelteKit `[id]`). */
+function nearestGlobSafeDirectory(dirPath: string): string | null {
+  const segments = dirPath.split("/").filter((s) => s.length > 0 && s !== ".");
+  const safe: string[] = [];
+  for (const seg of segments) {
+    if (GLOB_DISALLOWED_CHARS.test(seg)) break;
+    safe.push(seg);
+  }
+  return safe.length > 0 ? safe.join("/") : null;
+}
+
+function collapseToSafeGlobs(
+  matchedFiles: readonly string[],
+  dirMatchesCategory: (dirSegment: string) => boolean,
+  maxGlobs = 8,
+): readonly string[] {
   const dirs = new Set<string>();
-  const rootFiles = new Set<string>();
+  const specificFiles = new Set<string>();
 
   for (const raw of matchedFiles) {
-    if (containsSecret(raw)) continue;
+    if (containsSecret(raw) || containsPersonalData(raw)) continue;
     const file = raw.replace(/^\/+/, "");
     const dir = posix.dirname(file);
+
     if (dir === "." || dir === "") {
-      rootFiles.add(file);
+      if (!GLOB_DISALLOWED_CHARS.test(file)) {
+        specificFiles.add(file);
+      }
+      continue;
+    }
+
+    const dirSegments = dir.split("/");
+    const matchedDirIdx = dirSegments.findIndex((seg) => dirMatchesCategory(seg));
+    if (matchedDirIdx >= 0) {
+      // A directory segment itself matches the category (e.g. `src/auth/login.ts` or `app/api/auth/[...nextauth]/route.ts`).
+      const targetDir = dirSegments.slice(0, matchedDirIdx + 1).join("/");
+      const safeDir = nearestGlobSafeDirectory(targetDir);
+      if (safeDir !== null) {
+        dirs.add(safeDir);
+      }
+    } else if (!GLOB_DISALLOWED_CHARS.test(file)) {
+      // Only the filename matched (e.g. `src/auth.ts`, `docs/security.md`); keep the exact file rather than broadening `src/**`.
+      specificFiles.add(file);
     } else {
-      dirs.add(dir);
+      const safeDir = nearestGlobSafeDirectory(dir);
+      if (safeDir !== null) {
+        dirs.add(safeDir);
+      }
     }
   }
 
@@ -207,11 +293,12 @@ function collapseToDirectoryGlobs(matchedFiles: readonly string[], maxGlobs = 5)
     minimalDirs.push(dir);
   }
 
-  const globs = [
-    ...minimalDirs.map((d) => `${d}/**`),
-    ...[...rootFiles].sort(),
-  ];
-  return globs.slice(0, maxGlobs);
+  // Drop specific files already covered by an included directory glob.
+  const remainingFiles = [...specificFiles]
+    .sort()
+    .filter((f) => !minimalDirs.some((parent) => f.startsWith(`${parent}/`)));
+
+  return [...minimalDirs.map((d) => `${d}/**`), ...remainingFiles].slice(0, maxGlobs);
 }
 
 interface CategorySpec {
@@ -222,7 +309,13 @@ interface CategorySpec {
   readonly text: string;
   readonly guidance: string;
   readonly matches: (file: string) => boolean;
+  readonly dirMatches: (segment: string) => boolean;
 }
+
+const AUTH_DIR_RE = /^(?:auth|authentication|login|oauth|sso|session|sessions|rbac|permissions|access-control|security|iam|identity)$/i;
+const BILLING_DIR_RE = /^(?:billing|checkout|payment|payments|stripe|subscription|subscriptions|invoice|invoices|pricing|cart)$/i;
+const MIGRATION_DIR_RE = /^(?:migrations?|prisma|drizzle|db|database)$/i;
+const CI_DIR_RE = /^(?:workflows|infra|terraform|k8s|helm)$/i;
 
 const HIGH_RISK_CATEGORIES: readonly CategorySpec[] = [
   {
@@ -236,6 +329,7 @@ const HIGH_RISK_CATEGORIES: readonly CategorySpec[] = [
       /(?:^|\/)(?:auth|authentication|login|oauth|sso|session|sessions|rbac|permissions|access-control|security|iam|identity)(?:\/|[._-]|$)/i.test(
         file,
       ),
+    dirMatches: (seg) => AUTH_DIR_RE.test(seg),
   },
   {
     category: "billing",
@@ -248,6 +342,7 @@ const HIGH_RISK_CATEGORIES: readonly CategorySpec[] = [
       /(?:^|\/)(?:billing|checkout|payment|payments|stripe|subscription|subscriptions|invoice|invoices|pricing|cart)(?:\/|[._-]|$)/i.test(
         file,
       ),
+    dirMatches: (seg) => BILLING_DIR_RE.test(seg),
   },
   {
     category: "migrations",
@@ -260,6 +355,7 @@ const HIGH_RISK_CATEGORIES: readonly CategorySpec[] = [
       /(?:^|\/)(?:migrations?|prisma|drizzle)(?:\/|$)/i.test(file) ||
       /(?:^|\/)(?:db|database)\/.*\.(?:sql|prisma)$/i.test(file) ||
       /schema\.prisma$/i.test(file),
+    dirMatches: (seg) => MIGRATION_DIR_RE.test(seg),
   },
   {
     category: "ci",
@@ -274,6 +370,7 @@ const HIGH_RISK_CATEGORIES: readonly CategorySpec[] = [
       file === "action.yaml" ||
       /(?:^|\/)Dockerfile(?:\.[^/]+)?$/i.test(file) ||
       /(?:^|\/)(?:infra|terraform|k8s|helm)\//i.test(file),
+    dirMatches: (seg) => CI_DIR_RE.test(seg),
   },
 ];
 
@@ -320,7 +417,7 @@ export function buildStarterConfig(
   for (const spec of HIGH_RISK_CATEGORIES) {
     const matched = effectiveFiles.filter((f) => spec.matches(f));
     if (matched.length === 0) continue;
-    const globs = collapseToDirectoryGlobs(matched);
+    const globs = collapseToSafeGlobs(matched, spec.dirMatches);
     if (globs.length === 0) continue;
     detectedCategories.push(spec.category);
     policies.push({
@@ -395,6 +492,7 @@ export function buildStarterConfig(
  * and contains zero shell interpolation (`run:` blocks).
  */
 export function buildStarterWorkflow(workflowRef: string = DEFAULT_WORKFLOW_REF): string {
+  const checkedRef = validateWorkflowRef(workflowRef);
   return [
     "name: Fieldstation PR Brief",
     "",
@@ -429,84 +527,169 @@ export function buildStarterWorkflow(workflowRef: string = DEFAULT_WORKFLOW_REF)
     "          persist-credentials: false",
     "",
     "      - name: Run Fieldstation PR Referee & Brief",
-    `        uses: fieldstation/fieldstation@${workflowRef}`,
+    `        uses: fieldstation/fieldstation@${checkedRef}`,
     "        with:",
     "          github-token: ${{ secrets.GITHUB_TOKEN }}",
     "",
   ].join("\n");
 }
 
+/**
+ * Inspects a repo-relative target path without following symlinks (catching dangling symlinks too).
+ * Throws if any segment along the path is a symlink or escapes `cwd`.
+ */
+function inspectRepoTarget(cwd: string, relPath: string): { readonly exists: boolean; readonly absPath: string } {
+  const realCwd = realpathSync(cwd);
+  const segments = relPath.split("/").filter((s) => s.length > 0);
+  let cur = realCwd;
+  let exists = true;
+
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    let stat;
+    try {
+      stat = lstatSync(cur);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        exists = false;
+        break;
+      }
+      throw e;
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to follow symlink at ${relPath}`);
+    }
+  }
+
+  const absPath = resolve(realCwd, relPath);
+  const relFromRoot = relative(realCwd, absPath);
+  if (relFromRoot.startsWith("..") || relFromRoot.includes(`${sep}..${sep}`)) {
+    throw new Error(`Refusing path outside repository root: ${relPath}`);
+  }
+  return { exists, absPath };
+}
+
 function planGitignoreUpdate(cwd: string): InitPlannedFile {
   const relPath = ".gitignore";
-  const absPath = join(cwd, relPath);
-  if (!existsSync(absPath)) {
+  const target = inspectRepoTarget(cwd, relPath);
+  if (!target.exists) {
     return { path: relPath, action: "create", content: ".fieldstation/\n" };
   }
-  const existing = readFileSync(absPath, "utf8");
+  const existing = readFileSync(target.absPath, "utf8");
   const lines = existing.split(/\r?\n/);
   if (lines.some((line) => /^\s*\.fieldstation\/?\s*$/.test(line))) {
     return { path: relPath, action: "unchanged" };
   }
-  const sep = existing.length === 0 || existing.endsWith("\n") ? "" : "\n";
-  return { path: relPath, action: "update", content: `${existing}${sep}.fieldstation/\n` };
+  const sepNl = existing.length === 0 || existing.endsWith("\n") ? "" : "\n";
+  return { path: relPath, action: "update", content: `${existing}${sepNl}.fieldstation/\n` };
 }
 
 export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}): CliResult {
   const cwd = runtime.cwd ?? process.cwd();
   const initRuntime = (runtime.initRuntime ?? {}) as InitRuntime;
 
+  const writeConfig = !args.workflowOnly;
+  const writeWorkflow = args.withWorkflow || args.workflowOnly;
   const configRelPath = ".fieldstation.json";
-  const configAbsPath = join(cwd, configRelPath);
   const workflowRelPath = ".github/workflows/fieldstation.yml";
-  const workflowAbsPath = join(cwd, workflowRelPath);
 
-  const conflicts: string[] = [];
-  if (existsSync(configAbsPath) && !args.force) {
-    conflicts.push(configRelPath);
-  }
-  if (args.withWorkflow && existsSync(workflowAbsPath) && !args.force) {
-    conflicts.push(workflowRelPath);
-  }
-  if (conflicts.length > 0) {
+  let configTarget: { readonly exists: boolean; readonly absPath: string } | null = null;
+  let workflowTarget: { readonly exists: boolean; readonly absPath: string } | null = null;
+  let gitignorePlan: InitPlannedFile | null = null;
+
+  try {
+    if (writeConfig) {
+      configTarget = inspectRepoTarget(cwd, configRelPath);
+    }
+    if (writeWorkflow) {
+      workflowTarget = inspectRepoTarget(cwd, workflowRelPath);
+    }
+    if (args.gitignore) {
+      gitignorePlan = planGitignoreUpdate(cwd);
+    }
+  } catch (e) {
     return {
       code: 1,
       stdout: "",
-      stderr: `Refusing to overwrite existing file(s): ${conflicts.join(", ")}. Re-run with --force to overwrite.\n`,
+      stderr: `${e instanceof Error ? e.message : String(e)}\n`,
     };
   }
 
-  const files = (initRuntime.listRepoFiles ?? defaultListRepoFiles)(cwd);
-  const { config, detectedCategories } = buildStarterConfig(files, {
-    cwd,
-    withWorkflow: args.withWorkflow,
-  });
+  const conflicts: string[] = [];
+  if (configTarget?.exists && !args.force) {
+    conflicts.push(configRelPath);
+  }
+  if (workflowTarget?.exists && !args.force) {
+    conflicts.push(workflowRelPath);
+  }
+  if (conflicts.length > 0) {
+    const tip =
+      conflicts.length === 1 && conflicts[0] === configRelPath && args.withWorkflow
+        ? " Re-run with --workflow-only to scaffold only the workflow, or --force to overwrite."
+        : " Re-run with --force to overwrite.";
+    return {
+      code: 1,
+      stdout: "",
+      stderr: `Refusing to overwrite existing file(s): ${conflicts.join(", ")}.${tip}\n`,
+    };
+  }
 
-  const planned: InitPlannedFile[] = [
-    {
+  let config: InitJsonOutput["config"] = null;
+  let detectedCategories: readonly string[] = [];
+  const planned: InitPlannedFile[] = [];
+
+  if (writeConfig) {
+    try {
+      const files = (initRuntime.listRepoFiles ?? defaultListRepoFiles)(cwd);
+      const built = buildStarterConfig(files, {
+        cwd,
+        withWorkflow: writeWorkflow,
+      });
+      config = built.config;
+      detectedCategories = built.detectedCategories;
+    } catch (e) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `Failed to generate .fieldstation.json: ${e instanceof Error ? e.message : String(e)}\n`,
+      };
+    }
+
+    planned.push({
       path: configRelPath,
-      action: existsSync(configAbsPath) ? "overwrite" : "create",
+      action: configTarget!.exists ? "overwrite" : "create",
       content: `${JSON.stringify(config, null, 2)}\n`,
-    },
-  ];
+    });
+  }
 
-  if (args.withWorkflow) {
+  if (writeWorkflow) {
     planned.push({
       path: workflowRelPath,
-      action: existsSync(workflowAbsPath) ? "overwrite" : "create",
+      action: workflowTarget!.exists ? "overwrite" : "create",
       content: buildStarterWorkflow(args.workflowRef),
     });
   }
 
-  if (args.gitignore) {
-    planned.push(planGitignoreUpdate(cwd));
+  if (gitignorePlan !== null) {
+    planned.push(gitignorePlan);
   }
 
   if (!args.dryRun) {
+    const realCwd = realpathSync(cwd);
     for (const item of planned) {
       if (item.action === "unchanged" || item.content === undefined) continue;
-      const target = join(cwd, item.path);
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, item.content, "utf8");
+      const checked = inspectRepoTarget(realCwd, item.path);
+      mkdirSync(dirname(checked.absPath), { recursive: true });
+      const realParent = realpathSync(dirname(checked.absPath));
+      const relParent = relative(realCwd, realParent);
+      if (relParent.startsWith("..")) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Refusing to write outside repository root: ${item.path}\n`,
+        };
+      }
+      writeFileSync(checked.absPath, item.content, "utf8");
     }
   }
 
@@ -516,7 +699,7 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
       dryRun: args.dryRun,
       files: planned.map(({ path, action }) => ({ path, action })),
       detectedCategories,
-      workflowRef: args.withWorkflow ? args.workflowRef : null,
+      workflowRef: writeWorkflow ? args.workflowRef : null,
       config,
     };
     return {
@@ -536,17 +719,24 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
     const label = args.dryRun ? `would ${item.action}` : item.action;
     lines.push(`  ${label.padEnd(16)} ${item.path}`);
   }
-  lines.push("");
-  lines.push(`Starter policies (${config.policies.length}):`);
-  for (const p of config.policies) {
-    lines.push(`  - ${p.id} [${p.risk}]: ${p.paths.join(", ")}`);
+  if (config !== null) {
+    lines.push("");
+    lines.push(`Starter policies (${config.policies.length}):`);
+    for (const p of config.policies) {
+      lines.push(`  - ${p.id} [${p.risk}]: ${p.paths.join(", ")}`);
+    }
   }
   lines.push("");
   lines.push("Next steps:");
-  lines.push("  1. Review .fieldstation.json and tune high-risk path globs (never add secrets or emails).");
-  lines.push("  2. Run `fst doctor` to verify your local and CI environment.");
-  if (!args.withWorkflow) {
-    lines.push("  3. Run `fst init --with-workflow --force` (or add action.yml) to enable PR briefs in GitHub Actions.");
+  if (config !== null) {
+    lines.push("  1. Review .fieldstation.json and tune high-risk path globs (never add secrets or emails).");
+    lines.push("  2. Run `fst doctor` to verify your local and CI environment.");
+    if (!writeWorkflow) {
+      lines.push("  3. Run `fst init --workflow-only` to add `.github/workflows/fieldstation.yml` without overwriting `.fieldstation.json`.");
+    }
+  } else {
+    lines.push("  1. Commit `.github/workflows/fieldstation.yml` to your default branch.");
+    lines.push("  2. Run `fst doctor --ci` to verify CI prerequisites.");
   }
 
   return {

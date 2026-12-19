@@ -44,7 +44,7 @@ export const USAGE = [
   "Fieldstation (fst) — Proof-before-review for every pull request",
   "",
   "Usage:",
-  "  fst init [--with-workflow] [--gitignore] [--yes] [--dry-run] [--force] [--workflow-ref <ref>] [--json]",
+  "  fst init [--with-workflow | --workflow-only] [--gitignore] [--yes] [--dry-run] [--force] [--workflow-ref <ref>] [--json]",
   "  fst doctor [--ci] [--config <file>] [--json]",
   "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file>]... [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
@@ -191,5 +191,5 @@ if (isMainEntry()) {
   const res = await runCli(process.argv.slice(2));
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
-  process.exit(res.code);
+  process.exitCode = res.code;
 }

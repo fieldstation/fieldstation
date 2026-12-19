@@ -280,22 +280,28 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     }
   });
 
-  test(".github/workflows/release.yml publishes on v* tags via OIDC --provenance with zero long-lived npm secrets", () => {
+  test(".github/workflows/release.yml splits build/test from OIDC publish without registry-url authToken or long-lived npm secrets", () => {
     const releasePath = new URL(".github/workflows/release.yml", repoRoot);
     assert.equal(existsSync(releasePath), true, ".github/workflows/release.yml must exist");
     const content = readFileSync(releasePath, "utf8");
 
     assert.match(content, /tags:\s*\n\s*-\s*["']?v\*["']?/);
+    assert.match(content, /build-and-test:/);
+    assert.match(content, /publish:/);
+    assert.match(content, /needs:\s*build-and-test/);
+    assert.match(content, /environment:\s*release/);
     assert.match(content, /id-token:\s*write/);
     assert.match(content, /contents:\s*write/);
     assert.match(content, /--provenance/);
     assert.match(content, /--access public/);
-    assert.match(content, /pnpm build && pnpm check/);
+    assert.match(content, /pnpm check/);
+    assert.match(content, /npm view /);
     assert.match(content, /gh "\$\{RELEASE_ARGS\[@\]\}"/);
+    assert.equal(/registry-url:/i.test(content), false, "setup-node registry-url injects _authToken=${NODE_AUTH_TOKEN} and breaks OIDC");
     assert.equal(/NPM_TOKEN|NODE_AUTH_TOKEN/i.test(content), false, "release.yml must not rely on long-lived npm secrets");
 
     const runBlocks = content.split(/^\s*run:\s*\|/m).slice(1);
-    assert.ok(runBlocks.length >= 3);
+    assert.ok(runBlocks.length >= 4);
     for (const block of runBlocks) {
       const body = block.split(/^\s*-\s+name:/m)[0] ?? block;
       assert.equal(
@@ -356,7 +362,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         assert.equal(entries.some((e) => e.includes("/src/")), false, `${spec.name} tarball must not ship raw src/`);
       }
 
-      // 2. Install packed tarballs offline into an isolated node_modules/ outside the workspace
+      // 2. Install ONLY the unscoped `fieldstation` wrapper directly (transitively pulling @fieldstation/* via overrides)
       const tgzSpec = (name: string) => `file:${tarballs.get(name)!}`;
       writeFileSync(
         join(installDir, "package.json"),
@@ -365,10 +371,6 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
             name: "fieldstation-tarball-smoke",
             private: true,
             dependencies: {
-              "@fieldstation/core": tgzSpec("@fieldstation/core"),
-              "@fieldstation/github": tgzSpec("@fieldstation/github"),
-              "@fieldstation/verifier": tgzSpec("@fieldstation/verifier"),
-              "@fieldstation/cli": tgzSpec("@fieldstation/cli"),
               fieldstation: tgzSpec("fieldstation"),
             },
             overrides: {
@@ -415,13 +417,25 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       assert.match(helpFst.stdout, /fst init/);
       assert.match(helpFst.stdout, /fst doctor/);
 
+      const expectedVersion = (
+        JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }
+      ).version;
       const versionRes = spawnSync("npx", ["--no-install", "fieldstation", "--version"], {
         cwd: installDir,
         encoding: "utf8",
         env: smokeExecEnv,
       });
       assert.equal(versionRes.status, 0, versionRes.stderr);
-      assert.match(versionRes.stdout.trim(), /^\d+\.\d+\.\d+/);
+      assert.equal(versionRes.stdout.trim(), expectedVersion);
+
+      // Verify wrapper forwards non-zero exit codes and stderr
+      const badCmdRes = spawnSync("npx", ["--no-install", "fieldstation", "not-a-real-cmd"], {
+        cwd: installDir,
+        encoding: "utf8",
+        env: smokeExecEnv,
+      });
+      assert.equal(badCmdRes.status, 1);
+      assert.match(badCmdRes.stderr, /Unknown command/);
 
       // 4. Execute headless `fst init` and `fst doctor --ci` from the installed node_modules/.bin
       const initRes = spawnSync(

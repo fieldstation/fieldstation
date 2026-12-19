@@ -4,8 +4,7 @@
 // `fst doctor --ci` never imports `@fieldstation/verifier` (AGENTS.md DAG).
 // Strictly non-destructive: never reads, writes, or prints keyring secrets.
 
-import { existsSync } from "node:fs";
-
+import { containsPersonalData, containsSecret } from "@fieldstation/github";
 import { createSecretStore, findChromiumExecutable } from "@fieldstation/verifier";
 
 import type { DoctorCheck, DoctorExec, DoctorRuntime } from "./doctor-command.ts";
@@ -15,21 +14,11 @@ const CONTAINER_RUNTIMES = ["docker", "podman"] as const;
 
 function hasBinary(exec: DoctorExec, bin: string, env: Readonly<Record<string, string | undefined>>): boolean {
   const res = exec(bin, ["--version"], { env });
-  return res.errorCode !== "ENOENT" && res.status === 0;
+  return res.errorCode === undefined && res.status === 0;
 }
 
-function findChromiumOnPath(
-  exec: DoctorExec,
-  env: Readonly<Record<string, string | undefined>>,
-): string | null {
-  for (const candidate of ["chromium", "chromium-browser", "google-chrome", "google-chrome-stable"]) {
-    const res = exec("which", [candidate], { env });
-    if (res.errorCode !== "ENOENT" && res.status === 0) {
-      const found = res.stdout.trim().split(/\r?\n/)[0]?.trim();
-      if (found) return found;
-    }
-  }
-  return null;
+function safePathForDisplay(p: string): string {
+  return containsSecret(p) || containsPersonalData(p) ? "<redacted-path>" : p;
 }
 
 export function runVerifierDoctorChecks(options: {
@@ -41,11 +30,11 @@ export function runVerifierDoctorChecks(options: {
 }): readonly DoctorCheck[] {
   const checks: DoctorCheck[] = [];
 
-  // 1. Chromium binary detection (zero browser downloads)
+  // 1. Chromium binary detection (uses the exact same discovery as ChromeCdpTransport.launch())
   const chromiumPath =
     options.findChromium !== undefined
       ? options.findChromium(options.env)
-      : (findChromiumExecutable(undefined, options.env) ?? findChromiumOnPath(options.exec, options.env));
+      : findChromiumExecutable(undefined, options.env);
 
   if (chromiumPath !== null) {
     checks.push({
@@ -53,7 +42,7 @@ export function runVerifierDoctorChecks(options: {
       id: "chromium",
       status: "pass",
       required: false,
-      detail: `Chromium binary found (${chromiumPath})`,
+      detail: `Chromium binary found (${safePathForDisplay(chromiumPath)})`,
     });
   } else {
     checks.push({
@@ -75,7 +64,7 @@ export function runVerifierDoctorChecks(options: {
     const securityPath = "/usr/bin/security";
     const hasSecurity = options.fileExists(securityPath);
     const keychainProbe = hasSecurity ? options.exec(securityPath, ["default-keychain"], { env: options.env }) : null;
-    if (hasSecurity && keychainProbe !== null && keychainProbe.errorCode !== "ENOENT" && keychainProbe.status === 0) {
+    if (hasSecurity && keychainProbe !== null && keychainProbe.errorCode === undefined && keychainProbe.status === 0) {
       checks.push({
         group: "verifier",
         id: "keyring",
@@ -106,13 +95,13 @@ export function runVerifierDoctorChecks(options: {
     const customTool = options.env.FIELDSTATION_SECRET_TOOL?.trim();
     const tool = customTool && customTool.startsWith("/") ? customTool : "secret-tool";
     const probe = options.exec(tool, ["--version"], { env: options.env });
-    if (probe.errorCode !== "ENOENT") {
+    if (probe.errorCode === undefined && probe.status === 0) {
       checks.push({
         group: "verifier",
         id: "keyring",
         status: "pass",
         required: false,
-        detail: `${store.backend} available (${tool})`,
+        detail: `${store.backend} available (${safePathForDisplay(tool)})`,
       });
     } else {
       checks.push({
@@ -120,7 +109,7 @@ export function runVerifierDoctorChecks(options: {
         id: "keyring",
         status: "warn",
         required: false,
-        detail: `${store.backend} unavailable (${tool} not installed)`,
+        detail: `${store.backend} unavailable (${safePathForDisplay(tool)} not runnable)`,
         fix: "Install libsecret-tools (Debian/Ubuntu) or libsecret (Fedora)",
       });
     }
@@ -156,15 +145,34 @@ export function runVerifierDoctorChecks(options: {
     });
   }
 
-  // 4. Container runtime (docker / podman) — optional
-  const foundContainers = CONTAINER_RUNTIMES.filter((bin) => hasBinary(options.exec, bin, options.env));
-  if (foundContainers.length > 0) {
+  // 4. Container runtime (docker / podman) — verifies daemon liveness (`info`) to match `fst verify --container`
+  const readyRuntimes: string[] = [];
+  const stoppedRuntimes: string[] = [];
+  for (const bin of CONTAINER_RUNTIMES) {
+    if (!hasBinary(options.exec, bin, options.env)) continue;
+    const info = options.exec(bin, ["info"], { env: options.env });
+    if (info.errorCode === undefined && info.status === 0) {
+      readyRuntimes.push(bin);
+    } else {
+      stoppedRuntimes.push(bin);
+    }
+  }
+  if (readyRuntimes.length > 0) {
     checks.push({
       group: "verifier",
       id: "container",
       status: "pass",
       required: false,
-      detail: `Container runtime available: ${foundContainers.join(", ")}`,
+      detail: `Container runtime ready: ${readyRuntimes.join(", ")}`,
+    });
+  } else if (stoppedRuntimes.length > 0) {
+    checks.push({
+      group: "verifier",
+      id: "container",
+      status: "warn",
+      required: false,
+      detail: `Container CLI found (${stoppedRuntimes.join(", ")}), but daemon is not running`,
+      fix: `Start ${stoppedRuntimes[0]!} daemon before running \`fst verify --container\``,
     });
   } else {
     checks.push({
@@ -179,5 +187,3 @@ export function runVerifierDoctorChecks(options: {
 
   return checks;
 }
-
-export const defaultVerifierFileExists = existsSync;

@@ -103,7 +103,8 @@ export function parseDoctorCommand(argv: readonly string[]): DoctorCommandArgs |
       }
       config = val;
     } else {
-      return { error: `Unknown argument for fst doctor: ${arg}` };
+      const safeArg = containsSecret(arg) || containsPersonalData(arg) ? "<redacted>" : arg;
+      return { error: `Unknown argument for fst doctor: ${safeArg}` };
     }
   }
 
@@ -240,7 +241,9 @@ function runCoreDoctorChecks(options: {
     options.configFlag !== undefined
       ? resolve(options.cwd, options.configFlag)
       : join(options.cwd, ".fieldstation.json");
-  const configLabel = options.configFlag ?? ".fieldstation.json";
+  const rawConfigLabel = options.configFlag ?? ".fieldstation.json";
+  const configLabel =
+    containsSecret(rawConfigLabel) || containsPersonalData(rawConfigLabel) ? "<redacted-path>" : rawConfigLabel;
 
   if (!options.fileExists(configPath)) {
     if (options.configFlag !== undefined) {
