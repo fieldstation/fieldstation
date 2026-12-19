@@ -1,17 +1,18 @@
 // Agent-agnostic `own-agent` / `mcp-stdio` executor adapter.
 //
-// Works with ANY MCP-capable coding agent (Codex, Gemini CLI, OpenCode, or a
-// user-supplied command via `--agent-cmd`), passing only the ephemeral Fieldstation
-// MCP server config path and run ID — never target credentials.
+// Works with ANY MCP-capable coding agent (OpenCode or a user-supplied command
+// via `--agent-cmd`), passing only the ephemeral Fieldstation MCP server config
+// path and run ID — never target credentials.
 //
 // Honest provenance: because the user's own external agent is unconfined by
 // Fieldstation, `fenced` is always `false`, `ownAgent` is `true`, and `confinement`
-// is `"container"` only when externally containerized, otherwise `"none"`.
+// is always `"none"` (so `guarantees.confined` is never overclaimed).
 
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
+import { isAlwaysStrippedEnvKey, validateExecutorRunId } from "./env-policy.ts";
 import type {
   AgentExecutionSpec,
   AgentExecutorAdapter,
@@ -21,14 +22,6 @@ import type {
 } from "./types.ts";
 
 export const OWN_AGENT_ADAPTER_ID = "own-agent" as const;
-
-const STRIPPED_SENSITIVE_ENV = new Set([
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "GITHUB_PAT",
-  "AWS_SECRET_ACCESS_KEY",
-  "AWS_SESSION_TOKEN",
-]);
 
 export class OwnAgentAdapter implements AgentExecutorAdapter {
   readonly id = OWN_AGENT_ADAPTER_ID;
@@ -41,8 +34,9 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
         "The own-agent executor requires a command (--agent-cmd <binary>) or an external MCP client",
       );
     }
+    const runId = validateExecutorRunId(spec.runId);
     mkdirSync(spec.configDir, { recursive: true, mode: 0o700 });
-    const runCfgDir = mkdtempSync(join(spec.configDir, `${spec.runId}-`));
+    const runCfgDir = mkdtempSync(join(spec.configDir, `${runId}-`));
     const mcpConfigPath = join(runCfgDir, "mcp.json");
     writeFileSync(
       mcpConfigPath,
@@ -64,10 +58,10 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
 
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(spec.env ?? process.env)) {
-      if (v !== undefined && !STRIPPED_SENSITIVE_ENV.has(k)) env[k] = v;
+      if (v !== undefined && !isAlwaysStrippedEnvKey(k)) env[k] = v;
     }
     for (const [k, v] of Object.entries(spec.extraEnv ?? {})) {
-      if (!STRIPPED_SENSITIVE_ENV.has(k)) env[k] = v;
+      if (!isAlwaysStrippedEnvKey(k)) env[k] = v;
     }
     env.FIELDSTATION_MCP_CONFIG = mcpConfigPath;
     env.FIELDSTATION_RUN_ID = spec.runId;
@@ -78,7 +72,7 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
       command: spec.customCommand.trim(),
       args: [...(spec.customArgs ?? [])],
       env,
-      confinement: spec.container === true ? "container" : "none",
+      confinement: "none",
       fenced: false,
       ownAgent: true,
       mcpConfigPath,

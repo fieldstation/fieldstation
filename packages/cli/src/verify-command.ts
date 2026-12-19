@@ -61,17 +61,27 @@ import {
   DEFAULT_BUILD_META_TAG,
   FieldstationMcpServer,
   Redactor,
+  SAFE_MODEL_SLUG,
   createDefaultExecutorRegistry,
   createSecretStore,
+  isContainerRuntimeKind,
   loadAccessFromKeyring,
   normalizeOrigin,
+  probeContainerEnvironment,
+  runContainerizedExecutor,
   runExecutorAdapter,
   runMcpStdioProxy,
   startMcpLoopbackBridge,
+  startMcpUnixSocketBridge,
+  validateContainerImageRef,
   writeRunNotesAtomic,
   type AccessSettings,
   type AgentOutcome,
   type CdpTransport,
+  type ContainerBridgeInfo,
+  type ContainerCleanupFn,
+  type ContainerProbeExec,
+  type ContainerRuntimeKind,
   type ExecutorRegistry,
   type ProcessLauncher,
   type SecretStore,
@@ -102,6 +112,9 @@ export interface VerifyCommandArgs {
   readonly agentArgs: readonly string[];
   readonly model: string | undefined;
   readonly restricted: boolean;
+  readonly container: boolean;
+  readonly containerRuntime: ContainerRuntimeKind | undefined;
+  readonly containerImage: string | undefined;
   readonly buildMeta: string | undefined;
   readonly credentialSlot: string | undefined;
   readonly ingest: boolean;
@@ -114,6 +127,10 @@ export interface VerifyRuntime {
   readonly secretStore?: SecretStore;
   readonly executorRegistry?: ExecutorRegistry;
   readonly processLauncher?: ProcessLauncher;
+  readonly containerProbe?: ContainerProbeExec;
+  readonly containerCleanup?: ContainerCleanupFn;
+  readonly containerUser?: string;
+  readonly containerBridgeMode?: "unix-socket" | "host-loopback";
   /** Optional programmatic agent session driver (used in deterministic tests). */
   readonly sessionDriver?: (ctx: {
     readonly mcp: FieldstationMcpServer;
@@ -208,6 +225,9 @@ export function parseVerifyCommand(
     "--agent-arg": "many",
     "--model": "one",
     "--restricted": "switch",
+    "--container": "switch",
+    "--container-runtime": "one",
+    "--container-image": "one",
     "--build-meta": "one",
     "--credential-slot": "one",
     "--ingest": "switch",
@@ -295,6 +315,39 @@ export function parseVerifyCommand(
     depth = rawDepth;
   }
 
+  const container = has("--container");
+  const rawContainerRuntime = one("--container-runtime");
+  let containerRuntime: ContainerRuntimeKind | undefined;
+  if (rawContainerRuntime !== undefined) {
+    if (!container) {
+      return { error: "--container-runtime requires --container" };
+    }
+    if (!isContainerRuntimeKind(rawContainerRuntime)) {
+      return {
+        error: `Invalid --container-runtime ${JSON.stringify(rawContainerRuntime)}; expected docker or podman`,
+      };
+    }
+    containerRuntime = rawContainerRuntime;
+  }
+
+  const rawContainerImage = one("--container-image");
+  let containerImage: string | undefined;
+  if (rawContainerImage !== undefined) {
+    if (!container) {
+      return { error: "--container-image requires --container" };
+    }
+    try {
+      containerImage = validateContainerImageRef(rawContainerImage);
+    } catch (e) {
+      return { error: errMessage(e) };
+    }
+  }
+
+  const rawModel = one("--model");
+  if (rawModel !== undefined && !SAFE_MODEL_SLUG.test(rawModel)) {
+    return { error: `Invalid --model value; expected a safe model slug (letters, digits, '.', '_', ':', '/', '-')` };
+  }
+
   const tier: OutputTier = hasJson ? "agent" : hasFull ? "full" : "human";
   return {
     targetKind,
@@ -310,8 +363,11 @@ export function parseVerifyCommand(
     executor: one("--executor") ?? "claude-code",
     agentCmd: one("--agent-cmd"),
     agentArgs: many("--agent-arg"),
-    model: one("--model"),
+    model: rawModel,
     restricted: has("--restricted"),
+    container,
+    containerRuntime,
+    containerImage,
     buildMeta: one("--build-meta"),
     credentialSlot: one("--credential-slot"),
     ingest: has("--ingest"),
@@ -582,6 +638,30 @@ export async function runVerifyCommand(
     }
   }
 
+  // 4b. Fail-closed container runtime & image preflight before launching Chromium or creating a run dir.
+  let resolvedContainerEnv: { readonly runtime: ContainerRuntimeKind; readonly image: string } | undefined;
+  if (args.container && verifyRuntime.sessionDriver === undefined) {
+    if (adapter !== undefined && adapter.supportsHostFencing && args.agentCmd !== undefined && args.agentCmd.trim() !== "") {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `Refusing --container with --agent-cmd on ${adapter.id}: a custom binary cannot guarantee first-class confinement (use --executor own-agent instead)\n`,
+      };
+    }
+    try {
+      resolvedContainerEnv = probeContainerEnvironment({
+        ...(args.containerRuntime !== undefined ? { runtime: args.containerRuntime } : {}),
+        ...(args.containerImage !== undefined ? { image: args.containerImage } : {}),
+        executorId: args.executor,
+        env,
+        ...(verifyRuntime.containerProbe !== undefined ? { probeExec: verifyRuntime.containerProbe } : {}),
+      });
+    } catch (e) {
+      const hint = e instanceof Error && "hint" in e && typeof e.hint === "string" ? `\n${e.hint}` : "";
+      return { code: 1, stdout: "", stderr: `${errMessage(e)}${hint}\n` };
+    }
+  }
+
   // 5. Launch credential-blind browser harness before creating run folder
   let transport: CdpTransport;
   try {
@@ -639,7 +719,7 @@ export async function runVerifyCommand(
   ].join("\n\n");
 
   const tempCfgBase = mkdtempSync(join(tmpdir(), "fieldstation-mcp-cfg-"));
-  let bridge: Awaited<ReturnType<typeof startMcpLoopbackBridge>> | null = null;
+  let bridge: { close(): Promise<void> } | null = null;
 
   try {
     await harness.start();
@@ -649,11 +729,75 @@ export async function runVerifyCommand(
     if (verifyRuntime.sessionDriver !== undefined) {
       const isFenced = args.restricted && (adapter?.supportsHostFencing ?? args.executor === "claude-code");
       ownAgent = args.executor === "own-agent";
-      confinement = isFenced && !ownAgent ? "agent-settings" : "none";
+      confinement =
+        args.container && !ownAgent && (adapter?.supportsHostFencing ?? false)
+          ? "container"
+          : isFenced && !ownAgent
+            ? "agent-settings"
+            : "none";
       outcome = await verifyRuntime.sessionDriver({ mcp, harness, plan, prompt });
+    } else if (args.container) {
+      // Host-owned MCP bridge -> hardened Docker/Podman container.
+      // Linux uses a 0o600 Unix socket file mount; macOS/VM runtimes use authenticated host loopback.
+      const bridgeMode =
+        verifyRuntime.containerBridgeMode ?? (process.platform === "linux" ? "unix-socket" : "host-loopback");
+      let containerBridge: ContainerBridgeInfo;
+      if (bridgeMode === "unix-socket") {
+        const unixBridge = await startMcpUnixSocketBridge(mcp);
+        bridge = unixBridge;
+        containerBridge = {
+          kind: "unix-socket",
+          socketPath: unixBridge.socketPath,
+          socketName: "mcp.sock",
+          token: unixBridge.token,
+        };
+      } else {
+        const loopbackBridge = await startMcpLoopbackBridge(mcp);
+        bridge = loopbackBridge;
+        const port = Number(new URL(loopbackBridge.url).port);
+        containerBridge = {
+          kind: "host-loopback",
+          port,
+          token: loopbackBridge.token,
+        };
+      }
+      const execResult = await runContainerizedExecutor({
+        adapter: adapter!,
+        spec: {
+          runId,
+          prompt,
+          mcpServerCommand: "fst",
+          mcpServerArgs: ["mcp"],
+          configDir: tempCfgBase,
+          workDir: cwd,
+          restricted: args.restricted,
+          container: true,
+          ...(args.model !== undefined ? { model: args.model } : {}),
+          ...(args.agentCmd !== undefined ? { customCommand: args.agentCmd } : {}),
+          ...(args.agentArgs.length > 0 ? { customArgs: args.agentArgs } : {}),
+          ...(depthOverrides.minutes !== undefined ? { timeoutMs: depthOverrides.minutes * 60_000 } : {}),
+          env,
+        },
+        bridge: containerBridge,
+        containerOptions: {
+          ...(args.containerRuntime !== undefined ? { runtime: args.containerRuntime } : {}),
+          ...(args.containerImage !== undefined ? { image: args.containerImage } : {}),
+          ...(resolvedContainerEnv !== undefined ? { resolvedEnvironment: resolvedContainerEnv } : {}),
+          env,
+          ...(verifyRuntime.containerProbe !== undefined ? { probeExec: verifyRuntime.containerProbe } : {}),
+          ...(verifyRuntime.containerCleanup !== undefined ? { cleanupContainer: verifyRuntime.containerCleanup } : {}),
+          ...(verifyRuntime.containerUser !== undefined ? { containerUser: verifyRuntime.containerUser } : {}),
+        },
+        ...(verifyRuntime.processLauncher !== undefined ? { launcher: verifyRuntime.processLauncher } : {}),
+      });
+      outcome = execResult.outcome;
+      confinement = execResult.invocation.confinement;
+      ownAgent = execResult.invocation.ownAgent;
+      executorKind = execResult.invocation.executorKind;
     } else {
       // Live loopback MCP bridge connecting the spawned agent (`fst mcp`) to our in-process harness.
-      bridge = await startMcpLoopbackBridge(mcp);
+      const loopbackBridge = await startMcpLoopbackBridge(mcp);
+      bridge = loopbackBridge;
       const isTsSource = import.meta.url.endsWith(".ts");
       const cliEntry = fileURLToPath(new URL(isTsSource ? "./main.ts" : "./main.js", import.meta.url));
       const mcpServerArgs = isTsSource
@@ -667,8 +811,8 @@ export async function runVerifyCommand(
           mcpServerCommand: process.execPath,
           mcpServerArgs,
           mcpServerEnv: {
-            FIELDSTATION_MCP_URL: bridge.url,
-            FIELDSTATION_MCP_TOKEN: bridge.token,
+            FIELDSTATION_MCP_URL: loopbackBridge.url,
+            FIELDSTATION_MCP_TOKEN: loopbackBridge.token,
           },
           configDir: tempCfgBase,
           workDir: cwd,
@@ -798,7 +942,16 @@ export async function runVerifyCommand(
     const withheldCount = captures.filter((c) => c.withheldReason !== null).length;
     const exitCode = outcome.end === "completed" && !ingestHadProblems ? 0 : 1;
     if (outcome.end !== "completed") {
-      warn(`Verification executor ended with status ${outcome.end}${outcome.summary ? `: ${outcome.summary}` : ""}.`);
+      const safeSummary =
+        outcome.summary !== null
+          ? (() => {
+              const redacted = urlRedactor.redact(outcome.summary);
+              return containsSecret(redacted) || containsPersonalData(redacted)
+                ? "<redacted agent output>"
+                : redacted;
+            })()
+          : null;
+      warn(`Verification executor ended with status ${outcome.end}${safeSummary ? `: ${safeSummary}` : ""}.`);
     }
 
     if (args.tier === "agent") {

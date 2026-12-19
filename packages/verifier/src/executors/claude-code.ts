@@ -14,6 +14,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
+import {
+  EXECUTOR_API_ENV_ALLOWLIST,
+  SAFE_MODEL_SLUG,
+  filterExecutorEnv,
+  validateExecutorRunId,
+} from "./env-policy.ts";
 import type {
   AgentExecutionSpec,
   AgentExecutorAdapter,
@@ -25,57 +31,6 @@ import type {
 export const CLAUDE_CODE_ADAPTER_ID = "claude-code" as const;
 
 const SOURCE_TOOLS = ["Read", "Grep", "Glob"] as const;
-const SAFE_MODEL_SLUG = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,63}$/;
-
-/** Sensitive host credentials always stripped even on unrestricted agent runs. */
-const ALWAYS_STRIPPED_ENV = new Set([
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "GITHUB_PAT",
-  "AWS_SECRET_ACCESS_KEY",
-  "AWS_SESSION_TOKEN",
-]);
-
-/** Safe baseline host env vars forwarded to a fenced agent (never GITHUB_TOKEN / AWS_* / secrets). */
-const SAFE_ENV_ALLOWLIST: readonly string[] = [
-  "PATH",
-  "HOME",
-  "USER",
-  "LOGNAME",
-  "SHELL",
-  "TMPDIR",
-  "LANG",
-  "LC_ALL",
-  "XDG_CONFIG_HOME",
-  "XDG_DATA_HOME",
-  "XDG_CACHE_HOME",
-  "XDG_RUNTIME_DIR",
-  "ANTHROPIC_API_KEY",
-  "ANTHROPIC_BASE_URL",
-  "CLAUDE_CONFIG_DIR",
-];
-
-function filteredEnv(
-  source: Readonly<Record<string, string | undefined>>,
-  extra: Readonly<Record<string, string>> | undefined,
-  restricted: boolean,
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (restricted) {
-    for (const k of SAFE_ENV_ALLOWLIST) {
-      const v = source[k];
-      if (v !== undefined) out[k] = v;
-    }
-  } else {
-    for (const [k, v] of Object.entries(source)) {
-      if (v !== undefined && !ALWAYS_STRIPPED_ENV.has(k)) out[k] = v;
-    }
-  }
-  for (const [k, v] of Object.entries(extra ?? {})) {
-    if (!ALWAYS_STRIPPED_ENV.has(k)) out[k] = v;
-  }
-  return out;
-}
 
 export class ClaudeCodeAdapter implements AgentExecutorAdapter {
   readonly id = CLAUDE_CODE_ADAPTER_ID;
@@ -83,14 +38,16 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
   readonly supportsHostFencing = true;
 
   buildInvocation(spec: AgentExecutionSpec): AgentInvocation {
-    if (spec.restricted && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+    if ((spec.restricted || spec.container === true) && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+      const modeFlag = spec.restricted ? "--restricted" : "--container";
       throw new Error(
-        "Refusing --restricted with --agent-cmd on claude-code: a custom binary cannot guarantee Claude Code settings confinement (use --executor own-agent instead)",
+        `Refusing ${modeFlag} with --agent-cmd on claude-code: a custom binary cannot guarantee Claude Code confinement (use --executor own-agent instead)`,
       );
     }
 
+    const runId = validateExecutorRunId(spec.runId);
     mkdirSync(spec.configDir, { recursive: true, mode: 0o700 });
-    const runCfgDir = mkdtempSync(join(spec.configDir, `${spec.runId}-`));
+    const runCfgDir = mkdtempSync(join(spec.configDir, `${runId}-`));
     const mcpConfigPath = join(runCfgDir, "mcp.json");
     writeFileSync(
       mcpConfigPath,
@@ -156,7 +113,12 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
       executorKind: this.id,
       command: spec.customCommand ?? "claude",
       args,
-      env: filteredEnv(spec.env ?? process.env, spec.extraEnv, spec.restricted),
+      env: filterExecutorEnv(
+        spec.env ?? process.env,
+        EXECUTOR_API_ENV_ALLOWLIST["claude-code"]!,
+        spec.extraEnv,
+        spec.restricted,
+      ),
       ...(isolatedWorkDir !== null ? { cwd: isolatedWorkDir } : {}),
       confinement,
       fenced,

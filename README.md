@@ -126,17 +126,38 @@ pnpm fst retest <run-id> --head-sha <new-40-char-sha> --credential-slot staging-
 pnpm fst publish owner/repo#42 --run-by person --confirm --run <run-id>
 ```
 
-### 3. Bring Your Own Agent (Agent-Agnostic MCP)
+### 3. First-Class Agent Executors & Optional `--container` Confinement
 
-`fst verify` defaults to Claude Code with `--restricted` / `--strict-mcp-config` fencing, and supports **any MCP-capable agent** via `--executor own-agent`:
+`fst verify` ships first-class host-fenced (`--restricted`) adapters for **Claude Code** (`claude-code`), **OpenAI Codex CLI** (`codex`), and **Google Gemini CLI** (`gemini-cli`), plus generic **`own-agent`** for any MCP-capable agent:
 
 ```bash
-pnpm fst verify https://staging.example.com/checkout \
-  --executor own-agent \
-  --agent-cmd codex \
-  --agent-arg exec \
-  --agent-arg --full-auto
+# OpenAI Codex CLI (isolated CODEX_HOME + --sandbox read-only)
+fst verify owner/repo#42 --url https://staging.example.com/checkout \
+  --executor codex --restricted --credential-slot staging-qa
+
+# Google Gemini CLI (strict fieldstation MCP allowlist + --sandbox)
+fst verify owner/repo#42 --url https://staging.example.com/checkout \
+  --executor gemini-cli --restricted --credential-slot staging-qa
+
+# Any other MCP-capable agent (unconfined, own_agent: true)
+fst verify https://staging.example.com/checkout \
+  --executor own-agent --agent-cmd my-agent --agent-arg --full-auto
 ```
+
+For OS/container isolation (`confinement: "container"` → `guarantees.confined: true`), build the reference non-root image ([`docker/verifier-agent.Dockerfile`](docker/verifier-agent.Dockerfile)) and pass `--container` (Chromium, staging cookies, and OS Keychain stay 100% on the host and connect over a per-run `0o600` Unix domain socket with a 256-bit Bearer token):
+
+```bash
+# Build reference non-root agent image (opt into the agent CLI you use)
+docker build -f docker/verifier-agent.Dockerfile \
+  --build-arg INSTALL_CLAUDE=true \
+  -t fieldstation/verifier-agent:v0.2.0 .
+
+# Run agent inside a hardened read-only container (--cap-drop=ALL, non-root, zero host $HOME)
+fst verify owner/repo#42 --url https://staging.example.com/checkout \
+  --executor claude-code --container --credential-slot staging-qa
+```
+
+If Docker/Podman or the target image is unavailable, `--container` fails closed with a diagnostic pointing to `fst doctor` (never silently downgrading to host execution).
 
 ---
 
