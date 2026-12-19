@@ -121,8 +121,12 @@ export async function startMcpLoopbackBridge(
   const server = createMcpBridgeServer(mcp, token);
 
   await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => resolve());
+    const onError = (err: Error) => reject(err);
+    server.once("error", onError);
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", onError);
+      resolve();
+    });
   });
   const addr = server.address();
   if (addr === null || typeof addr === "string") {
@@ -158,11 +162,21 @@ export async function startMcpUnixSocketBridge(
 
   try {
     await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(socketPath, () => resolve());
+      const onError = (err: Error) => reject(err);
+      server.once("error", onError);
+      server.listen(socketPath, () => {
+        server.off("error", onError);
+        resolve();
+      });
     });
     chmodSync(socketPath, 0o600);
   } catch (err) {
+    try {
+      server.closeAllConnections?.();
+      server.close();
+    } catch {
+      // ignore close errors during startup rollback
+    }
     rmSync(socketDir, { recursive: true, force: true });
     throw err;
   }
@@ -216,6 +230,13 @@ function postOverUnixSocket(
   });
 }
 
+const ALLOWED_LOOPBACK_HOSTS = new Set([
+  "127.0.0.1",
+  "localhost",
+  "host.docker.internal",
+  "host.containers.internal",
+]);
+
 /**
  * Stdio JSON-RPC proxy (`fst mcp`) forwarding line-delimited MCP messages from
  * an agent subprocess or container to the live `McpLoopbackBridge` or
@@ -232,13 +253,17 @@ export async function runMcpStdioProxy(
   let socketPath = "";
   if (isUnixSocket) {
     socketPath = bridgeUrl.slice("unix://".length);
-    if (!socketPath.startsWith("/")) {
-      throw new Error("Unix MCP bridge URL must specify an absolute socket path (unix:///...)");
+    if (
+      !socketPath.startsWith("/") ||
+      socketPath.includes("\0") ||
+      socketPath.split("/").includes("..")
+    ) {
+      throw new Error("Unix MCP bridge URL must specify a clean absolute socket path (unix:///...)");
     }
   } else {
     const parsedUrl = new URL(bridgeUrl);
-    if (parsedUrl.hostname !== "127.0.0.1" && parsedUrl.hostname !== "localhost") {
-      throw new Error("MCP bridge URL must be on loopback (127.0.0.1) or a Unix socket (unix://)");
+    if (!ALLOWED_LOOPBACK_HOSTS.has(parsedUrl.hostname)) {
+      throw new Error("MCP bridge URL must be on loopback (127.0.0.1 / host.docker.internal) or a Unix socket (unix://)");
     }
   }
 

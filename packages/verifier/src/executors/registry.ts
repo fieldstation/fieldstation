@@ -20,7 +20,7 @@ export type ProcessLauncher = (
   options: { readonly cwd: string; readonly timeoutMs: number },
 ) => Promise<RawProcessOutput>;
 
-/** Registry of agent executor adapters (ships with `claude-code` and `own-agent`). */
+/** Registry of agent executor adapters (ships with `claude-code`, `codex`, `gemini-cli`, and `own-agent`). */
 export class ExecutorRegistry {
   readonly #adapters = new Map<string, AgentExecutorAdapter>();
 

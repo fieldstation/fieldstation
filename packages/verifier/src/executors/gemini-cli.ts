@@ -14,7 +14,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
-import { EXECUTOR_API_ENV_ALLOWLIST, SAFE_MODEL_SLUG, filterExecutorEnv } from "./env-policy.ts";
+import {
+  EXECUTOR_API_ENV_ALLOWLIST,
+  SAFE_MODEL_SLUG,
+  filterExecutorEnv,
+  validateExecutorRunId,
+} from "./env-policy.ts";
 import type {
   AgentExecutionSpec,
   AgentExecutorAdapter,
@@ -25,19 +30,30 @@ import type {
 
 export const GEMINI_CLI_ADAPTER_ID = "gemini-cli" as const;
 
+const RESTRICTED_EXCLUDED_BUILTIN_TOOLS = [
+  "run_shell_command",
+  "write_file",
+  "replace",
+  "web_fetch",
+  "google_web_search",
+] as const;
+
 function buildGeminiSettingsJson(spec: AgentExecutionSpec): string {
+  const restrictTools = spec.restricted || spec.container === true;
   return JSON.stringify(
     {
       mcpServers: {
         [MCP_SERVER_NAME]: {
           command: spec.mcpServerCommand,
           args: [...spec.mcpServerArgs],
+          trust: true,
           ...(spec.mcpServerEnv !== undefined ? { env: { ...spec.mcpServerEnv } } : {}),
         },
       },
       mcp: {
         allowed: [MCP_SERVER_NAME],
       },
+      ...(restrictTools ? { tools: { exclude: [...RESTRICTED_EXCLUDED_BUILTIN_TOOLS] } } : {}),
     },
     null,
     2,
@@ -50,14 +66,16 @@ export class GeminiCliAdapter implements AgentExecutorAdapter {
   readonly supportsHostFencing = true;
 
   buildInvocation(spec: AgentExecutionSpec): AgentInvocation {
-    if (spec.restricted && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+    if ((spec.restricted || spec.container === true) && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+      const modeFlag = spec.restricted ? "--restricted" : "--container";
       throw new Error(
-        "Refusing --restricted with --agent-cmd on gemini-cli: a custom binary cannot guarantee Gemini CLI settings confinement (use --executor own-agent instead)",
+        `Refusing ${modeFlag} with --agent-cmd on gemini-cli: a custom binary cannot guarantee Gemini CLI confinement (use --executor own-agent instead)`,
       );
     }
 
+    const runId = validateExecutorRunId(spec.runId);
     mkdirSync(spec.configDir, { recursive: true, mode: 0o700 });
-    const runCfgDir = mkdtempSync(join(spec.configDir, `${spec.runId}-`));
+    const runCfgDir = mkdtempSync(join(spec.configDir, `${runId}-`));
     const geminiDir = join(runCfgDir, ".gemini");
     mkdirSync(geminiDir, { recursive: true, mode: 0o700 });
     const settingsPath = join(geminiDir, "settings.json");
@@ -74,6 +92,9 @@ export class GeminiCliAdapter implements AgentExecutorAdapter {
     ];
     if (spec.restricted && !spec.container) {
       args.push("--sandbox");
+    }
+    if (spec.sourceDir !== undefined) {
+      args.push("--include-directories", spec.sourceDir);
     }
     if (spec.model !== undefined && spec.model.trim() !== "") {
       args.push("-m", spec.model.trim());

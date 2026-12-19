@@ -8,9 +8,11 @@ export {
   SAFE_MODEL_SLUG,
   filterExecutorEnv,
   isAlwaysStrippedEnvKey,
+  validateExecutorRunId,
 } from "./env-policy.ts";
 export {
   CONTAINER_RUNTIMES,
+  ContainerInterruptedError,
   ContainerUnavailableError,
   DEFAULT_CONTAINER_IMAGE,
   buildContainerizedInvocation,

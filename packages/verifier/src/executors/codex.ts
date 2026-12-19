@@ -15,7 +15,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
-import { EXECUTOR_API_ENV_ALLOWLIST, SAFE_MODEL_SLUG, filterExecutorEnv } from "./env-policy.ts";
+import {
+  EXECUTOR_API_ENV_ALLOWLIST,
+  SAFE_MODEL_SLUG,
+  filterExecutorEnv,
+  validateExecutorRunId,
+} from "./env-policy.ts";
 import type {
   AgentExecutionSpec,
   AgentExecutorAdapter,
@@ -87,19 +92,21 @@ export class CodexAdapter implements AgentExecutorAdapter {
   readonly supportsHostFencing = true;
 
   buildInvocation(spec: AgentExecutionSpec): AgentInvocation {
-    if (spec.restricted && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+    if ((spec.restricted || spec.container === true) && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+      const modeFlag = spec.restricted ? "--restricted" : "--container";
       throw new Error(
-        "Refusing --restricted with --agent-cmd on codex: a custom binary cannot guarantee Codex settings confinement (use --executor own-agent instead)",
+        `Refusing ${modeFlag} with --agent-cmd on codex: a custom binary cannot guarantee Codex confinement (use --executor own-agent instead)`,
       );
     }
 
+    const runId = validateExecutorRunId(spec.runId);
     mkdirSync(spec.configDir, { recursive: true, mode: 0o700 });
-    const runCfgDir = mkdtempSync(join(spec.configDir, `${spec.runId}-`));
+    const runCfgDir = mkdtempSync(join(spec.configDir, `${runId}-`));
     const configTomlPath = join(runCfgDir, "config.toml");
     writeFileSync(configTomlPath, buildCodexConfigToml(spec), { mode: 0o600 });
 
-    const args: string[] = ["exec", "--json"];
-    if (spec.restricted) {
+    const args: string[] = ["exec", "--ephemeral", "--skip-git-repo-check", "--json"];
+    if (spec.restricted && !spec.container) {
       args.push("--sandbox", "read-only");
     }
     if (spec.model !== undefined && spec.model.trim() !== "") {
@@ -108,7 +115,7 @@ export class CodexAdapter implements AgentExecutorAdapter {
     if (spec.sourceDir !== undefined) {
       args.push("--cd", spec.sourceDir);
     }
-    args.push(spec.prompt);
+    args.push("--", spec.prompt);
 
     const confined = spec.container === true;
     const fenced = !confined && spec.restricted;
