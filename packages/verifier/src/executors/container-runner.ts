@@ -4,12 +4,19 @@
 // - Keeps Chromium, staging cookies, and OS Keychain 100% on the host.
 // - Runs the agent inside an ephemeral `--rm` container with:
 //     --cap-drop=ALL, --security-opt=no-new-privileges, --read-only,
-//     bounded --tmpfs /tmp, --pids-limit, --memory, non-root --user.
+//     bounded --tmpfs /tmp, --pids-limit, --memory, non-root --user,
+//     and --userns=keep-id on Podman.
 // - Never mounts host $HOME, ~/.ssh, OS keyrings, or docker/podman sockets.
+// - On Linux Unix-socket mode, bind-mounts ONLY the 0o600 socket file (never
+//   a writable host temp directory, preserving --read-only & noexec).
+// - On macOS/VM host-loopback mode, connects via host.docker.internal /
+//   host.containers.internal with a per-run 256-bit Bearer token.
 // - Mounts `sourceDir` read-only (`:ro`) ONLY when explicitly provided.
 // - Forwards ONLY the selected first-class adapter's model API env vars via
 //   value-less `-e KEY` flags (never printing API keys on container CLI argv,
 //   never forwarding GITHUB_TOKEN, GH_TOKEN, AWS_*, or staging credentials).
+// - Forces `restricted: true` on first-class adapters inside containers and
+//   refuses `--agent-cmd` override.
 // - Fails closed if Docker/Podman or the target image is unavailable (zero
 //   silent host fallback).
 // - Emits `confinement: "container"` ONLY when a first-class adapter executes
@@ -17,8 +24,8 @@
 //   so `guarantees.confined` is never overclaimed.
 
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { readFileSync, rmSync } from "node:fs";
+import { dirname, isAbsolute, relative, resolve } from "node:path";
 
 import { EXECUTOR_API_ENV_ALLOWLIST, isAlwaysStrippedEnvKey } from "./env-policy.ts";
 import { runExecutorAdapter, type ProcessLauncher } from "./registry.ts";
@@ -32,10 +39,26 @@ import type {
 export const CONTAINER_RUNTIMES = ["docker", "podman"] as const;
 export type ContainerRuntimeKind = (typeof CONTAINER_RUNTIMES)[number];
 
-export const DEFAULT_CONTAINER_IMAGE = "fieldstation/verifier-agent:v0.2.0" as const;
+function readDefaultContainerImage(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
+      version?: unknown;
+    };
+    if (typeof pkg.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version)) {
+      return `fieldstation/verifier-agent:v${pkg.version}`;
+    }
+  } catch {
+    // Fall back below.
+  }
+  return "fieldstation/verifier-agent:v0.2.0";
+}
+
+export const DEFAULT_CONTAINER_IMAGE: string = readDefaultContainerImage();
 
 const SAFE_IMAGE_REF = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/;
 const SAFE_RUN_ID = /[^A-Za-z0-9_.-]/g;
+const STRICT_NON_ROOT_USER = /^[1-9][0-9]*:[1-9][0-9]*$/;
+const SAFE_SOCKET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const CONTAINER_CFG_MOUNT = "/run/fieldstation/cfg";
 const CONTAINER_SOCK_MOUNT = "/run/fieldstation/sock";
@@ -45,10 +68,33 @@ const CONTAINER_MCP_ARGS = ["mcp"] as const;
 
 /** API-only env vars forwarded into containers (excluding host-path config vars). */
 const CONTAINER_API_ENV_KEYS: Readonly<Record<string, readonly string[]>> = {
-  "claude-code": ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL"],
-  codex: ["OPENAI_API_KEY", "OPENAI_BASE_URL"],
+  "claude-code": ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN"],
+  codex: ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"],
   "gemini-cli": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
 };
+
+/** Build arg name in docker/verifier-agent.Dockerfile per first-class executor. */
+const ADAPTER_DOCKER_BUILD_ARG: Readonly<Record<string, string>> = {
+  "claude-code": "INSTALL_CLAUDE=true",
+  codex: "INSTALL_CODEX=true",
+  "gemini-cli": "INSTALL_GEMINI=true",
+};
+
+/** Host CLI env keys needed by `docker` / `podman` itself (NEVER passed into container unless `-e`-listed). */
+const HOST_CLIENT_ENV_KEYS: readonly string[] = [
+  "PATH",
+  "HOME",
+  "USER",
+  "DOCKER_HOST",
+  "DOCKER_CONFIG",
+  "DOCKER_CONTEXT",
+  "DOCKER_CERT_PATH",
+  "DOCKER_TLS_VERIFY",
+  "CONTAINER_HOST",
+  "XDG_RUNTIME_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_DATA_HOME",
+];
 
 export interface ContainerExecResult {
   readonly status: number;
@@ -60,27 +106,42 @@ export interface ContainerExecResult {
 export type ContainerProbeExec = (
   command: string,
   args: readonly string[],
+  options?: { readonly env?: Readonly<Record<string, string | undefined>> },
 ) => ContainerExecResult;
 
-export type ContainerCleanupFn = (runtime: ContainerRuntimeKind, containerName: string) => void;
+export type ContainerCleanupFn = (
+  runtime: ContainerRuntimeKind,
+  containerName: string,
+  options?: { readonly env?: Readonly<Record<string, string | undefined>> },
+) => void;
 
 export interface ContainerOptions {
   readonly runtime?: ContainerRuntimeKind;
   readonly image?: string;
+  readonly executorId?: string;
   readonly sourceDir?: string;
   readonly pidsLimit?: number;
   readonly tmpfsSizeMb?: number;
   readonly memoryMb?: number;
   readonly containerUser?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly resolvedEnvironment?: { readonly runtime: ContainerRuntimeKind; readonly image: string };
   readonly probeExec?: ContainerProbeExec;
   readonly cleanupContainer?: ContainerCleanupFn;
 }
 
-export interface ContainerBridgeInfo {
-  readonly socketDir: string;
-  readonly socketName: string;
-  readonly token: string;
-}
+export type ContainerBridgeInfo =
+  | {
+      readonly kind: "unix-socket";
+      readonly socketPath: string;
+      readonly socketName: string;
+      readonly token: string;
+    }
+  | {
+      readonly kind: "host-loopback";
+      readonly port: number;
+      readonly token: string;
+    };
 
 export class ContainerUnavailableError extends Error {
   readonly hint: string;
@@ -88,6 +149,15 @@ export class ContainerUnavailableError extends Error {
     super(message);
     this.name = "ContainerUnavailableError";
     this.hint = hint;
+  }
+}
+
+export class ContainerInterruptedError extends Error {
+  readonly signal: NodeJS.Signals;
+  constructor(signal: NodeJS.Signals) {
+    super(`Containerized verification aborted by ${signal}`);
+    this.name = "ContainerInterruptedError";
+    this.signal = signal;
   }
 }
 
@@ -103,10 +173,22 @@ export function validateContainerImageRef(raw: string): string {
   return trimmed;
 }
 
-function defaultProbeExec(command: string, args: readonly string[]): ContainerExecResult {
+function assertMountPathSafe(hostPath: string, label: string): string {
+  if (hostPath === "" || hostPath.includes(":") || hostPath.includes("\0")) {
+    throw new Error(`Refusing unsafe host mount path for ${label} (contains ':' or NUL)`);
+  }
+  return hostPath;
+}
+
+function defaultProbeExec(
+  command: string,
+  args: readonly string[],
+  options?: { readonly env?: Readonly<Record<string, string | undefined>> },
+): ContainerExecResult {
   try {
     const stdout = execFileSync(command, [...args], {
       encoding: "utf8",
+      env: options?.env ?? process.env,
       stdio: ["ignore", "pipe", "pipe"],
       timeout: 10_000,
     });
@@ -133,9 +215,14 @@ function defaultProbeExec(command: string, args: readonly string[]): ContainerEx
   }
 }
 
-function defaultCleanupContainer(runtime: ContainerRuntimeKind, containerName: string): void {
+function defaultCleanupContainer(
+  runtime: ContainerRuntimeKind,
+  containerName: string,
+  options?: { readonly env?: Readonly<Record<string, string | undefined>> },
+): void {
   try {
     execFileSync(runtime, ["rm", "-f", containerName], {
+      env: options?.env ?? process.env,
       stdio: ["ignore", "ignore", "ignore"],
       timeout: 5_000,
     });
@@ -145,16 +232,18 @@ function defaultCleanupContainer(runtime: ContainerRuntimeKind, containerName: s
 }
 
 function resolveNonRootUser(explicit?: string): string {
-  if (explicit !== undefined && explicit.trim() !== "") {
+  if (explicit !== undefined) {
     const trimmed = explicit.trim();
-    if (trimmed === "0" || trimmed === "root" || trimmed.startsWith("0:") || trimmed.startsWith("root:")) {
-      throw new Error("Container confinement refuses running as root user (UID 0)");
+    if (!STRICT_NON_ROOT_USER.test(trimmed)) {
+      throw new Error(
+        `Container confinement requires a numeric non-root UID:GID (e.g. "1000:1000"); refused ${JSON.stringify(explicit)}`,
+      );
     }
     return trimmed;
   }
   const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
   const gid = typeof process.getgid === "function" ? process.getgid() : 1000;
-  if (uid === 0 || gid === 0) {
+  if (uid <= 0 || gid <= 0) {
     return "65532:65532";
   }
   return `${uid}:${gid}`;
@@ -162,30 +251,34 @@ function resolveNonRootUser(explicit?: string): string {
 
 /**
  * Verifies container runtime availability and target image presence.
+ * Uses plain `<runtime> info` so both Docker and Podman are probed accurately.
  * Fails closed with an actionable error pointing to `fst doctor` — never falls
  * back silently to host execution.
  */
 export function probeContainerEnvironment(options: {
   readonly runtime?: ContainerRuntimeKind;
   readonly image?: string;
+  readonly executorId?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
   readonly probeExec?: ContainerProbeExec;
 }): { readonly runtime: ContainerRuntimeKind; readonly image: string } {
   const exec = options.probeExec ?? defaultProbeExec;
   const image = validateContainerImageRef(options.image ?? DEFAULT_CONTAINER_IMAGE);
   const candidates: readonly ContainerRuntimeKind[] =
     options.runtime !== undefined ? [options.runtime] : CONTAINER_RUNTIMES;
+  const execOpts = options.env !== undefined ? { env: options.env } : undefined;
 
   let resolvedRuntime: ContainerRuntimeKind | null = null;
   let lastFailure = "";
 
   for (const candidate of candidates) {
-    const ver = exec(candidate, ["--version"]);
+    const ver = exec(candidate, ["--version"], execOpts);
     if (ver.errorCode === "ENOENT" || ver.status !== 0) {
       lastFailure = `${candidate} binary not found`;
       continue;
     }
-    const info = exec(candidate, ["info", "--format", "{{.OSType}}"]);
-    if (info.status !== 0) {
+    const info = exec(candidate, ["info"], execOpts);
+    if (info.errorCode !== undefined || info.status !== 0) {
       lastFailure = `${candidate} daemon is not running or inaccessible`;
       continue;
     }
@@ -201,11 +294,12 @@ export function probeContainerEnvironment(options: {
     );
   }
 
-  const inspect = exec(resolvedRuntime, ["image", "inspect", image]);
+  const inspect = exec(resolvedRuntime, ["image", "inspect", image], execOpts);
   if (inspect.status !== 0) {
+    const buildArg = ADAPTER_DOCKER_BUILD_ARG[options.executorId ?? "claude-code"] ?? "INSTALL_CLAUDE=true";
     throw new ContainerUnavailableError(
       `Container image ${image} is not available in ${resolvedRuntime}; refusing silent host fallback.`,
-      `Build the reference image with \`${resolvedRuntime} build -f docker/verifier-agent.Dockerfile -t ${image} .\` or pass --container-image <ref>, then run \`fst doctor\`.`,
+      `Build the reference image with \`${resolvedRuntime} build -f docker/verifier-agent.Dockerfile --build-arg ${buildArg} -t ${image} .\` or pass --container-image <ref>, then run \`fst doctor\`.`,
     );
   }
 
@@ -213,6 +307,7 @@ export function probeContainerEnvironment(options: {
 }
 
 function rewriteHostConfigPath(value: string, hostCfgDir: string): string {
+  if (!isAbsolute(value)) return value;
   const rel = relative(hostCfgDir, value);
   if (rel === "") return CONTAINER_CFG_MOUNT;
   if (!rel.startsWith("..") && !rel.startsWith("/")) {
@@ -223,7 +318,7 @@ function rewriteHostConfigPath(value: string, hostCfgDir: string): string {
 
 /**
  * Wraps an adapter's `AgentInvocation` into a hardened Docker/Podman `run`
- * invocation connected to the host's `0o600` Unix domain socket MCP bridge.
+ * invocation connected to the host's authenticated MCP bridge.
  */
 export function buildContainerizedInvocation(options: {
   readonly adapter: AgentExecutorAdapter;
@@ -234,33 +329,63 @@ export function buildContainerizedInvocation(options: {
   readonly containerOptions?: ContainerOptions;
 }): { readonly invocation: AgentInvocation; readonly containerName: string } {
   const { adapter, spec, runtime, image, bridge, containerOptions } = options;
-  const containerSocketUrl = `unix://${CONTAINER_SOCK_MOUNT}/${bridge.socketName}`;
 
-  // Ask the adapter to build its ephemeral 0o600 MCP config using the container-side `fst mcp` + socket URL.
+  // Validate containerUser, image, and mount paths BEFORE creating any ephemeral files on disk.
+  const containerUser = resolveNonRootUser(containerOptions?.containerUser);
+  const validatedImage = validateContainerImageRef(image);
+  const resolvedSourceDir =
+    containerOptions?.sourceDir !== undefined
+      ? assertMountPathSafe(resolve(containerOptions.sourceDir), "sourceDir")
+      : undefined;
+
+  let containerBridgeUrl: string;
+  let socketMountArg: string | null = null;
+  if (bridge.kind === "unix-socket") {
+    if (!SAFE_SOCKET_NAME.test(bridge.socketName)) {
+      throw new Error(`Invalid container socket name ${JSON.stringify(bridge.socketName)}`);
+    }
+    const safeSocketPath = assertMountPathSafe(resolve(bridge.socketPath), "MCP Unix socket");
+    containerBridgeUrl = `unix://${CONTAINER_SOCK_MOUNT}/${bridge.socketName}`;
+    // Mount ONLY the socket file itself (never a writable host parent directory).
+    socketMountArg = `${safeSocketPath}:${CONTAINER_SOCK_MOUNT}/${bridge.socketName}:rw`;
+  } else {
+    if (!Number.isInteger(bridge.port) || bridge.port <= 0 || bridge.port > 65535) {
+      throw new Error(`Invalid host-loopback MCP bridge port: ${String(bridge.port)}`);
+    }
+    const hostGateway = runtime === "podman" ? "host.containers.internal" : "host.docker.internal";
+    containerBridgeUrl = `http://${hostGateway}:${bridge.port}/mcp`;
+  }
+
+  // First-class adapters are always invoked with restricted: true inside containers so MCP/tool fences stay active.
   const innerSpec: AgentExecutionSpec = {
     ...spec,
+    restricted: adapter.supportsHostFencing ? true : spec.restricted,
     mcpServerCommand: CONTAINER_MCP_CMD,
     mcpServerArgs: [...CONTAINER_MCP_ARGS],
     mcpServerEnv: {
-      FIELDSTATION_MCP_URL: containerSocketUrl,
+      FIELDSTATION_MCP_URL: containerBridgeUrl,
       FIELDSTATION_MCP_TOKEN: bridge.token,
     },
     container: true,
-    // Keep sourceDir container-mapped when explicitly mounted read-only.
-    ...(containerOptions?.sourceDir !== undefined ? { sourceDir: CONTAINER_WORK_DIR } : {}),
+    ...(resolvedSourceDir !== undefined ? { sourceDir: CONTAINER_WORK_DIR } : {}),
   };
 
   const inner = adapter.buildInvocation(innerSpec);
   const hostCfgDir = inner.cleanupPaths[0] ?? dirname(inner.mcpConfigPath);
-  const containerCfgPath = rewriteHostConfigPath(inner.mcpConfigPath, hostCfgDir);
+  try {
+    assertMountPathSafe(hostCfgDir, "ephemeral MCP config directory");
+  } catch (err) {
+    for (const p of inner.cleanupPaths) rmSync(p, { recursive: true, force: true });
+    throw err;
+  }
 
+  const containerCfgPath = rewriteHostConfigPath(inner.mcpConfigPath, hostCfgDir);
   const safeId = spec.runId.replace(SAFE_RUN_ID, "-").slice(0, 48) || "run";
   const containerName = `fst-verify-${safeId}`;
 
   const pidsLimit = containerOptions?.pidsLimit ?? 256;
   const tmpfsSizeMb = containerOptions?.tmpfsSizeMb ?? 128;
   const memoryMb = containerOptions?.memoryMb ?? 2048;
-  const containerUser = resolveNonRootUser(containerOptions?.containerUser);
 
   const dockerArgs: string[] = [
     "run",
@@ -280,23 +405,31 @@ export function buildContainerizedInvocation(options: {
     CONTAINER_WORK_DIR,
     "-v",
     `${hostCfgDir}:${CONTAINER_CFG_MOUNT}:ro`,
-    "-v",
-    `${bridge.socketDir}:${CONTAINER_SOCK_MOUNT}:rw`,
   ];
 
-  if (containerOptions?.sourceDir !== undefined) {
-    dockerArgs.push("-v", `${resolve(containerOptions.sourceDir)}:${CONTAINER_WORK_DIR}:ro`);
+  if (runtime === "podman") {
+    dockerArgs.push("--userns=keep-id");
+  }
+
+  if (socketMountArg !== null) {
+    dockerArgs.push("-v", socketMountArg);
+  } else if (runtime === "docker") {
+    dockerArgs.push("--add-host=host.docker.internal:host-gateway");
+  }
+
+  if (resolvedSourceDir !== undefined) {
+    dockerArgs.push("-v", `${resolvedSourceDir}:${CONTAINER_WORK_DIR}:ro`);
   } else {
     dockerArgs.push("--tmpfs=/work:ro,size=1m");
   }
 
-  // Forward ONLY the adapter's model API keys via value-less `-e KEY` flags (never on argv!).
+  // Host env for the `docker`/`podman` CLI binary itself (NOT injected into the container unless `-e`-listed).
   const hostEnv = spec.env ?? process.env;
   const childEnv: Record<string, string> = {};
-  if (hostEnv.PATH !== undefined) childEnv.PATH = hostEnv.PATH;
-  if (hostEnv.DOCKER_HOST !== undefined) childEnv.DOCKER_HOST = hostEnv.DOCKER_HOST;
-  if (hostEnv.CONTAINER_HOST !== undefined) childEnv.CONTAINER_HOST = hostEnv.CONTAINER_HOST;
-  if (hostEnv.XDG_RUNTIME_DIR !== undefined) childEnv.XDG_RUNTIME_DIR = hostEnv.XDG_RUNTIME_DIR;
+  for (const key of HOST_CLIENT_ENV_KEYS) {
+    const val = hostEnv[key];
+    if (val !== undefined) childEnv[key] = val;
+  }
 
   const containerEnvEntries: Record<string, string> = {
     HOME: "/tmp",
@@ -329,14 +462,14 @@ export function buildContainerizedInvocation(options: {
     }
   }
 
-  // Rewrite any host config path references in inner adapter args to the read-only container mount path.
+  // Rewrite only absolute host config paths in inner adapter args to the read-only container mount path.
   const rewrittenInnerArgs = inner.args.map((arg) => rewriteHostConfigPath(arg, hostCfgDir));
 
-  dockerArgs.push(image, inner.command, ...rewrittenInnerArgs);
+  dockerArgs.push(validatedImage, inner.command, ...rewrittenInnerArgs);
 
-  // Honest provenance (Hard Invariant #4): emit confinement: "container" ONLY for first-class adapters.
+  // Honest provenance (Hard Invariant #4): emit confinement: "container" ONLY for first-class adapters with no customCommand.
   // `own-agent` stays `ownAgent: true` and `confinement: "none"` so `guarantees.confined` is never overclaimed.
-  const isFirstClass = !inner.ownAgent && adapter.supportsHostFencing;
+  const isFirstClass = !inner.ownAgent && adapter.supportsHostFencing && !spec.customCommand;
 
   const invocation: AgentInvocation = {
     executorKind: inner.executorKind,
@@ -371,11 +504,16 @@ export async function runContainerizedExecutor(options: {
   readonly image: string;
   readonly containerName: string;
 }> {
-  const { runtime, image } = probeContainerEnvironment({
-    ...(options.containerOptions?.runtime !== undefined ? { runtime: options.containerOptions.runtime } : {}),
-    ...(options.containerOptions?.image !== undefined ? { image: options.containerOptions.image } : {}),
-    ...(options.containerOptions?.probeExec !== undefined ? { probeExec: options.containerOptions.probeExec } : {}),
-  });
+  const probeEnv = options.containerOptions?.env ?? options.spec.env;
+  const { runtime, image } =
+    options.containerOptions?.resolvedEnvironment ??
+    probeContainerEnvironment({
+      ...(options.containerOptions?.runtime !== undefined ? { runtime: options.containerOptions.runtime } : {}),
+      ...(options.containerOptions?.image !== undefined ? { image: options.containerOptions.image } : {}),
+      executorId: options.adapter.id,
+      ...(probeEnv !== undefined ? { env: probeEnv } : {}),
+      ...(options.containerOptions?.probeExec !== undefined ? { probeExec: options.containerOptions.probeExec } : {}),
+    });
 
   const { invocation, containerName } = buildContainerizedInvocation({
     adapter: options.adapter,
@@ -391,16 +529,21 @@ export async function runContainerizedExecutor(options: {
   const forceStopContainer = () => {
     if (cleanedUpContainer) return;
     cleanedUpContainer = true;
-    cleanupContainer(runtime, containerName);
+    cleanupContainer(runtime, containerName, probeEnv !== undefined ? { env: probeEnv } : undefined);
   };
 
-  const onSignal = () => {
+  let interruptedSignal: NodeJS.Signals | null = null;
+  const onSigint = () => {
+    interruptedSignal = "SIGINT";
     forceStopContainer();
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  const onSigterm = () => {
+    interruptedSignal = "SIGTERM";
+    forceStopContainer();
+  };
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
 
-  // Use a lightweight adapter proxy so `runExecutorAdapter` handles launcher timeout & cleanup uniformly.
   const containerAdapter: AgentExecutorAdapter = {
     id: options.adapter.id,
     displayName: `${options.adapter.displayName} (container)`,
@@ -411,6 +554,9 @@ export async function runContainerizedExecutor(options: {
 
   try {
     const result = await runExecutorAdapter(containerAdapter, options.spec, options.launcher);
+    if (interruptedSignal !== null) {
+      throw new ContainerInterruptedError(interruptedSignal);
+    }
     if (result.outcome.end === "timed_out") {
       forceStopContainer();
     }
@@ -425,8 +571,8 @@ export async function runContainerizedExecutor(options: {
     forceStopContainer();
     throw err;
   } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
     for (const p of invocation.cleanupPaths) {
       rmSync(p, { recursive: true, force: true });
     }

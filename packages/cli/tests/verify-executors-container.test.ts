@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { after, describe, test } from "node:test";
 
 import { guaranteesLine, type VerificationEvidenceBundle } from "@fieldstation/core";
+import { containsPersonalData, containsSecret } from "@fieldstation/github";
 import {
   MemorySecretStore,
   runMcpStdioProxy,
@@ -30,7 +31,16 @@ class FakeTransport implements CdpTransport {
     if (method === "Target.attachToTarget") return { sessionId: "s1" };
     if (method === "Runtime.evaluate") {
       const expr = String(params?.expression ?? "");
-      if (expr.includes("meta[name=")) return { result: { value: HEAD_SHA } };
+      if (expr.includes("querySelectorAll('meta')")) {
+        return {
+          result: {
+            value: {
+              url: "https://staging.example.com/checkout",
+              contents: [HEAD_SHA],
+            },
+          },
+        };
+      }
       return { result: { value: "https://staging.example.com/checkout" } };
     }
     if (method === "Page.captureScreenshot") {
@@ -54,7 +64,7 @@ function makeOkContainerProbe(): ContainerProbeExec {
 }
 
 describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --container confinement (#19)", () => {
-  test("executes --executor codex --restricted and --executor gemini-cli --restricted end-to-end and seals honest bundles", async () => {
+  test("executes --executor codex --restricted, --executor gemini-cli --restricted, and unrestricted runs with honest bundles", async () => {
     const tenantDir = join(dir, "tenant-executors");
     const store = new MemorySecretStore();
     await saveAccessToKeyring(store, "staging-qa", {
@@ -62,7 +72,7 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
       basicAuth: { username: "qa", password: "top-secret-password" },
     });
 
-    // 1. Codex restricted
+    // 1. Codex --restricted
     const codexRes = await runCli(
       [
         "verify",
@@ -91,6 +101,7 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
           processLauncher: async (inv) => {
             assert.equal(inv.command, "codex");
             assert.equal(inv.confinement, "agent-settings");
+            assert.ok(inv.args.includes("--skip-git-repo-check"));
             assert.equal(inv.env.GITHUB_TOKEN, undefined);
             return {
               exitCode: 0,
@@ -112,7 +123,53 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
     assert.equal(codexBundle.execution.guarantees.fenced, true);
     assert.equal(codexBundle.execution.guarantees.passwords_hidden_count, 1);
 
-    // 2. Gemini CLI unrestricted -> confinement: "none" and passwords_hidden_count: 0
+    // 2. Gemini CLI --restricted
+    const geminiFencedRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/checkout",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        HEAD_SHA,
+        "--credential-slot",
+        "staging-qa",
+        "--executor",
+        "gemini-cli",
+        "--restricted",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice", GEMINI_API_KEY: "AIza-test", GITHUB_TOKEN: "ghp_neverleak0000000000000000000000" },
+        verifyRuntime: {
+          runId: "verify-gemini-fenced",
+          transport: new FakeTransport(),
+          secretStore: store,
+          now: () => "2026-12-18T12:03:00Z",
+          processLauncher: async (inv) => {
+            assert.equal(inv.command, "gemini");
+            assert.equal(inv.confinement, "agent-settings");
+            assert.ok(inv.args.includes("--sandbox"));
+            return {
+              exitCode: 0,
+              stdout: JSON.stringify({ response: "Fenced check.", stats: { models: { "gemini-2.5-pro": {} } } }),
+              stderr: "",
+              timedOut: false,
+            };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(geminiFencedRes.code, 0, geminiFencedRes.stderr);
+    const geminiFencedBundle = JSON.parse(
+      readFileSync(join(tenantDir, "runs", "verify-gemini-fenced", "bundle.json"), "utf8"),
+    ) as VerificationEvidenceBundle;
+    assert.equal(geminiFencedBundle.execution.executor_kind, "gemini-cli");
+    assert.equal(geminiFencedBundle.execution.confinement, "agent-settings");
+    assert.equal(geminiFencedBundle.execution.guarantees.passwords_hidden_count, 1);
+
+    // 3. Gemini CLI unrestricted -> confinement: "none", passwords_hidden_count: 0, and secret summary redacted on failure
     const geminiOpenRes = await runCli(
       [
         "verify",
@@ -140,8 +197,8 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
             assert.equal(inv.confinement, "none");
             assert.equal(inv.env.GITHUB_TOKEN, undefined);
             return {
-              exitCode: 0,
-              stdout: JSON.stringify({ response: "Checked.", stats: { models: { "gemini-2.5-pro": {} } } }),
+              exitCode: 1,
+              stdout: JSON.stringify({ error: "Auth failed with ghp_leakedAgentSecret1234567890abcd and bob@example.com" }),
               stderr: "",
               timedOut: false,
             };
@@ -149,23 +206,27 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
         } satisfies VerifyRuntime,
       },
     );
-    assert.equal(geminiOpenRes.code, 0, geminiOpenRes.stderr);
+    assert.equal(geminiOpenRes.code, 1);
+    assert.equal(containsSecret(geminiOpenRes.stderr), false, "failed executor summary must redact secrets");
+    assert.equal(containsPersonalData(geminiOpenRes.stderr), false, "failed executor summary must redact emails");
     const geminiBundle = JSON.parse(
       readFileSync(join(tenantDir, "runs", "verify-gemini-open", "bundle.json"), "utf8"),
     ) as VerificationEvidenceBundle;
     assert.equal(geminiBundle.execution.executor_kind, "gemini-cli");
-    assert.equal(geminiBundle.execution.model, "gemini-2.5-pro");
     assert.equal(geminiBundle.execution.confinement, "none");
     assert.equal(geminiBundle.execution.guarantees.passwords_hidden_count, 0);
   });
 
-  test("fst verify --container seals confinement: 'container' and renders 'Confined · captures by Fieldstation · 1 password hidden from agent'", async () => {
+  test("fst verify --container seals confinement: 'container', mounts only socket file, cleans up socket/cfg, and renders Confined guarantees", async () => {
     const tenantDir = join(dir, "tenant-container");
     const store = new MemorySecretStore();
     await saveAccessToKeyring(store, "staging-qa", {
       allowedOrigins: ["https://staging.example.com"],
       basicAuth: { username: "qa", password: "staging-hidden-password" },
     });
+
+    let observedSocketPath = "";
+    let observedMcpConfigPath = "";
 
     const res = await runCli(
       [
@@ -193,17 +254,20 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
           secretStore: store,
           containerProbe: makeOkContainerProbe(),
           containerUser: "1000:1000",
+          containerBridgeMode: "unix-socket",
           now: () => "2026-12-18T12:10:00Z",
           processLauncher: async (inv) => {
             assert.equal(inv.command, "docker");
             assert.equal(inv.confinement, "container");
             assert.ok(inv.args.includes("--cap-drop=ALL"));
             assert.ok(inv.args.includes("--read-only"));
+            assert.ok(inv.args.includes("--strict-mcp-config"), "--container must enforce adapter MCP fencing even without --restricted");
+            observedMcpConfigPath = inv.mcpConfigPath;
 
-            // Find mounted host Unix socket dir from `-v <hostSockDir>:/run/fieldstation/sock:rw` and talk to live bridge!
-            const sockMount = inv.args.find((a) => a.endsWith(":/run/fieldstation/sock:rw"));
-            assert.ok(sockMount, "container must mount the host Unix socket dir");
-            const hostSockDir = sockMount.slice(0, -":/run/fieldstation/sock:rw".length);
+            // Socket FILE mounted at /run/fieldstation/sock/mcp.sock:rw (never parent dir!)
+            const sockMount = inv.args.find((a) => a.endsWith(":/run/fieldstation/sock/mcp.sock:rw"));
+            assert.ok(sockMount, "container must bind-mount the Unix socket file directly");
+            observedSocketPath = sockMount.slice(0, -":/run/fieldstation/sock/mcp.sock:rw".length);
             const mcpCfg = JSON.parse(readFileSync(inv.mcpConfigPath, "utf8")) as {
               mcpServers: { fieldstation: { env: { FIELDSTATION_MCP_TOKEN: string } } };
             };
@@ -213,7 +277,7 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
             const pOut = new PassThrough();
             let out = "";
             pOut.setEncoding("utf8").on("data", (d: string) => (out += d));
-            const done = runMcpStdioProxy(`unix://${join(hostSockDir, "mcp.sock")}`, token, pIn, pOut);
+            const done = runMcpStdioProxy(`unix://${observedSocketPath}`, token, pIn, pOut);
             pIn.write(
               `${JSON.stringify({
                 jsonrpc: "2.0",
@@ -224,7 +288,7 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
             );
             pIn.end();
             await done;
-            assert.ok(out.includes("sha256"), "container MCP proxy must receive screenshot hash from host harness");
+            assert.ok(out.includes("sha256"));
 
             return {
               exitCode: 0,
@@ -237,6 +301,8 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
       },
     );
     assert.equal(res.code, 0, res.stderr);
+    assert.equal(existsSync(observedSocketPath), false, "host Unix socket must be cleaned up after run");
+    assert.equal(existsSync(observedMcpConfigPath), false, "ephemeral MCP config must be cleaned up after run");
 
     const bundle = JSON.parse(
       readFileSync(join(tenantDir, "runs", "verify-container-01", "bundle.json"), "utf8"),
@@ -251,8 +317,34 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
     );
   });
 
-  test("fst verify --container fails closed when Docker/Podman or image is unavailable (zero silent host fallback)", async () => {
+  test("fst verify --container refuses --agent-cmd on first-class adapters and fails closed when runtime or image is missing", async () => {
     const tenantDir = join(dir, "tenant-fail-closed");
+
+    // Refuses --container + --agent-cmd on claude-code (even without --restricted!)
+    const agentCmdRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/checkout",
+        "--tenant",
+        tenantDir,
+        "--executor",
+        "claude-code",
+        "--container",
+        "--agent-cmd",
+        "/bin/sh",
+      ],
+      {
+        cwd: dir,
+        verifyRuntime: {
+          transport: new FakeTransport(),
+          containerProbe: makeOkContainerProbe(),
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(agentCmdRes.code, 1);
+    assert.match(agentCmdRes.stderr, /Refusing --container with --agent-cmd/);
+
+    // Missing runtime fails closed with zero host fallback
     let launched = false;
     const res = await runCli(
       [
@@ -278,23 +370,42 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
       },
     );
     assert.equal(res.code, 1);
-    assert.equal(launched, false, "must never fall back to host execution");
+    assert.equal(launched, false);
     assert.match(res.stderr, /refusing silent host fallback/);
     assert.match(res.stderr, /fst doctor/);
     assert.equal(existsSync(join(tenantDir, "runs", "verify-should-not-create")), false);
   });
 
-  test("own-agent + --container does not overclaim confined: true, and --container-runtime without --container is rejected", async () => {
-    const badFlag = await runCli([
+  test("own-agent + --container actually executes inside container without overclaiming confined: true, and validates flags", async () => {
+    const badRuntime = await runCli([
       "verify",
       "https://staging.example.com/checkout",
       "--container-runtime",
       "docker",
     ]);
-    assert.equal(badFlag.code, 2);
-    assert.match(badFlag.stderr, /--container-runtime requires --container/);
+    assert.equal(badRuntime.code, 2);
+    assert.match(badRuntime.stderr, /--container-runtime requires --container/);
+
+    const badImage = await runCli([
+      "verify",
+      "https://staging.example.com/checkout",
+      "--container-image",
+      "my/img:1",
+    ]);
+    assert.equal(badImage.code, 2);
+    assert.match(badImage.stderr, /--container-image requires --container/);
+
+    const badModel = await runCli([
+      "verify",
+      "https://staging.example.com/checkout",
+      "--model",
+      "-c",
+    ]);
+    assert.equal(badModel.code, 2);
+    assert.match(badModel.stderr, /Invalid --model/);
 
     const tenantDir = join(dir, "tenant-own-container");
+    let sawDockerCommand = false;
     const ownRes = await runCli(
       [
         "verify",
@@ -306,6 +417,8 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
         "--agent-cmd",
         "my-custom-agent",
         "--container",
+        "--container-image",
+        "custom/my-agent:1",
         "--json",
       ],
       {
@@ -315,12 +428,18 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
           transport: new FakeTransport(),
           containerProbe: makeOkContainerProbe(),
           containerUser: "1000:1000",
+          containerBridgeMode: "host-loopback",
           now: () => "2026-12-18T12:15:00Z",
-          processLauncher: async () => ({ exitCode: 0, stdout: "done", stderr: "", timedOut: false }),
+          processLauncher: async (inv) => {
+            sawDockerCommand = inv.command === "docker" && inv.args.includes("custom/my-agent:1") && inv.args.includes("my-custom-agent");
+            return { exitCode: 0, stdout: "done", stderr: "", timedOut: false };
+          },
         } satisfies VerifyRuntime,
       },
     );
     assert.equal(ownRes.code, 0, ownRes.stderr);
+    assert.equal(sawDockerCommand, true, "own-agent + --container must invoke docker with custom image and agent command");
+
     const bundle = JSON.parse(
       readFileSync(join(tenantDir, "runs", "verify-own-container", "bundle.json"), "utf8"),
     ) as VerificationEvidenceBundle;

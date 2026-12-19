@@ -14,7 +14,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
-import { EXECUTOR_API_ENV_ALLOWLIST, SAFE_MODEL_SLUG, filterExecutorEnv } from "./env-policy.ts";
+import {
+  EXECUTOR_API_ENV_ALLOWLIST,
+  SAFE_MODEL_SLUG,
+  filterExecutorEnv,
+  validateExecutorRunId,
+} from "./env-policy.ts";
 import type {
   AgentExecutionSpec,
   AgentExecutorAdapter,
@@ -33,14 +38,16 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
   readonly supportsHostFencing = true;
 
   buildInvocation(spec: AgentExecutionSpec): AgentInvocation {
-    if (spec.restricted && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+    if ((spec.restricted || spec.container === true) && spec.customCommand !== undefined && spec.customCommand.trim() !== "") {
+      const modeFlag = spec.restricted ? "--restricted" : "--container";
       throw new Error(
-        "Refusing --restricted with --agent-cmd on claude-code: a custom binary cannot guarantee Claude Code settings confinement (use --executor own-agent instead)",
+        `Refusing ${modeFlag} with --agent-cmd on claude-code: a custom binary cannot guarantee Claude Code confinement (use --executor own-agent instead)`,
       );
     }
 
+    const runId = validateExecutorRunId(spec.runId);
     mkdirSync(spec.configDir, { recursive: true, mode: 0o700 });
-    const runCfgDir = mkdtempSync(join(spec.configDir, `${spec.runId}-`));
+    const runCfgDir = mkdtempSync(join(spec.configDir, `${runId}-`));
     const mcpConfigPath = join(runCfgDir, "mcp.json");
     writeFileSync(
       mcpConfigPath,
