@@ -12,6 +12,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
+import { isAlwaysStrippedEnvKey } from "./env-policy.ts";
 import type {
   AgentExecutionSpec,
   AgentExecutorAdapter,
@@ -21,14 +22,6 @@ import type {
 } from "./types.ts";
 
 export const OWN_AGENT_ADAPTER_ID = "own-agent" as const;
-
-const STRIPPED_SENSITIVE_ENV = new Set([
-  "GITHUB_TOKEN",
-  "GH_TOKEN",
-  "GITHUB_PAT",
-  "AWS_SECRET_ACCESS_KEY",
-  "AWS_SESSION_TOKEN",
-]);
 
 export class OwnAgentAdapter implements AgentExecutorAdapter {
   readonly id = OWN_AGENT_ADAPTER_ID;
@@ -64,10 +57,10 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
 
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(spec.env ?? process.env)) {
-      if (v !== undefined && !STRIPPED_SENSITIVE_ENV.has(k)) env[k] = v;
+      if (v !== undefined && !isAlwaysStrippedEnvKey(k)) env[k] = v;
     }
     for (const [k, v] of Object.entries(spec.extraEnv ?? {})) {
-      if (!STRIPPED_SENSITIVE_ENV.has(k)) env[k] = v;
+      if (!isAlwaysStrippedEnvKey(k)) env[k] = v;
     }
     env.FIELDSTATION_MCP_CONFIG = mcpConfigPath;
     env.FIELDSTATION_RUN_ID = spec.runId;
