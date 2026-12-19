@@ -1,5 +1,5 @@
 {
-  "name": "fieldstation",
+  "name": "fieldstation-monorepo",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@12.14.0",
@@ -7,8 +7,9 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "fst": "node packages/cli/src/main.ts",
-    "check": "pnpm typecheck && pnpm test",
+    "fst": "node --conditions=@fieldstation/source packages/cli/src/main.ts",
+    "build": "pnpm -r build",
+    "check": "pnpm build && pnpm typecheck && pnpm test",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test"
   },

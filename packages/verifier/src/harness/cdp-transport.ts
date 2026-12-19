@@ -4,7 +4,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 
 export type CdpEventListener = (
   params: Record<string, unknown>,
@@ -45,17 +45,34 @@ const CHROMIUM_CANDIDATES: readonly string[] = [
   "/usr/bin/chromium-browser",
 ];
 
+const CHROMIUM_PATH_BINARIES: readonly string[] = [
+  "chromium",
+  "chromium-browser",
+  "google-chrome",
+  "google-chrome-stable",
+];
+
 /** Locates a local Chrome/Chromium binary without triggering browser downloads. */
 export function findChromiumExecutable(
   override?: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string | null {
-  const candidates = [
+  const candidates: (string | undefined)[] = [
     override,
     env.FIELDSTATION_CHROME_PATH,
     env.CHROME_PATH,
     ...CHROMIUM_CANDIDATES,
   ];
+  const pathEnv = env.PATH;
+  if (typeof pathEnv === "string" && pathEnv.trim() !== "") {
+    for (const dir of pathEnv.split(delimiter)) {
+      const trimmedDir = dir.trim();
+      if (trimmedDir === "") continue;
+      for (const bin of CHROMIUM_PATH_BINARIES) {
+        candidates.push(join(trimmedDir, bin));
+      }
+    }
+  }
   for (const path of candidates) {
     if (typeof path === "string" && path.trim() !== "" && existsSync(path)) {
       return path;
