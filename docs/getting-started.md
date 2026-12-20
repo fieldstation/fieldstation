@@ -1,0 +1,169 @@
+# Getting Started
+
+Fieldstation (`fst`) has two parts behind one CLI and one config file (`.fieldstation.json`):
+
+1. **Headless PR Referee & Brief (every PR — CI or local CLI, zero browser dependencies):**
+   Collects commits, checks, reviews, and governed path policies into a hash-chained ledger and renders a one-screen brief answering whether checks ran on the exact head SHA, whether an independent human approved, and how a squash or rebase merge relates to what was approved.
+2. **Local Credential-Blind Verifier (optional — UI and high-risk PRs on your machine):**
+   Runs your own coding agent (Claude Code, Codex, Gemini CLI, or any MCP-capable agent) against your local preview or staging environment through a local Chrome/Chromium instance over raw CDP, keeping staging credentials in your OS keyring and out of the agent's prompt and captures.
+
+Start with Part 1 on every repository. Add Part 2 whenever a PR changes UI or high-risk flows and you want behavioral proof before review.
+
+---
+
+## Requirements
+
+- **Node.js 24+** (`node --version`)
+- **Git 2.x** with `git patch-id --stable`
+- **GitHub access** via `GITHUB_TOKEN` or an authenticated `gh` CLI (`gh auth login`)
+- **Optional (for Local Verifier only):**
+  - Local Google Chrome or Chromium (no Playwright download required)
+  - macOS Keychain (`/usr/bin/security`) or Linux `libsecret` (`secret-tool`)
+  - At least one coding agent CLI on `PATH` (`claude`, `codex`, `gemini`, or `--executor own-agent`)
+  - Optional: Docker or Podman for `--container` confinement
+  - Optional: `gh extension install github/gh-pr-artifact` for additive Markdown PR Artifacts
+
+---
+
+## 1. Install
+
+```bash
+# Install globally (exposes both `fieldstation` and `fst`)
+npm install -g fieldstation
+fst --help
+
+# Or run directly without installing
+npx fieldstation --help
+```
+
+---
+
+## 2. Add the Headless PR Brief to a Repository (2 minutes)
+
+From the root of your repository:
+
+```bash
+# Scaffold .fieldstation.json, a fork-safe GitHub Actions workflow, and .gitignore entry
+fst init --yes --with-workflow --gitignore
+
+# Verify your local and CI prerequisites without modifying anything
+fst doctor --ci
+```
+
+`fst init` scans your repo for common high-risk directories (auth, billing/checkout, database migrations, CI/workflows) and writes starter policies to `.fieldstation.json` with zero secrets and zero personal data.
+
+Commit `.fieldstation.json`, `.github/workflows/fieldstation.yml`, and `.gitignore` to your default branch. On every pull request and review update, the workflow:
+
+1. Checks out the **trusted base branch** (`ref: ${{ github.event.pull_request.base.ref }}`) so untrusted fork PRs cannot rewrite `.fieldstation.json`.
+2. Runs Fieldstation's headless GitHub Action (`action.yml` — zero Chromium/Playwright dependencies).
+3. Posts a SHA-bound commit status (`Fieldstation`), a single upserted one-screen PR brief comment (with backticked logins and collapsible hashes), and — when available — an additive Markdown PR Artifact.
+
+You can also inspect any PR directly from your terminal:
+
+```bash
+# Collect PR state and render the <= 1 screen human brief
+fst collect owner/repo#42 --tenant .fieldstation --tenant-id my-org
+
+# Agent-friendly deterministic JSON (fieldstation-brief/1)
+fst brief owner/repo#42 --tenant .fieldstation --json
+
+# Full auditor/handoff record (SOC 2 CC8.1)
+fst brief owner/repo#42 --tenant .fieldstation --full
+```
+
+---
+
+## 3. Run Local Credential-Blind Verification (Optional)
+
+Run `fst doctor` (without `--ci`) to confirm Chrome/Chromium, your OS keyring, your agent CLIs, and optional Docker/Podman are ready:
+
+```bash
+fst doctor
+```
+
+### Step 1: Store staging credentials in your OS keyring
+
+Credentials are piped over `stdin` (never passed on CLI argv, never stored in `.fieldstation.json`) and bound to explicit origin URLs:
+
+```bash
+fst creds set staging-qa --origin https://staging.example.com <<'EOF'
+{
+  "basicAuth": { "username": "qa", "password": "replace-me" },
+  "headers": { "X-Preview-Bypass": "replace-me" }
+}
+EOF
+
+# Confirm metadata without printing secret values
+fst creds check staging-qa --origin https://staging.example.com
+```
+
+> **Current auth scope (v0.2):** `fst creds` supports HTTP Basic Auth (`basicAuth`), custom request headers (`headers`), and pre-populated session cookies (`cookies`). Automated form sign-in and interactive SSO/MFA session capture are planned for v0.3.
+
+### Step 2: Verify the PR or preview URL
+
+```bash
+# Host-fenced Claude Code (default executor)
+fst verify owner/repo#42 \
+  --url https://staging.example.com/checkout \
+  --credential-slot staging-qa \
+  --restricted
+
+# Or use OpenAI Codex CLI or Google Gemini CLI
+fst verify owner/repo#42 \
+  --url https://staging.example.com/checkout \
+  --executor codex --restricted --credential-slot staging-qa
+
+fst verify owner/repo#42 \
+  --url https://staging.example.com/checkout \
+  --executor gemini-cli --restricted --credential-slot staging-qa
+```
+
+If your preview exposes `<meta name="fieldstation-build" content="<40-char-sha>">`, Fieldstation verifies that the page actually serves the PR's head commit. If the served build doesn't match or is missing, Fieldstation never coerces the run into a pass.
+
+For OS-level isolation (`confinement: "container"`), build [docker/verifier-agent.Dockerfile](../docker/verifier-agent.Dockerfile) and pass `--container` instead of `--restricted`.
+
+### Step 3: Triage locally and decide
+
+Open the ephemeral `localhost` review page to inspect non-withheld screenshots, read plain-English findings, and record human decisions (`fix` or `dismiss`):
+
+```bash
+fst triage <run-id>
+```
+
+From the triage page you can either:
+- Click **Post to GitHub** and confirm inside the modal to ingest the re-sealed bundle and publish the SHA-bound commit status, sanitized comment, and optional Markdown PR Artifact, or
+- Click **Finish** and publish from the CLI later:
+
+```bash
+fst collect owner/repo#42 --bundle .fieldstation/runs/<run-id>/bundle.json
+fst publish owner/repo#42 --run-by person --confirm --run <run-id>
+```
+
+Nothing publishes to GitHub under your token without explicit human confirmation.
+
+### Step 4: Replay at 0 LLM tokens after a fix push
+
+After pushing a fix commit, replay the recorded browser steps at 0 tokens:
+
+```bash
+# Capture fresh screenshots on the new build SHA (0 tokens)
+fst retest <run-id> --head-sha <new-40-char-sha> --credential-slot staging-qa
+
+# Or supply deterministic text assertions to verify a fix automatically
+fst retest <run-id> \
+  --head-sha <new-40-char-sha> \
+  --credential-slot staging-qa \
+  --expect-text "$90.00" \
+  --forbid-text "$99.90" \
+  --ingest
+```
+
+If the prior run had open findings and no `--expect-text` / `--forbid-text` assertions are provided, `fst retest` captures fresh screenshots on the new build and honestly reports `Inconclusive (steps replayed; no automated assertions to verify fix)` so you can inspect them in `fst triage <retest-run-id>` rather than guessing a pass.
+
+---
+
+## Next Steps
+
+- [Configuration Reference](configuration.md) — `.fieldstation.json`, `--governed`, credential slots, and PR `claims-table-1`.
+- [What Leaves Your Machine](what-leaves-your-machine.md) — every network destination and local file.
+- [Security](security.md) — threat model, confinement layers, prompt-injection limits, and honest provenance.

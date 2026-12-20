@@ -2,6 +2,16 @@
   "name": "@fieldstation/cli",
   "version": "0.2.0",
   "description": "Unified Fieldstation (fst) CLI for headless PR verification briefs and local credential-blind browser verification.",
+  "keywords": [
+    "fieldstation",
+    "fst",
+    "cli",
+    "pull-request",
+    "code-review",
+    "verification",
+    "mcp",
+    "github-actions"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",

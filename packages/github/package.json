@@ -2,6 +2,15 @@
   "name": "@fieldstation/github",
   "version": "0.2.0",
   "description": "Headless GitHub PR collector, git patch-id squash/rebase reconciliation, commit statuses, and additive Markdown PR Artifacts publisher.",
+  "keywords": [
+    "fieldstation",
+    "github",
+    "pull-request",
+    "patch-id",
+    "pr-artifacts",
+    "verification",
+    "ci"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",

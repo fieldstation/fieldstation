@@ -1,0 +1,133 @@
+# Configuration Reference
+
+Fieldstation uses one repository-committed configuration file (`.fieldstation.json`), an optional out-of-band governance file (`--governed <file>`) for personal rosters, and OS keyring slots (`fst creds`) for staging credentials.
+
+---
+
+## `.fieldstation.json`
+
+Place `.fieldstation.json` at the root of your repository (or scaffold one with `fst init --yes`).
+
+**Hard rules enforced on parse:**
+- **Zero secrets:** Tokens, API keys, passwords, cookies, private keys, and URL credentials are rejected.
+- **Zero personal data:** `@`-mentions, email addresses, and personal `roster` entries are rejected in `.fieldstation.json` (pass personal rosters out-of-band via `--governed`).
+
+### Example
+
+```json
+{
+  "version": "1",
+  "profiles": {
+    "local": {
+      "origin": "http://127.0.0.1:5173",
+      "depth": "standard",
+      "buildMetaTag": "fieldstation-build"
+    },
+    "staging": {
+      "origin": "https://staging.example.com",
+      "depth": "deep",
+      "buildMetaTag": "fieldstation-build"
+    }
+  },
+  "policies": [
+    {
+      "id": "auth-and-access",
+      "version": "1",
+      "risk": "high",
+      "paths": ["src/auth/**", "app/api/auth/**"],
+      "depth": "deep",
+      "text": "Authentication and session changes require verification on the exact PR head commit.",
+      "guidance": "Verify login, logout, cookie isolation, and unauthorized access denial."
+    }
+  ],
+  "claims": {
+    "places": ["pr-body"],
+    "checkboxes": []
+  }
+}
+```
+
+### Fields
+
+| Field | Required | Description |
+| --- | --- | --- |
+| `version` | Yes | Schema version (`"1"`). |
+| `policies` | No (default `[]`) | Path-based risk & verification policies. Each entry has `id`, `risk` (`"low" \| "standard" \| "high"`), `paths` (glob array), `text`, and optional `version`, `depth` (`"quick" \| "standard" \| "deep" \| "break-glass"`), and `guidance`. |
+| `profiles` | No | Named local verification targets for `fst verify --profile <name>`. Each profile has `origin` (`http(s)://...`, no credentials), optional `depth`, and optional `buildMetaTag` (defaults to `"fieldstation-build"`). |
+| `claims` | No | Configures structured PR claims extraction (`claims-table-1`). Set `places` (e.g. `["pr-body"]`) and optional exact-match `checkboxes`. |
+| `sufficiencyRules`, `authorizationRules`, `trustRules`, `ciConfig`, `aiApps`, `automationApps`, `prompterSources` | No | Advanced governance rules compiled directly into `@fieldstation/core`'s `Governance` model. |
+
+---
+
+## External Governance & Rosters (`--governed <file>`)
+
+Because `.fieldstation.json` is committed to git, Fieldstation refuses personal roster data (`roster`) inside it. When you need to declare human/AI account identities or role-based sufficiency rules, keep them in a private JSON file outside the repository and pass `--governed <file>` to `fst collect`, `fst verify`, `fst retest`, or operator commands (`fst judge`, `fst link`, `fst accept-risk`, `fst retract`).
+
+When both `.fieldstation.json` and `--governed <file>` are supplied, Fieldstation merges them cleanly: repo policies and rules combine with the external roster without writing personal data into git.
+
+---
+
+## Build Verification Meta Tag (`buildMetaTag`)
+
+To let `fst verify` and `fst retest` prove that a staging/preview URL actually serves the exact PR head commit, emit a single `<meta>` tag in your preview HTML `<head>`:
+
+```html
+<meta name="fieldstation-build" content="a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2" />
+```
+
+You can customize the tag name per profile (`buildMetaTag`) or per command (`--build-meta <name>`).
+
+- Exact match against the PR's head SHA → `build_state: "known"`, `pr_head_served: true`.
+- Different SHA or mid-run deploy change → `pr_head_served: false` / `build_state: "changed"` (never coerces into a pass).
+- Missing tag → `build_state: "unverified"` (retests cannot claim `fixed`).
+
+---
+
+## OS Keyring Credential Slots (`fst creds`)
+
+Staging credentials live only in macOS Keychain or Linux `libsecret` and are bound to explicit origin URLs:
+
+```bash
+fst creds set staging-qa --origin https://staging.example.com <<'EOF'
+{
+  "basicAuth": { "username": "qa", "password": "replace-me" },
+  "headers": { "X-Preview-Bypass": "replace-me" },
+  "cookies": [
+    {
+      "name": "session_id",
+      "value": "replace-me",
+      "url": "https://staging.example.com",
+      "httpOnly": true,
+      "secure": true,
+      "sameSite": "Lax"
+    }
+  ]
+}
+EOF
+```
+
+Commands:
+- `fst creds set <slot> --origin <url>...` — reads JSON from `stdin` and writes to the OS keyring.
+- `fst creds check <slot> [--origin <url>...]` — verifies slot presence and origin binding without printing any secret value.
+- `fst creds delete <slot>` — removes the slot from the OS keyring.
+
+---
+
+## PR Claims Table (`claims-table-1`)
+
+When `claims.places` includes `"pr-body"` in `.fieldstation.json` (or `--governed`), `fst collect` parses an optional structured `## Claims` table from the PR description and grades each claim against recorded evidence on the PR head SHA.
+
+```markdown
+## Claims
+| Claim | Outcome | How shown | Revision | Basis |
+| --- | --- | --- | --- | --- |
+| CI passes | pass | [CI run](https://github.com/acme/shop/actions/runs/123) | a1b2c3d | artifact-with-claim |
+| Retry path is idempotent | not assessed | No test covers retry yet | - | none |
+```
+
+Rules enforced by `@fieldstation/core`:
+- **Columns:** `Claim`, `Outcome`, `How shown`, `Revision`, plus optional `Basis` (case-insensitive).
+- **Outcome:** strictly `pass`, `fail`, or `not assessed` (never guessed from emojis or prose).
+- **Revision:** 7–40 hex characters, `uncommitted`, `unknown`, or `-`.
+- **Fenced code blocks and HTML comments** inside the PR body are ignored so template instructions are never mistaken for claims.
+- A claim **never creates or waives an obligation** and **never counts as human sufficiency**; it only records what the PR claimed alongside what the ledger observed.

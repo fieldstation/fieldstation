@@ -2,6 +2,15 @@
   "name": "@fieldstation/verifier",
   "version": "0.2.0",
   "description": "Local-only credential-blind Chromium CDP harness, OS keyring adapter, MCP fence, deterministic 0-token retest, and ephemeral localhost triage UI.",
+  "keywords": [
+    "fieldstation",
+    "browser-verification",
+    "cdp",
+    "mcp",
+    "credential-blind",
+    "keyring",
+    "qa"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",

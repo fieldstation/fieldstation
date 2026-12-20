@@ -1,8 +1,7 @@
 # Fieldstation (`fst`) — Unified Product Direction & Architecture Blueprint
 
-**Status:** Locked-in design baseline (all pre-build decisions confirmed)  
-**Date:** 2026-12-17  
-**Product Name & CLI:** **Fieldstation** (`fst`) — `fieldstation.sh` / `getfieldstation.com`  
+**Status:** Architecture specification  
+**Product Name & CLI:** **Fieldstation** (`fst`) — `fieldstation.sh`  
 **Core Thesis:** One unified **"Proof-Before-Review"** PR verification product combining a deterministic, revision-bound ledger engine across 100% of PRs with a local-first, BYO-agent, credential-blind behavioral browser verifier.
 
 ---
@@ -58,8 +57,9 @@ flowchart LR
 | --- | --- | --- |
 | **`packages/core`** (`@fieldstation/core`) | Pure ES2024 TS, **zero runtime deps**, injected clock & SHA-256 | Append-only hash-chained ledger, unified policy/risk rules, 6-dimension grading, `summaryLabel`, `fieldstation-evidence/1` ingestion, `HandoffBrief` computation |
 | **`packages/github`** (`@fieldstation/github`) | Node 24 TS (no browser) | GitHub REST/GraphQL collection, `patch-id` squash/rebase merge verification, commit status posting, additive Markdown + `--attach` PR Artifacts publishing |
-| **`packages/verifier`** (`@fieldstation/verifier`) | Node 24 TS *(lazy-loaded locally only, never in CI)* | Credential-blind Chromium `Fetch` header/auth injection, CDP-free cookie isolation, session redaction, screenshot withholding, build meta-tag check, OS Keychain/`libsecret`, Claude Code MCP/`--restricted` fence, `changeVerified` gate, `fieldstation-evidence/1` schema |
+| **`packages/verifier`** (`@fieldstation/verifier`) | Node 24 TS *(lazy-loaded locally only, never in CI)* | Credential-blind Chromium `Fetch` header/auth injection, CDP-free cookie isolation, session redaction, screenshot withholding, build meta-tag check, OS Keychain/`libsecret`, host-fenced Claude Code / Codex / Gemini CLI adapters + optional Docker/Podman `--container` confinement, 0-token deterministic retest, ephemeral `localhost` triage UI, `fieldstation-evidence/1` schema |
 | **`packages/cli`** (`@fieldstation/cli`, bin `fst`) | Node 24 TS | Single unified CLI + single repo config. Two modes: headless **CI Ledger Mode** (100% of PRs) and interactive **Local Verify/Triage Mode** (CLI + ephemeral on-demand `localhost` screenshot triage page) |
+| **`packages/fieldstation`** (`fieldstation`, bins `fieldstation` & `fst`) | Node 24 TS | Unscoped npm/npx wrapper package forwarding directly to `@fieldstation/cli` |
 
 ### Tech Stack
 - **Runtime:** Node 24+ with native ESM TypeScript stripping (`erasableSyntaxOnly: true`).
@@ -83,11 +83,9 @@ The Witness (`packages/verifier`) and Referee (`packages/core`) communicate stri
 
 ---
 
-## 4. Confirmed Decisions (Empirically Validated 2026-12-17)
+## 4. Key Design Decisions
 
-Validated live on `zhongruige/pb-fst-test#1` (`C1` `f242075` → `C2` `6030aa0` → squash-merged `54924e4`):
-
-1. **Brand, Domains & CLI:** **Fieldstation** (`fst`), `fieldstation.sh` + `getfieldstation.com`.
+1. **Brand, Domain & CLI:** **Fieldstation** (`fst`), `fieldstation.sh`.
 2. **GitHub PR Artifacts Role (Additive Markdown + `--attach` Only):**
    - Markdown + `--attach` uploads screenshots natively to `github.com/user-attachments/assets/<uuid>` with zero warning banners and native commit-bound staleness (`--commit current`).
    - **Never emit `embedded_html`** to GitHub PR Artifacts (shows a scary external-code warning while blocking inline JS anyway).
@@ -112,17 +110,3 @@ Validated live on `zhongruige/pb-fst-test#1` (`C1` `f242075` → `C2` `6030aa0` 
 
 - **Open Source (`fieldstation/fieldstation`):** The full local-first CLI (`fst`), zero-dependency `@fieldstation/core` ledger engine, `@fieldstation/github` collector and PR Artifacts publisher, `@fieldstation/verifier` credential-blind browser harness, ephemeral `localhost` triage UI, and single-repo GitHub Action. Free for individuals and single-repo teams.
 - **Commercial Control Plane (separate repository when team pull warrants it):** Org-wide multi-repo release dashboard, hosted GitHub App emitting platform-authenticated `established` check runs, Sigstore/OIDC-anchored tamper-proof ledger storage, centralized org policies, SSO, and one-click SOC 2 CC8.1 audit-pack exports.
-
----
-
-## 6. Selective Lift Map (Historical Reference)
-
-This monorepo selectively lifts proven security and deterministic-grading engines from two earlier prototypes (**Pilotbook** and **legacy Fieldstation**) while leaving legacy desktop/daemon/pivot code behind:
-
-| Milestone | Source | Modules Lifted / Referenced | Explicitly Left Behind |
-| --- | --- | --- | --- |
-| **Bootstrap** | Pilotbook | `packages/core` (verbatim → `@fieldstation/core`) | — |
-| **M1 (Referee & Brief)** | Pilotbook | `packages/cli/src/`: `github-mapping.ts`, `patch-id.ts`, `collect.ts`, `tenant.ts`, `collection-log.ts`, `identity-map.ts`, `act.ts`, `operator-commands.ts`, `report.ts` | Verbose default PR-facing `AuditorReport` formatting (kept behind `--full`) |
-| **M1 (Publishing)** | Legacy Fieldstation | `packages/runner/src/tracker/pr-status.ts`, `packages/protocol/src/pr-status.ts` (commit status + single upserted PR comment) | Jira / Linear posting glue; `embedded_html` PR Artifacts |
-| **M2 (Local Verifier)** | Legacy Fieldstation | `packages/harness/` (per-origin `Fetch` auth/headers, CDP-free cookie isolation, session redaction, screenshot withholding, build meta-tag check, replay frames); `packages/protocol/src/verdict.ts` (`changeVerified`); `packages/reading/src/guarantees.ts`; `packages/protocol/src/risk.ts`; OS keyring (`security` / `secret-tool`) + Claude Code MCP/`--restricted` fence | Electron (`packages/desktop`), socket daemon (`runner.ts`), protocol v142 (`messages.ts`), 38 SQLite migrations (`database.ts`), frozen `TeamRecord` / `Merged` (`refs/fieldstation/record`), WooCommerce Docker fixtures (`packages/environments`) |
-| **M3 (Triage & Retest)** | Legacy Fieldstation | `packages/reading/src/report.ts`, `ticket.ts` (screenshot captions/overlays, adapted to plain `node:http` ephemeral localhost page); `packages/reading/src/retests.ts` (0-token deterministic retest) | Electron triage desk & local socket client |

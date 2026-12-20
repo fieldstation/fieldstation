@@ -95,7 +95,7 @@ Credentials stay in your **OS Keychain** (macOS `security`) or **`libsecret`** (
 
 ```bash
 # 1. Store origin-bound staging credentials in OS keyring via stdin (never argv)
-pnpm fst creds set staging-qa --origin https://staging.example.com <<'EOF'
+fst creds set staging-qa --origin https://staging.example.com <<'EOF'
 {
   "basicAuth": { "username": "qa", "password": "replace-me" },
   "headers": { "X-Preview-Bypass": "replace-me" }
@@ -103,10 +103,10 @@ pnpm fst creds set staging-qa --origin https://staging.example.com <<'EOF'
 EOF
 
 # Verify slot metadata without printing secrets
-pnpm fst creds check staging-qa --origin https://staging.example.com
+fst creds check staging-qa --origin https://staging.example.com
 
 # 2. Run a credential-blind verification against a PR / preview URL
-pnpm fst verify owner/repo#42 \
+fst verify owner/repo#42 \
   --url https://staging.example.com/checkout \
   --credential-slot staging-qa \
   --restricted
@@ -115,16 +115,17 @@ pnpm fst verify owner/repo#42 \
 #    confirm one-click human-gated "Post to GitHub" locally (ephemeral 127.0.0.1 node:http
 #    page — zero Electron, auto-exits on Finish; triage before ingesting so the final
 #    re-sealed bundle digest is recorded)
-pnpm fst triage <run-id>
+fst triage <run-id>
 
 # 4. Ingest the triaged local run into the PR ledger (or pass --ingest on verify/retest when skipping triage)
-pnpm fst collect owner/repo#42 --bundle .fieldstation/runs/<run-id>/bundle.json
+fst collect owner/repo#42 --bundle .fieldstation/runs/<run-id>/bundle.json
 
 # 5. After pushing a fix commit, replay the recorded steps at 0 LLM tokens
-pnpm fst retest <run-id> --head-sha <new-40-char-sha> --credential-slot staging-qa --ingest
+#    (add --expect-text / --forbid-text to verify prior findings automatically, or review fresh captures in `fst triage`)
+fst retest <run-id> --head-sha <new-40-char-sha> --credential-slot staging-qa --ingest
 
 # 6. Human-gated publish (SHA-bound commit status, sanitized comment, additive Markdown PR Artifact)
-pnpm fst publish owner/repo#42 --run-by person --confirm --run <run-id>
+fst publish owner/repo#42 --run-by person --confirm --run <run-id>
 ```
 
 ### 3. First-Class Agent Executors & Optional `--container` Confinement
@@ -214,6 +215,16 @@ Brief, collection, verification, and retest commands support three output tiers 
 | `fst retest <run-id>` | Local only | default, `--json`, `--full` | Replay recorded steps at 0 LLM tokens with same-build / unserved-head demotion |
 | `fst triage <run-id>` | Local only | default, `--json` | Open ephemeral `localhost` review UI for screenshots, finding decisions, and confirmation-gated GitHub publishing |
 | `fst mcp` | Local only | stdio JSON-RPC | Stdio MCP proxy launched by agent subprocesses for an active `fst verify` bridge |
+
+---
+
+## Documentation
+
+- [Getting Started](docs/getting-started.md) — 2-minute headless CI setup and optional local verification workflow
+- [Configuration Reference](docs/configuration.md) — `.fieldstation.json`, `--governed` rosters, credential slots, build meta tags, and `claims-table-1`
+- [What Leaves Your Machine](docs/what-leaves-your-machine.md) — every outbound destination and local file
+- [Security](docs/security.md) & [SECURITY.md](SECURITY.md) — threat model, confinement layers, prompt-injection limits, and vulnerability reporting
+- [Architecture](docs/architecture.md) & [AGENTS.md](AGENTS.md) — package DAG, evidence contract, and trust invariants
 
 ---
 

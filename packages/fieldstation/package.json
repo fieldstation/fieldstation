@@ -2,6 +2,16 @@
   "name": "fieldstation",
   "version": "0.2.0",
   "description": "Fieldstation (fst) — Proof-before-review for every pull request.",
+  "keywords": [
+    "fieldstation",
+    "fst",
+    "pull-request",
+    "code-review",
+    "verification",
+    "ai-pr",
+    "mcp",
+    "github-actions"
+  ],
   "license": "MIT",
   "repository": {
     "type": "git",
