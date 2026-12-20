@@ -162,7 +162,7 @@ export function ledgerFacts(read: ReadLedger) {
   const notDeclaredPerson = (e: TypedEntry<'authorization'> | TypedEntry<'sufficiency'>) =>
     declaredRunBy(e) === 'agent'
       ? 'its operator declared that an agent ran the command, not a person'
-      : 'no declaration of who ran the command is recorded, as for any act recorded before Pilotbook asked for one, so it reads unknown, not person';
+      : 'no declaration of who ran the command is recorded, as for any act recorded before Fieldstation asked for one, so it reads unknown, not person';
 
   // --- 2. What is required, and who set it ---
   const linkGap = linkGapSentence;
@@ -659,13 +659,13 @@ export function ledgerFacts(read: ReadLedger) {
         id: 'not-audit-grade',
         support: [...actions.values()].map(ref),
         why: [
-          "Shadow mode: the operator controls the ledger's storage and Pilotbook's clock (every pilotbook-recorded time), and no ledger head hash is anchored outside the operator's reach (ADR 0003). The chain shows edits by others and accidental damage, but not a truncated tail or a rewrite by the operator.",
+          "Shadow mode: the operator controls the ledger's storage and Fieldstation's clock (every pilotbook-recorded time), and no ledger head hash is anchored outside the operator's reach (ADR 0003). The chain shows edits by others and accidental damage, but not a truncated tail or a rewrite by the operator.",
           ...(actions.size === 0
             ? []
             : [
-                `Operator actions (${list([...actions.keys()])}) are attributed to the account behind the token that recorded them. That is who held the token, as far as Pilotbook can tell, not which person ran the command (ADR 0011).`,
-                `Whether a person or an agent ran each act is the operator's declaration, which Pilotbook doesn't establish (ADR 0011, 2026-10-20 amendment).${
-                  undeclared.length === 0 ? '' : ` ${list(undeclared)} ${undeclared.length === 1 ? 'was' : 'were'} recorded before Pilotbook asked for one, so whether a person ran ${undeclared.length === 1 ? 'it' : 'them'} is unknown.`
+                `Operator actions (${list([...actions.keys()])}) are attributed to the account behind the token that recorded them. That is who held the token, as far as Fieldstation can tell, not which person ran the command (ADR 0011).`,
+                `Whether a person or an agent ran each act is the operator's declaration, which Fieldstation doesn't establish (ADR 0011, 2026-10-20 amendment).${
+                  undeclared.length === 0 ? '' : ` ${list(undeclared)} ${undeclared.length === 1 ? 'was' : 'were'} recorded before Fieldstation asked for one, so whether a person ran ${undeclared.length === 1 ? 'it' : 'them'} is unknown.`
                 }`,
               ]),
         ].join(' '),
@@ -687,7 +687,7 @@ export function ledgerFacts(read: ReadLedger) {
         id: 'trust-rules-tenant-statement',
         why: `Evidence here is an approved trusted check result under ${rules.length === 1 ? 'a trust rule' : 'trust rules'} the tenant governs: ${rules
           .map((r) => `${r.id} (app ${r.app}, check ${r.check}), stating "${r.statement.replace(/\s*\n\s*/g, ' ')}"`)
-          .join('; ')}. That the repository under review can't instruct ${rules.length === 1 ? 'the runner' : 'these runners'} is the tenant's statement. Pilotbook can't verify it (ADR 0007). A trusted result proves only what it asserts, not the criterion.`,
+          .join('; ')}. That the repository under review can't instruct ${rules.length === 1 ? 'the runner' : 'these runners'} is the tenant's statement. Fieldstation can't verify it (ADR 0007). A trusted result proves only what it asserts, not the criterion.`,
         support: trusted.map(ref),
       });
     }
@@ -699,7 +699,7 @@ export function ledgerFacts(read: ReadLedger) {
         id: 'ci-config-tenant-statement',
         why: `Question 3's CI-config statements read ${used.length === 1 ? 'a CI-config entry' : 'CI-config entries'} the tenant governs: ${used
           .map((c) => `${c.id} (${c.covers.source === 'actions' ? 'GitHub Actions runs' : `statuses whose context starts with "${c.covers.contextPrefix}"`}, paths ${c.paths.join(', ')})`)
-          .join('; ')}. That the repository configures that CI in those paths is the tenant's statement. Pilotbook can't verify it, and a path no entry names isn't read as CI config (ADR 0007).`,
+          .join('; ')}. That the repository configures that CI in those paths is the tenant's statement. Fieldstation can't verify it, and a path no entry names isn't read as CI config (ADR 0007).`,
         support: covered.map(ref),
       });
     }

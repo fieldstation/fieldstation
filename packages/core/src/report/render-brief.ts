@@ -47,14 +47,14 @@ const section: Record<HandoffQuestionKey, string> = {
 
 /** Each summary condition as a noun phrase, for "whether the record shows …". */
 const conditionPhrase: Record<SummaryConditionId, string> = {
-  'unread-sources': "a source Pilotbook couldn't read",
+  'unread-sources': "a source Fieldstation couldn't read",
   head: 'a latest commit not known or not recorded',
   'policy-unknown': 'a policy that may apply',
   'no-approval': 'no approval at all',
   'approval-other-revision': 'an approval of another commit',
   'approval-commit-not-established': 'an approval of a commit not yet seen',
   'approval-withdrawn': 'a dismissed or replaced approval',
-  'approver-fact-unknown': "an approver Pilotbook can't tell is a person, an AI, or independent",
+  'approver-fact-unknown': "an approver Fieldstation can't tell is a person, an AI, or independent",
   'ai-approver': 'an approval by an AI',
   acts: 'an act by a person on a requirement',
   'failing-outcome': 'a check that reported failure',
@@ -120,9 +120,9 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
       case 'platform-recorded':
         return at.clock === 'github' ? `at ${clock(at.time)}` : `at ${clock(at.time)} on Jira's clock`;
       case 'pilotbook-recorded':
-        return `at ${clock(at.time)} on Pilotbook's clock`;
+        return `at ${clock(at.time)} on Fieldstation's clock`;
       case 'pilotbook-seen':
-        return `by ${clock(at.time)} on Pilotbook's clock`;
+        return `by ${clock(at.time)} on Fieldstation's clock`;
       case 'producer-reported':
         return `at ${clock(at.time)} on the author's clock`;
       case 'unknown':
@@ -222,9 +222,9 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
   const latest = brief.head === null ? `The latest commit isn't known (item ${item('head-unknown')}).` : `Latest commit ${sha(brief.head)}.`;
   const read =
     brief.read !== null
-      ? `**Not merged** when Pilotbook read it, ${brief.read.end.slice(0, 10)} ${brief.read.end.slice(11, 16)} UTC.`
+      ? `**Not merged** when Fieldstation read it, ${brief.read.end.slice(0, 10)} ${brief.read.end.slice(11, 16)} UTC.`
       : item('unread-sources') !== null
-        ? "**No merge recorded.** Pilotbook's latest run couldn't read the PR, so whether it has merged since isn't known."
+        ? "**No merge recorded.** Fieldstation's latest run couldn't read the PR, so whether it has merged since isn't known."
         : "**No merge recorded.** No run on record read the PR, so whether it has merged isn't known.";
   line(`${read} ${latest} This brief changes as the PR does; the record is the auditor report at merge.`);
   line();
@@ -233,7 +233,7 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
   line('## Needs attention');
   line();
   if (attention.length === 0) {
-    line(`None of the ${attentionIds.length} conditions on Pilotbook's list holds at the latest commit. The list is fixed and short (docs/handoff-brief.md), so this says nothing about the rest of the change.`);
+    line(`None of the ${attentionIds.length} conditions on Fieldstation's list holds at the latest commit. The list is fixed and short, so this says nothing about the rest of the change.`);
     line();
   }
   attention.forEach((a, i) => {
@@ -253,7 +253,7 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
         };
       case 'unread-sources':
         return {
-          lead: "Pilotbook couldn't read part of the PR.",
+          lead: "Fieldstation couldn't read part of the PR.",
           rest: `It couldn't read ${and(a.gaps.map((g) => `${code(g.request)}, which ${and([...new Set(g.questions.map((q) => section[q]))])} ${plural(new Set(g.questions.map((q) => section[q])).size, 'rests', 'rest')} on`))}.`,
           why: "what's below may be incomplete.",
         };
@@ -285,7 +285,7 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
       case 'no-independent-person': {
         if (!a.canTell) {
           return {
-            lead: `Pilotbook can't tell whether ${and(a.approvers.map((x) => who(x.actor)), 'or')} is a person, or independent of the author.`,
+            lead: `Fieldstation can't tell whether ${and(a.approvers.map((x) => who(x.actor)), 'or')} is a person, or independent of the author.`,
             rest: a.approvers.map((x) => (x.actor === null ? "The platform doesn't name the account." : `${who(x.actor)} isn't on the roster in the governed file.`)).join(' '),
             why: 'at merge, the auditor report checks for an approval by a person independent of the author.',
           };
@@ -296,8 +296,8 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
           if (x.isAuthor) said.push(`${n} is the PR's author.`);
           if (x.isPrompter) said.push(`${n} prompted the agent.`);
           if (x.human === 'no') said.push(x.ai === 'yes' ? `${n} is an AI.` : `${n} isn't a person.`);
-          if (x.human === 'unknown') said.push(`Pilotbook can't tell whether ${n} is a person: they aren't on the roster in the governed file.`);
-          if (x.independence === 'unknown') said.push(`Pilotbook can't tell whether ${n} is independent of whoever prompted the agent.`);
+          if (x.human === 'unknown') said.push(`Fieldstation can't tell whether ${n} is a person: they aren't on the roster in the governed file.`);
+          if (x.independence === 'unknown') said.push(`Fieldstation can't tell whether ${n} is independent of whoever prompted the agent.`);
           if (said.length === 0 && x.forHead === 'unknown') said.push(`${n} is a person independent of the author, but whether their approval covers the latest commit isn't known${item('no-approval-for-head') === null ? '' : ` (item ${item('no-approval-for-head')})`}.`);
           return said.join(' ');
         });
@@ -416,9 +416,9 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
         case 'producer-reported':
           return `author's clock: ${clock(at.time)}`;
         case 'pilotbook-recorded':
-          return `Pilotbook's clock: ${clock(at.time)}`;
+          return `Fieldstation's clock: ${clock(at.time)}`;
         case 'pilotbook-seen':
-          return `Pilotbook's clock: seen by ${clock(at.time)}`;
+          return `Fieldstation's clock: seen by ${clock(at.time)}`;
         case 'platform-recorded':
           return `${at.clock === 'github' ? "GitHub's" : "Jira's"} clock: ${clock(at.time)}`;
         case 'unknown':
@@ -455,7 +455,7 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
     const ciConfig: string[] = [];
     const posted = new Map<string, string[]>();
     const ptr = (id: AttentionId | null) => (id === null || item(id) === null ? '' : ` (item ${item(id)})`);
-    const shortfall = (s: SummaryShortfall) => (s.kind === 'gap' ? `Pilotbook couldn't read ${code(s.request)}` : `${answerSubject[(['underReview', 'required', 'evidenceAtHead', 'approvals', 'unresolved'] as const)[s.question - 1]!].toLowerCase()} isn't known`);
+    const shortfall = (s: SummaryShortfall) => (s.kind === 'gap' ? `Fieldstation couldn't read ${code(s.request)}` : `${answerSubject[(['underReview', 'required', 'evidenceAtHead', 'approvals', 'unresolved'] as const)[s.question - 1]!].toLowerCase()} isn't known`);
     // An answer, head fact, or policy at an unassessed head is unknown because the head is (ADR 0010: nothing is assessed without one).
     const atHead = headItem !== null;
     for (const n of xs) {
@@ -532,7 +532,7 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
     for (const [why, names] of posted) rest.push(`Whether the account that posted ${and([...new Set(names)])} is the author's: ${reason(why)}`);
     const groups = [
       ...(sinceHead.length === 0 ? [] : [`Since ${brief.head === null ? "the latest commit isn't known" : "what the latest commit contains isn't recorded"} (item ${headItem}), nothing at it is known either: ${sinceHead.join('; ')}.`]),
-      ...(sinceUnread.length === 0 ? [] : [`Since Pilotbook couldn't read part of the PR (item ${unreadItem}), whether the record shows any of these isn't known: ${sinceUnread.join('; ')}.`]),
+      ...(sinceUnread.length === 0 ? [] : [`Since Fieldstation couldn't read part of the PR (item ${unreadItem}), whether the record shows any of these isn't known: ${sinceUnread.join('; ')}.`]),
     ];
     return [...first, ...groups, ...rest];
   }
@@ -570,11 +570,11 @@ export function renderHandoffBrief(brief: HandoffBrief, names: BriefNames = new 
     'governed-inputs-operator-supplied': 'the governed file supplied by the operator',
     'trust-rules-tenant-statement': "trusted runners on the tenant's statement",
     'ci-config-tenant-statement': "CI-config paths on the tenant's statement",
-    'unreached-sources': `sources Pilotbook couldn't read (item ${item('unread-sources')})`,
+    'unreached-sources': `sources Fieldstation couldn't read (item ${item('unread-sources')})`,
   };
   const withs = brief.notices.flatMap((id) => notice[id] ?? []);
   // Every ledger is written in shadow mode, and its report always carries the not-audit-grade notice (facts.ts).
   line('---');
-  line(`Shadow mode${withs.length === 0 ? '' : `, with ${and(withs)}`}. Full record: \`pilotbook report ${repo} --tenant <dir> --full\``);
+  line(`Shadow mode${withs.length === 0 ? '' : `, with ${and(withs)}`}. Full record: \`fst brief ${repo} --tenant <dir> --full\``);
   return out.join('\n') + '\n';
 }

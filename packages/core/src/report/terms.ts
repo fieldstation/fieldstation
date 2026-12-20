@@ -69,8 +69,8 @@ export const terms: Readonly<Record<string, string>> = {
 
   // Source-time bases
   'platform-recorded': 'A timestamp from the platform where the event happened.',
-  'pilotbook-recorded': 'Pilotbook\'s own clock. In shadow mode, the operator controls it.',
-  'pilotbook-seen': 'When a collection run saw a claim, on Pilotbook\'s own clock: it existed no later than this, and may be older.',
+  'pilotbook-recorded': 'Fieldstation\'s own clock. In shadow mode, the operator controls it.',
+  'pilotbook-seen': 'When a collection run saw a claim, on Fieldstation\'s own clock: it existed no later than this, and may be older.',
   'producer-reported': 'A time supplied by whoever produced the item, such as a committer date.',
 
   // Independence
@@ -78,7 +78,7 @@ export const terms: Readonly<Record<string, string>> = {
   'not-independent': 'The PR author, or a prompter a governed source establishes.',
 
   // Who ran an operator command, as the operator declared it (ADR 0011, 2026-10-20 amendment)
-  person: "The operator declared that a person decided the act and ran the command. The operator's statement: Pilotbook doesn't establish it.",
+  person: "The operator declared that a person decided the act and ran the command. The operator's statement: Fieldstation doesn't establish it.",
   agent: 'The operator declared that an AI agent or another program ran the command. A confirmation or an operator authorization declared so is recorded and doesn\'t count.',
 
   // Standing at merge (ADR 0005, ADR 0008)
@@ -97,7 +97,7 @@ export const terms: Readonly<Record<string, string>> = {
   squash: 'A new commit with the PR\'s combined change landed.',
   rebase: 'Rewritten commits landed.',
   'same-commit': 'The commit that landed is the merged head.',
-  'patch-equivalent-established': 'Pilotbook computed matching patch IDs for the merged head\'s change and the landed change.',
+  'patch-equivalent-established': 'Fieldstation computed matching patch IDs for the merged head\'s change and the landed change.',
   'differs-established': 'The landed change differs from the merged head\'s change.',
 
   // Participants

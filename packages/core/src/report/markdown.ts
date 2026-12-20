@@ -415,7 +415,7 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
         return `ran on a build that changed mid-run (${how})`;
       case 'unknown':
         return run.source === 'actions'
-          ? `on a commit that is ${v('unknown')} (${how}, reported on ${sha(run.sha)}: Pilotbook doesn't place this trigger on a commit)`
+          ? `on a commit that is ${v('unknown')} (${how}, reported on ${sha(run.sha)}: Fieldstation doesn't place this trigger on a commit)`
           : `on a commit that is ${v('unknown')} (${how})`;
       default:
         return assertNever(r);
@@ -548,7 +548,7 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
   /** A retraction, what follows from it, then who made it (ADR 0011). */
   function retracted(r: RecordedRetraction, what: string, consequence: string): string {
     if (r.actor === null || r.actorFacts === null) {
-      return `${what} by Pilotbook, as no one's act, when a run read the place again (${code(r.id)}), ${time(r.at)}${entries([r.ref])}. Reason: "${text(r.reason)}" ${consequence}`;
+      return `${what} by Fieldstation, as no one's act, when a run read the place again (${code(r.id)}), ${time(r.at)}${entries([r.ref])}. Reason: "${text(r.reason)}" ${consequence}`;
     }
     return `${what} by ${code(r.actor)} (${code(r.id)}), ${time(r.at)}${entries([r.ref])}. Reason: "${text(r.reason)}" ${consequence} ${actedBy(r.actor, r.actorFacts, r.runBy)}`;
   }
@@ -559,7 +559,7 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
    */
   function declared(runBy: RunByFacts | null): string {
     if (runBy === null) return '';
-    return runBy === 'unknown' ? ` Run by ${v('unknown')}: no declaration is recorded, as for any act recorded before Pilotbook asked for one.` : ` Run by ${v(runBy)}, as the operator declared it.`;
+    return runBy === 'unknown' ? ` Run by ${v('unknown')}: no declaration is recorded, as for any act recorded before Fieldstation asked for one.` : ` Run by ${v(runBy)}, as the operator declared it.`;
   }
 
   /**
@@ -619,7 +619,7 @@ export const noticeTitle: Record<Notice['id'], string> = {
   'governed-inputs-operator-supplied': 'Governed inputs supplied by the operator.',
   'trust-rules-tenant-statement': "Trusted runners on the tenant's statement.",
   'ci-config-tenant-statement': "CI-config paths on the tenant's statement.",
-  'unreached-sources': "Sources Pilotbook couldn't read.",
+  'unreached-sources': "Sources Fieldstation couldn't read.",
   'ledger-errors': 'Ledger errors.',
 };
 

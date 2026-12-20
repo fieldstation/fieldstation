@@ -334,7 +334,7 @@ describe('what the reports state (ADR 0011, 2026-10-20 amendment)', () => {
     assert.match(lineOf(/^\s+- `su-1` by `act-2`|^\s+- `su-1` by `act-3`/), /Run by `person`, as the operator declared it\./);
     assert.match(lineOf(/^- Risk accepted: by `act-3` \(`ra-1`\)/), /Run by `person`, as the operator declared it\./);
     assert.doesNotMatch(lineOf(/^\s+- Offered for `ob-1` via "producer"/), /Run by/);
-    assert.match(md, /Whether a person or an agent ran each act is the operator's declaration, which Pilotbook doesn't establish/);
+    assert.match(md, /Whether a person or an agent ran each act is the operator's declaration, which Fieldstation doesn't establish/);
   });
 
   test('an act recorded before the declaration existed is stated as undeclared, never as a person\'s', () => {
@@ -345,8 +345,8 @@ describe('what the reports state (ADR 0011, 2026-10-20 amendment)', () => {
     assert.deepEqual(unresolved(r).retractions.map((x) => x.runBy), ['unknown']);
     assert.deepEqual(required(r).obligations.find((o) => o.id === 'ob-1')!.authorizations.map((a) => a.runBy), ['unknown']);
     const md = renderAuditorReport(r);
-    assert.match(md, /Run by `unknown`: no declaration is recorded, as for any act recorded before Pilotbook asked for one\./);
+    assert.match(md, /Run by `unknown`: no declaration is recorded, as for any act recorded before Fieldstation asked for one\./);
     assert.doesNotMatch(md, /Run by `person`/);
-    assert.match(md, /op-1, op-2, op-3, op-4 and op-5 were recorded before Pilotbook asked for one, so whether a person ran them is unknown/);
+    assert.match(md, /op-1, op-2, op-3, op-4 and op-5 were recorded before Fieldstation asked for one, so whether a person ran them is unknown/);
   });
 });

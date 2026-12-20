@@ -563,7 +563,7 @@ describe('CI-config entries in the report (ADR 0007, 2026-10-15 amendment)', () 
   test("a notice says the entries are the tenant's statement, exactly when some evidence records one that covers it", () => {
     const r = report(withEntries([CIRCLECI]));
     assert.match(notice(r)!.why, /circleci \(statuses whose context starts with "ci\/circleci: ", paths \.circleci\/\*\*\)/);
-    assert.match(notice(r)!.why, /the tenant's statement\. Pilotbook can't verify it/);
+    assert.match(notice(r)!.why, /the tenant's statement\. Fieldstation can't verify it/);
     assert.equal(notice(r)!.support.length, 1);
     assert.equal(notice(report(withEntries([]))), undefined);
     assert.equal(notice(report(withEntries([CIRCLECI], 'codecov/patch'))), undefined, 'an entry that covers nothing here');
