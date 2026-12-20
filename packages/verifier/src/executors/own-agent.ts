@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { MCP_SERVER_NAME } from "../mcp-server.ts";
-import { isAlwaysStrippedEnvKey, validateExecutorRunId } from "./env-policy.ts";
+import { isAlwaysStrippedEnvKey, summarizeStderr, validateExecutorRunId } from "./env-policy.ts";
 import type {
   AgentExecutionSpec,
   AgentExecutorAdapter,
@@ -84,9 +84,15 @@ export class OwnAgentAdapter implements AgentExecutorAdapter {
     if (output.timedOut) {
       return { end: "timed_out", model: null, summary: "Agent run timed out", exitCode: output.exitCode };
     }
-    const summary = output.stdout.trim() !== "" ? output.stdout.trim().slice(0, 500) : null;
+    const end = output.exitCode === 0 ? "completed" : "failed";
+    const summary =
+      output.stdout.trim() !== ""
+        ? output.stdout.trim().slice(0, 500)
+        : end === "failed"
+          ? summarizeStderr(output.stderr)
+          : null;
     return {
-      end: output.exitCode === 0 ? "completed" : "failed",
+      end,
       model: null,
       summary,
       exitCode: output.exitCode,

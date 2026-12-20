@@ -82,3 +82,14 @@ export function filterExecutorEnv(
   }
   return out;
 }
+
+/** Extracts a concise bounded diagnostic from executor stderr when stdout has no error summary. */
+export function summarizeStderr(stderr: string, maxLen = 500): string | null {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  if (lines.length === 0) return null;
+  const preferred = lines.find((l) => /^(?:error|fatal)\b/i.test(l)) ?? lines[0]!;
+  return preferred.slice(0, maxLen);
+}

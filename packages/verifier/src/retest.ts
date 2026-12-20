@@ -63,6 +63,10 @@ export interface DeterministicRetestOptions {
   readonly access?: AccessSettings | undefined;
   readonly capturesDir?: string | undefined;
   readonly actorId: string;
+  /** Optional deterministic visible-text assertions that must appear during replay to claim `fixed`. */
+  readonly expectText?: readonly string[] | undefined;
+  /** Optional deterministic visible-text assertions that must NOT appear during replay to claim `fixed`. */
+  readonly forbidText?: readonly string[] | undefined;
   readonly now?: (() => string) | undefined;
 }
 
@@ -224,6 +228,7 @@ export async function runDeterministicRetest(
       limitNotes.push({ id, summary: clean });
     };
     const seenCaptureHashes: string[] = [];
+    const observedSnapshotTexts: string[] = [];
     let hadFailure = false;
     let hadBlock = false;
     let hadWithheld = false;
@@ -353,7 +358,8 @@ export async function runDeterministicRetest(
 
       if (frame.action === "snapshot") {
         try {
-          await harness.snapshot();
+          const snap = await harness.snapshot();
+          observedSnapshotTexts.push(snap.text);
           steps.push({ seq: frame.seq, action: "snapshot", status: "passed", detail: "snapshot captured", captureSha256: null, withheldReason: null });
         } catch (e) {
           hadFailure = true;
@@ -395,6 +401,58 @@ export async function runDeterministicRetest(
       await harness.checkBuild().catch(() => {});
     }
 
+    // Evaluate optional deterministic visible-text assertions against captured snapshots.
+    const expectTexts = (options.expectText ?? []).filter((t) => t.length > 0);
+    const forbidTexts = (options.forbidText ?? []).filter((t) => t.length > 0);
+    const hasConfiguredAssertions = expectTexts.length > 0 || forbidTexts.length > 0;
+    let assertionsExecuted = false;
+    if (hasConfiguredAssertions && navigatedOnce && !hadFailure && !hadBlock) {
+      try {
+        if (observedSnapshotTexts.length === 0) {
+          const finalSnap = await harness.snapshot();
+          observedSnapshotTexts.push(finalSnap.text);
+        }
+        assertionsExecuted = true;
+        const missingExpected = expectTexts.filter(
+          (needle) => !observedSnapshotTexts.some((pageText) => pageText.includes(needle)),
+        );
+        const foundForbidden = forbidTexts.filter((needle) =>
+          observedSnapshotTexts.some((pageText) => pageText.includes(needle)),
+        );
+        if (missingExpected.length > 0 || foundForbidden.length > 0) {
+          hadFailure = true;
+          const failureParts: string[] = [];
+          if (missingExpected.length > 0) {
+            failureParts.push(`missing expected text (${missingExpected.map((s) => JSON.stringify(s)).join(", ")})`);
+          }
+          if (foundForbidden.length > 0) {
+            failureParts.push(`found forbidden text (${foundForbidden.map((s) => JSON.stringify(s)).join(", ")})`);
+          }
+          steps.push({
+            seq: steps.length + 1,
+            action: "snapshot",
+            status: "failed",
+            detail: harness.redactText(`Assertion failed: ${failureParts.join("; ")}`),
+            captureSha256: null,
+            withheldReason: null,
+          });
+        } else {
+          steps.push({
+            seq: steps.length + 1,
+            action: "snapshot",
+            status: "passed",
+            detail: `assertions passed (${expectTexts.length} expected, ${forbidTexts.length} forbidden)`,
+            captureSha256: null,
+            withheldReason: null,
+          });
+        }
+      } catch (e) {
+        hadBlock = true;
+        const msg = harness.redactText(e instanceof Error ? e.message : String(e));
+        pushLimit("lim-retest-assertions", msg);
+      }
+    }
+
     // Only capture a fallback final screenshot if the replay had NO screenshot steps at all.
     if (!hadFailure && !hadBlock && !screenshotAttempted && navigatedOnce) {
       try {
@@ -420,6 +478,7 @@ export async function runDeterministicRetest(
         ? "inconclusive"
         : "fixed";
 
+    const hasOpenPriorFindings = options.priorBundle.findings.some((f) => !f.withdrawn_by_agent);
     const evaluation = evaluateRetestOutcome({
       reported: reportedOutcome,
       runEnd,
@@ -428,6 +487,7 @@ export async function runDeterministicRetest(
       priorBuildSha: options.priorBundle.change.checked_sha,
       prHeadServed: buildSummary.pr_head_served,
       hasEvidence: seenCaptureHashes.length > 0,
+      hasAssertions: !hasOpenPriorFindings || assertionsExecuted,
     });
 
     if (evaluation.demotion !== null) {
@@ -435,7 +495,9 @@ export async function runDeterministicRetest(
         `lim-retest-${evaluation.demotion}`,
         evaluation.demotion === "no-evidence" && hadWithheld
           ? "All retest screenshots were withheld due to secret display"
-          : `Retest demoted from fixed to inconclusive (${evaluation.demotion})`,
+          : evaluation.demotion === "no-assertions"
+            ? "Deterministic replay captured fresh evidence on the new build, but has no automated assertions to confirm prior findings are fixed — inspect captures in `fst triage` or pass `--expect-text` / `--forbid-text`"
+            : `Retest demoted from fixed to inconclusive (${evaluation.demotion})`,
       );
     }
 

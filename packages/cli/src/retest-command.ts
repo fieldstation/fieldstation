@@ -78,6 +78,8 @@ export interface RetestCommandArgs {
   readonly tenantId: string | undefined;
   readonly config: string | undefined;
   readonly governed: string | undefined;
+  readonly expectText: readonly string[];
+  readonly forbidText: readonly string[];
   readonly ingest: boolean;
   readonly tier: OutputTier;
 }
@@ -125,6 +127,8 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
   let tenantId: string | undefined;
   let config: string | undefined;
   let governed: string | undefined;
+  const expectText: string[] = [];
+  const forbidText: string[] = [];
   let ingest = false;
   let json = false;
   let full = false;
@@ -200,6 +204,24 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
       if ("error" in r) return r;
       governed = r.value;
       i = r.next;
+    } else if (arg === "--expect-text") {
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (r.value.trim() === "") return { error: "--expect-text must not be empty" };
+      if (containsPersonalData(r.value)) {
+        return { error: "--expect-text must not contain personal data (@-mentions or emails)" };
+      }
+      expectText.push(r.value);
+      i = r.next;
+    } else if (arg === "--forbid-text") {
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (r.value.trim() === "") return { error: "--forbid-text must not be empty" };
+      if (containsPersonalData(r.value)) {
+        return { error: "--forbid-text must not contain personal data (@-mentions or emails)" };
+      }
+      forbidText.push(r.value);
+      i = r.next;
     } else if (arg.startsWith("-")) {
       return { error: `Unknown flag for fst retest: ${arg}` };
     } else if (priorRunId === undefined) {
@@ -226,6 +248,8 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
     tenantId,
     config,
     governed,
+    expectText,
+    forbidText,
     ingest,
     tier: full ? "full" : json ? "agent" : "human",
   };
@@ -442,6 +466,8 @@ export async function runRetestCommand(
       access,
       capturesDir,
       actorId,
+      ...(args.expectText.length > 0 ? { expectText: args.expectText } : {}),
+      ...(args.forbidText.length > 0 ? { forbidText: args.forbidText } : {}),
       now,
     });
   } catch (e) {
@@ -585,6 +611,11 @@ export async function runRetestCommand(
     "",
     `- **Steps replayed:** ${result.steps.length} · **Captures:** ${result.captureCount} (${result.withheldCaptureCount} withheld)`,
     `- **Guarantees:** ${guaranteesLine(result.bundle.execution.guarantees)}`,
+    ...(result.demotion === "no-assertions"
+      ? [
+          `- **Next:** inspect fresh captures in \`fst triage ${newRunId}\` or re-run with \`--expect-text\` / \`--forbid-text\` to verify the fix automatically.`,
+        ]
+      : []),
     "",
     "<details>",
     "<summary>Details: bundle hash, steps & handoff</summary>",

@@ -10,7 +10,7 @@
 // - When `restricted: false` and not containerized, reports `confinement: "none"`
 //   and `fenced: false` so `guarantees.passwords_hidden_count` stays 0.
 
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,6 +19,7 @@ import {
   EXECUTOR_API_ENV_ALLOWLIST,
   SAFE_MODEL_SLUG,
   filterExecutorEnv,
+  summarizeStderr,
   validateExecutorRunId,
 } from "./env-policy.ts";
 import type {
@@ -39,9 +40,14 @@ function tomlKey(key: string): string {
 
 function buildCodexConfigToml(spec: AgentExecutionSpec): string {
   const lines: string[] = [
+    // `codex exec` runs non-interactively and rejects approval prompts unless disabled;
+    // pre-approve ONLY Fieldstation's narrow MCP server tools while keeping other actions blocked.
+    `approval_policy = "never"`,
+    "",
     `[mcp_servers.${MCP_SERVER_NAME}]`,
     `command = ${JSON.stringify(spec.mcpServerCommand)}`,
     `args = [${spec.mcpServerArgs.map((a) => JSON.stringify(a)).join(", ")}]`,
+    `default_tools_approval_mode = "approve"`,
   ];
   const envEntries = Object.entries(spec.mcpServerEnv ?? {});
   if (envEntries.length > 0) {
@@ -104,6 +110,29 @@ export class CodexAdapter implements AgentExecutorAdapter {
     const runCfgDir = mkdtempSync(join(spec.configDir, `${runId}-`));
     const configTomlPath = join(runCfgDir, "config.toml");
     writeFileSync(configTomlPath, buildCodexConfigToml(spec), { mode: 0o600 });
+
+    const sourceEnv = spec.env ?? process.env;
+    // On host runs (never containers), carry over only `auth.json` when no API key env var is set
+    // so ChatGPT-authenticated (`codex login`) users work inside the isolated `CODEX_HOME` without
+    // inheriting unrelated user `config.toml` MCP servers or hooks.
+    if (
+      spec.container !== true &&
+      !sourceEnv.OPENAI_API_KEY?.trim() &&
+      !sourceEnv.CODEX_API_KEY?.trim()
+    ) {
+      const sourceCodexHome =
+        sourceEnv.CODEX_HOME?.trim() || (sourceEnv.HOME?.trim() ? join(sourceEnv.HOME.trim(), ".codex") : "");
+      if (sourceCodexHome !== "") {
+        const hostAuthPath = join(sourceCodexHome, "auth.json");
+        try {
+          if (lstatSync(hostAuthPath).isFile()) {
+            writeFileSync(join(runCfgDir, "auth.json"), readFileSync(hostAuthPath), { mode: 0o600 });
+          }
+        } catch {
+          // No readable host auth.json; Codex will report its own auth error if needed.
+        }
+      }
+    }
 
     const args: string[] = ["exec", "--ephemeral", "--skip-git-repo-check", "--json"];
     if (spec.restricted && !spec.container) {
@@ -203,8 +232,13 @@ export class CodexAdapter implements AgentExecutorAdapter {
       }
     }
 
+    const end = output.exitCode === 0 && !isError ? "completed" : "failed";
+    if (end === "failed" && summary === null) {
+      summary = summarizeStderr(output.stderr);
+    }
+
     return {
-      end: output.exitCode === 0 && !isError ? "completed" : "failed",
+      end,
       model,
       summary,
       exitCode: output.exitCode,

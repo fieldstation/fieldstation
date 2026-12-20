@@ -300,7 +300,7 @@ function runCoreDoctorChecks(options: {
       detail: "GITHUB_TOKEN is set in environment",
     });
   } else {
-    const ghAuth = options.exec("gh", ["auth", "status"], { env: options.env });
+    const ghAuth = options.exec("gh", ["auth", "status", "--hostname", "github.com", "--active"], { env: options.env });
     if (ghAuth.errorCode !== "ENOENT" && ghAuth.status === 0) {
       checks.push({
         group: "core",

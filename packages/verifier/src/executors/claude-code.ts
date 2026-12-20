@@ -18,6 +18,7 @@ import {
   EXECUTOR_API_ENV_ALLOWLIST,
   SAFE_MODEL_SLUG,
   filterExecutorEnv,
+  summarizeStderr,
   validateExecutorRunId,
 } from "./env-policy.ts";
 import type {
@@ -161,8 +162,12 @@ export class ClaudeCodeAdapter implements AgentExecutorAdapter {
         summary = trimmed.slice(0, 500);
       }
     }
+    const end = output.exitCode === 0 && !isError ? "completed" : "failed";
+    if (end === "failed" && summary === null) {
+      summary = summarizeStderr(output.stderr);
+    }
     return {
-      end: output.exitCode === 0 && !isError ? "completed" : "failed",
+      end,
       model,
       summary,
       exitCode: output.exitCode,

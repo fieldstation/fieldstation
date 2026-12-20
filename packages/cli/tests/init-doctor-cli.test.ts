@@ -63,6 +63,7 @@ function createMockDoctorExec(overrides: Partial<{
         return { status: 1, stdout: "", stderr: "ENOENT", errorCode: "ENOENT" };
       }
       if (args[0] === "auth" && args[1] === "status") {
+        assert.deepEqual(args, ["auth", "status", "--hostname", "github.com", "--active"]);
         return overrides.ghAuthed === false
           ? { status: 1, stdout: "", stderr: "not logged in" }
           : {

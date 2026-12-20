@@ -783,6 +783,21 @@ describe('fieldstation-evidence/1 validation, 6-dimension grading, and ledger in
     assert.equal(noEv.counted, 'inconclusive');
     assert.equal(noEv.demotion, 'no-evidence');
 
+    const noAssertions = evaluateRetestOutcome({
+      reported: 'fixed',
+      runEnd: 'completed',
+      buildState: 'known',
+      checkedSha: C2,
+      priorBuildSha: C1,
+      prHeadServed: true,
+      hasEvidence: true,
+      hasAssertions: false,
+    });
+    assert.equal(noAssertions.counted, 'inconclusive');
+    assert.equal(noAssertions.demotion, 'no-assertions');
+    assert.equal(noAssertions.result, 'unknown');
+    assert.match(retestWords(noAssertions.counted, noAssertions.demotion), /no automated assertions/i);
+
     // 6. Shell metacharacters in change.repo and @-mentions in dismissal_reason are rejected
     const badRepo = sealEvidenceBundle(
       sampleBody({

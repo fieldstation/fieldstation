@@ -188,17 +188,39 @@ function sampleReplay(): ReplayManifest {
 }
 
 describe("0-token deterministic retest runner (retest.ts)", () => {
-  test("replays prior flow at 0 tokens on new head SHA and seals a valid follow-up bundle", async () => {
+  test("demotes open-finding replay without assertions (no-assertions), passes with matching assertions, and fails on unmet assertions", async () => {
     const transport = new RetestMockTransport();
     transport.metaSha = C2;
-    const res = await runDeterministicRetest({
-      newRunId: "retest-001",
+
+    // 1. Without assertions on a run with an open finding -> honestly demoted to inconclusive (no-assertions)
+    const noAssert = await runDeterministicRetest({
+      newRunId: "retest-no-assert",
       priorBundle: samplePriorBundle(),
       priorReplay: sampleReplay(),
       transport,
       expectedHeadSha: C2,
+      capturesDir: join(dir, "captures-no-assert"),
+      actorId: "act-123456789abc",
+      now: () => "2026-12-18T11:00:00Z",
+    });
+    assert.equal(noAssert.retestOutcome, "inconclusive");
+    assert.equal(noAssert.demotion, "no-assertions");
+    assert.equal(noAssert.bundle.run.change_verified, null);
+    assert.ok(noAssert.bundle.limits.some((l) => l.id === "lim-retest-no-assertions"));
+    assert.equal(gradeEvidenceBundle(noAssert.bundle, C2).claim, "blocked-or-not-assessed");
+    assert.deepEqual(validateEvidenceBundle(noAssert.bundle, sha256), []);
+
+    // 2. With passing expectText & forbidText assertions on new build C2 -> fixed
+    const res = await runDeterministicRetest({
+      newRunId: "retest-001",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: new RetestMockTransport(),
+      expectedHeadSha: C2,
       capturesDir: join(dir, "captures-ok"),
       actorId: "act-123456789abc",
+      expectText: ["Checkout total $0.00"],
+      forbidText: ["-$10.00"],
       now: () => "2026-12-18T11:00:00Z",
     });
 
@@ -214,6 +236,27 @@ describe("0-token deterministic retest runner (retest.ts)", () => {
     assert.equal(res.bundle.findings[0]!.human_decision, null);
     assert.deepEqual(validateEvidenceBundle(res.bundle, sha256), []);
     assert.equal(gradeEvidenceBundle(res.bundle, C2).claim, "reported-pass");
+
+    // 3. With unmet assertion on C2 (bug still present despite new build SHA) -> still-reproduces
+    const brokenTransport = new RetestMockTransport();
+    brokenTransport.metaSha = C2;
+    brokenTransport.shownText = "Checkout total -$10.00";
+    const stillBroken = await runDeterministicRetest({
+      newRunId: "retest-still-broken",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: brokenTransport,
+      expectedHeadSha: C2,
+      actorId: "act-123456789abc",
+      expectText: ["Checkout total $0.00"],
+      forbidText: ["-$10.00"],
+      now: () => "2026-12-18T11:00:30Z",
+    });
+    assert.equal(stillBroken.retestOutcome, "still-reproduces");
+    assert.equal(stillBroken.demotion, null);
+    assert.equal(stillBroken.bundle.run.change_verified, false);
+    assert.equal(gradeEvidenceBundle(stillBroken.bundle, C2).claim, "reported-failure");
+    assert.deepEqual(validateEvidenceBundle(stillBroken.bundle, sha256), []);
   });
 
   test("demotes fixed -> inconclusive when retesting the exact same broken build SHA", async () => {

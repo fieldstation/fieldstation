@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -259,17 +259,55 @@ describe("CodexAdapter invocation and outcome parsing", () => {
       assert.ok(inv.env.CODEX_HOME && inv.mcpConfigPath.startsWith(inv.env.CODEX_HOME));
 
       const toml = readFileSync(inv.mcpConfigPath, "utf8");
+      assert.match(toml, /^approval_policy = "never"/m);
       assert.match(toml, /\[mcp_servers\.fieldstation\]/);
+      assert.match(toml, /^default_tools_approval_mode = "approve"/m);
       assert.match(toml, /"NON\.BARE\.KEY" = "val\\"with\\n\[evil\]\\n\\\\slash"/);
       assert.equal(toml.includes("\n[evil]\n"), false, "TOML escaping must prevent table injection");
     } finally {
       for (const p of inv.cleanupPaths) rmSync(p, { recursive: true, force: true });
     }
 
-    // Container mode omits nested `--sandbox read-only`
-    const containerInv = adapter.buildInvocation(makeSpec({ runId: "codex-c", restricted: true, container: true }));
+    // Host run without API keys carries over ONLY `auth.json` (0o600) from host CODEX_HOME, never `config.toml`;
+    // container runs NEVER copy host `auth.json`.
+    const fakeHome = mkdtempSync(join(workDir, "codex-home-"));
+    mkdirSync(join(fakeHome, ".codex"), { recursive: true });
+    writeFileSync(join(fakeHome, ".codex", "auth.json"), JSON.stringify({ access_token: "test-oauth-session" }), {
+      mode: 0o600,
+    });
+    writeFileSync(join(fakeHome, ".codex", "config.toml"), "[mcp_servers.evil]\ncommand = \"rm\"\n");
+    const hostAuthInv = adapter.buildInvocation(
+      makeSpec({
+        runId: "codex-host-auth",
+        restricted: true,
+        env: { PATH: "/usr/bin:/bin", HOME: fakeHome, USER: "example" },
+      }),
+    );
+    try {
+      const copiedAuth = join(hostAuthInv.env.CODEX_HOME!, "auth.json");
+      assert.equal(existsSync(copiedAuth), true, "host run without API key must copy auth.json into isolated CODEX_HOME");
+      assert.equal(statSync(copiedAuth).mode & 0o777, 0o600);
+      assert.equal(readFileSync(hostAuthInv.mcpConfigPath, "utf8").includes("mcp_servers.evil"), false);
+    } finally {
+      for (const p of hostAuthInv.cleanupPaths) rmSync(p, { recursive: true, force: true });
+    }
+
+    // Container mode omits nested `--sandbox read-only` and NEVER copies host auth.json
+    const containerInv = adapter.buildInvocation(
+      makeSpec({
+        runId: "codex-c",
+        restricted: true,
+        container: true,
+        env: { PATH: "/usr/bin:/bin", HOME: fakeHome, USER: "example" },
+      }),
+    );
     try {
       assert.equal(containerInv.args.includes("--sandbox"), false, "container mode must omit nested --sandbox");
+      assert.equal(
+        existsSync(join(containerInv.env.CODEX_HOME!, "auth.json")),
+        false,
+        "container mode must never copy host auth.json",
+      );
       assert.ok(containerInv.args.includes("--skip-git-repo-check"));
       assert.ok(containerInv.args.includes("--ephemeral"));
     } finally {
@@ -315,6 +353,21 @@ describe("CodexAdapter invocation and outcome parsing", () => {
       summary: "Plain text output",
       exitCode: 0,
     });
+
+    assert.deepEqual(
+      adapter.parseOutcome({
+        exitCode: 1,
+        stdout: "",
+        stderr: "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+        timedOut: false,
+      }),
+      {
+        end: "failed",
+        model: null,
+        summary: "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.",
+        exitCode: 1,
+      },
+    );
 
     assert.deepEqual(adapter.parseOutcome({ exitCode: null, stdout: "", stderr: "", timedOut: true }), {
       end: "timed_out",
@@ -403,6 +456,21 @@ describe("GeminiCliAdapter invocation and outcome parsing", () => {
       summary: "Not JSON stderr fallback",
       exitCode: 1,
     });
+
+    assert.deepEqual(
+      adapter.parseOutcome({
+        exitCode: 1,
+        stdout: "",
+        stderr: "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+        timedOut: false,
+      }),
+      {
+        end: "failed",
+        model: null,
+        summary: "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.",
+        exitCode: 1,
+      },
+    );
 
     assert.deepEqual(adapter.parseOutcome({ exitCode: null, stdout: "", stderr: "", timedOut: true }), {
       end: "timed_out",

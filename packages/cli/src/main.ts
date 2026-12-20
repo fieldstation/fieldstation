@@ -55,7 +55,7 @@ export const USAGE = [
   "  fst publish <owner>/<repo>#<pr> (--run-by person --confirm | --ci) [--tenant <dir>] [--run <run-id>] [--artifact-name <name>] [--attach <file[#alt]>]... [--no-artifact] [--no-comment] [--no-status] [--json]",
   "  fst creds <set|check|delete> <slot> [--origin <url>]... [--tenant <dir>] [--json]",
   "  fst verify <pr-or-url> [--url <url>] [--pr <ref>] [--profile <name>] [--depth <tier>] [--executor claude-code|codex|gemini-cli|own-agent] [--agent-cmd <bin>] [--agent-arg <arg>]... [--model <name>] [--restricted] [--container] [--container-runtime docker|podman] [--container-image <ref>] [--build-meta <name>] [--head-sha <sha>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
-  "  fst retest <run-id> [--url <url>] [--head-sha <sha>] [--build-meta <name>] [--credential-slot <name>] [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
+  "  fst retest <run-id> [--url <url>] [--head-sha <sha>] [--build-meta <name>] [--credential-slot <name>] [--expect-text <text>]... [--forbid-text <text>]... [--ingest] [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst mcp                                           Run stdio MCP proxy for an active `fst verify` bridge",
   "  fst triage <run-id> [--tenant <dir>] [--tenant-id <id>] [--no-open] [--json]   Open ephemeral localhost review page",
   "",

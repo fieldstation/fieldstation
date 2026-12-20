@@ -67,7 +67,7 @@ class FakeRetestTransport implements CdpTransport {
       }
       if (expr.includes("localStorage") && expr.includes("sessionStorage")) return { result: { value: [] } };
       if (expr.includes("el.click()")) return { result: { value: true } };
-      return { result: { value: { title: "Checkout", url: this.pageUrl, text: "ok", interactive: [] } } };
+      return { result: { value: { title: "Checkout", url: this.pageUrl, text: "Fixed total $0.00", interactive: [] } } };
     }
     return {};
   }
@@ -192,11 +192,38 @@ describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
       }),
     );
 
-    // 1. Retest on new build C2 -> fixed (agent JSON tier)
+    // 1. Retest on new build C2 without assertions -> honestly demoted (no-assertions)
+    const c2NoAssertTransport = new FakeRetestTransport();
+    c2NoAssertTransport.metaSha = C2;
+    const resC2NoAssert = await runCli(
+      ["retest", "verify-c1", "--tenant", tenantDir, "--head-sha", C2],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: { runId: "retest-c2-no-assert", transport: c2NoAssertTransport, now: () => "2026-12-18T10:59:00Z" },
+      },
+    );
+    assert.equal(resC2NoAssert.code, 0, resC2NoAssert.stderr);
+    assert.match(resC2NoAssert.stdout, /no automated assertions/);
+    assert.match(resC2NoAssert.stdout, /fst triage retest-c2-no-assert/);
+
+    // 2. Retest on new build C2 with deterministic assertions -> fixed (agent JSON tier)
     const c2Transport = new FakeRetestTransport();
     c2Transport.metaSha = C2;
     const resC2 = await runCli(
-      ["retest", "verify-c1", "--tenant", tenantDir, "--head-sha", C2, "--json"],
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--expect-text",
+        "Fixed total $0.00",
+        "--forbid-text",
+        "-$10.00",
+        "--json",
+      ],
       {
         cwd: dir,
         env: { USER: "alice" },

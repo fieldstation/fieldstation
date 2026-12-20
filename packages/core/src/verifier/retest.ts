@@ -23,7 +23,8 @@ export type RetestDemotion =
   | 'same-build'
   | 'unverified-build'
   | 'unserved-head'
-  | 'no-evidence';
+  | 'no-evidence'
+  | 'no-assertions';
 
 export type RetestResult = 'passed' | 'failed' | 'unknown';
 
@@ -54,6 +55,8 @@ export interface RetestEvaluationInput {
   readonly prHeadServed?: boolean | null | undefined;
   /** Whether the retest captured at least one non-withheld piece of evidence (`false` demotes `fixed`). */
   readonly hasEvidence?: boolean | undefined;
+  /** Whether automated assertions (or absence of prior findings) verified the fix (`false` demotes `fixed`). */
+  readonly hasAssertions?: boolean | undefined;
 }
 
 export interface RetestEvaluation {
@@ -116,6 +119,14 @@ export function evaluateRetestOutcome(input: RetestEvaluationInput): RetestEvalu
       result: 'unknown',
     };
   }
+  if (input.hasAssertions === false) {
+    return {
+      reported: input.reported,
+      counted: 'inconclusive',
+      demotion: 'no-assertions',
+      result: 'unknown',
+    };
+  }
   return {
     reported: 'fixed',
     counted: 'fixed',
@@ -134,6 +145,7 @@ export function retestWords(
   if (demotion === 'unverified-build') return 'Inconclusive (served build unverified)';
   if (demotion === 'unserved-head') return 'Inconclusive (PR head not served)';
   if (demotion === 'no-evidence') return 'Inconclusive (no non-withheld capture evidence)';
+  if (demotion === 'no-assertions') return 'Inconclusive (steps replayed; no automated assertions to verify fix)';
   return RETEST_WORDS[state];
 }
 
