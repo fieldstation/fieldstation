@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 
-import { MemorySecretStore, loadAccessFromKeyring } from "@fieldstation/verifier";
+import { MemorySecretStore, loadAccessFromKeyring } from "@fieldstationsh/verifier";
 
 import { AGENT_CREDS_SCHEMA } from "../src/creds-command.ts";
 import { runCli } from "../src/main.ts";

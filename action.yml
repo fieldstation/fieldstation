@@ -86,7 +86,7 @@ runs:
         if [[ -f "${ACTION_PATH}/packages/cli/dist/main.js" ]]; then
           CLI_CMD=(node "${ACTION_PATH}/packages/cli/dist/main.js")
         else
-          CLI_CMD=(node --conditions=@fieldstation/source "${ACTION_PATH}/packages/cli/src/main.ts")
+          CLI_CMD=(node --conditions=@fieldstationsh/source "${ACTION_PATH}/packages/cli/src/main.ts")
         fi
 
         COLLECT_ARGS=(collect "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --tenant-id "${TENANT_ID}")
@@ -126,7 +126,7 @@ runs:
         if [[ -f "${ACTION_PATH}/packages/cli/dist/main.js" ]]; then
           CLI_CMD=(node "${ACTION_PATH}/packages/cli/dist/main.js")
         else
-          CLI_CMD=(node --conditions=@fieldstation/source "${ACTION_PATH}/packages/cli/src/main.ts")
+          CLI_CMD=(node --conditions=@fieldstationsh/source "${ACTION_PATH}/packages/cli/src/main.ts")
         fi
 
         PUB_ARGS=(publish "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --ci)

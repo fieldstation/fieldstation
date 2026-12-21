@@ -9,8 +9,8 @@ import {
   sealEvidenceBundle,
   validateEvidenceBundle,
   type VerificationEvidenceBundle,
-} from "@fieldstation/core";
-import { openTenant, sha256Hex } from "@fieldstation/github";
+} from "@fieldstationsh/core";
+import { openTenant, sha256Hex } from "@fieldstationsh/github";
 import {
   MemorySecretStore,
   REPLAY_MANIFEST_SCHEMA,
@@ -19,7 +19,7 @@ import {
   saveAccessToKeyring,
   type CdpEventListener,
   type CdpTransport,
-} from "@fieldstation/verifier";
+} from "@fieldstationsh/verifier";
 
 import { runCli } from "../src/main.ts";
 import { AGENT_RETEST_SCHEMA } from "../src/retest-command.ts";

@@ -1,10 +1,10 @@
 // Pure `fieldstation-evidence/1` contract, canonical integrity validation,
 // 6-dimension grading (docs/architecture.md Section 3), and conversion to
-// `@fieldstation/core` ledger `EvidenceItem`s.
+// `@fieldstationsh/core` ledger `EvidenceItem`s.
 //
-// Lives in `@fieldstation/core` (zero runtime deps, pure ES2024) so both
-// `@fieldstation/github` and `@fieldstation/verifier` share the exact same
-// contract without `@fieldstation/github` ever importing `@fieldstation/verifier`.
+// Lives in `@fieldstationsh/core` (zero runtime deps, pure ES2024) so both
+// `@fieldstationsh/github` and `@fieldstationsh/verifier` share the exact same
+// contract without `@fieldstationsh/github` ever importing `@fieldstationsh/verifier`.
 
 import type { EvidenceItem } from '../input/collected.ts';
 import { canonicalize } from '../ledger/jcs.ts';
@@ -146,7 +146,7 @@ export interface VerificationEvidenceBundle extends VerificationEvidenceBundleBo
 
 /**
  * The 5 non-authority dimensions derived from a `fieldstation-evidence/1` bundle.
- * `Authority` is computed exclusively by `@fieldstation/core` from governed policies
+ * `Authority` is computed exclusively by `@fieldstationsh/core` from governed policies
  * and authorized requirements; a verifier bundle never self-authorizes requirements.
  */
 export interface BundleGrade {
@@ -399,7 +399,7 @@ export function validateEvidenceBundle(
 }
 
 /**
- * Grades a `fieldstation-evidence/1` bundle onto `@fieldstation/core`'s evidence
+ * Grades a `fieldstation-evidence/1` bundle onto `@fieldstationsh/core`'s evidence
  * dimensions per `docs/architecture.md` Section 3.
  *
  * - Never self-authorizes requirements (`Authority` stays in core).
@@ -488,7 +488,7 @@ export function gradeEvidenceBundle(
 }
 
 /**
- * Converts a validated `fieldstation-evidence/1` bundle into a `@fieldstation/core`
+ * Converts a validated `fieldstation-evidence/1` bundle into a `@fieldstationsh/core`
  * `EvidenceItem` suitable for recording in a PR ledger.
  */
 export function evidenceBundleToCollectedItem(

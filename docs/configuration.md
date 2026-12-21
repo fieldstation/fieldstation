@@ -55,7 +55,7 @@ Place `.fieldstation.json` at the root of your repository (or scaffold one with 
 | `policies` | No (default `[]`) | Path-based risk & verification policies. Each entry has `id`, `risk` (`"low" \| "standard" \| "high"`), `paths` (glob array), `text`, and optional `version`, `depth` (`"quick" \| "standard" \| "deep" \| "break-glass"`), and `guidance`. |
 | `profiles` | No | Named local verification targets for `fst verify --profile <name>`. Each profile has `origin` (`http(s)://...`, no credentials), optional `depth`, and optional `buildMetaTag` (defaults to `"fieldstation-build"`). |
 | `claims` | No | Configures structured PR claims extraction (`claims-table-1`). Set `places` (e.g. `["pr-body"]`) and optional exact-match `checkboxes`. |
-| `sufficiencyRules`, `authorizationRules`, `trustRules`, `ciConfig`, `aiApps`, `automationApps`, `prompterSources` | No | Advanced governance rules compiled directly into `@fieldstation/core`'s `Governance` model. |
+| `sufficiencyRules`, `authorizationRules`, `trustRules`, `ciConfig`, `aiApps`, `automationApps`, `prompterSources` | No | Advanced governance rules compiled directly into `@fieldstationsh/core`'s `Governance` model. |
 
 ---
 
@@ -125,7 +125,7 @@ When `claims.places` includes `"pr-body"` in `.fieldstation.json` (or `--governe
 | Retry path is idempotent | not assessed | No test covers retry yet | - | none |
 ```
 
-Rules enforced by `@fieldstation/core`:
+Rules enforced by `@fieldstationsh/core`:
 - **Columns:** `Claim`, `Outcome`, `How shown`, `Revision`, plus optional `Basis` (case-insensitive).
 - **Outcome:** strictly `pass`, `fail`, or `not assessed` (never guessed from emojis or prose).
 - **Revision:** 7–40 hex characters, `uncommitted`, `unknown`, or `-`.

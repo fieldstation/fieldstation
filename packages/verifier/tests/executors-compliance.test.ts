@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { computeGuarantees } from "@fieldstation/core";
+import { computeGuarantees } from "@fieldstationsh/core";
 
 import {
   CLAUDE_CODE_ADAPTER_ID,

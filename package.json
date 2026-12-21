@@ -7,7 +7,7 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "fst": "node --conditions=@fieldstation/source packages/cli/src/main.ts",
+    "fst": "node --conditions=@fieldstationsh/source packages/cli/src/main.ts",
     "build": "pnpm -r build",
     "check": "pnpm build && pnpm typecheck && pnpm test",
     "typecheck": "pnpm -r typecheck",

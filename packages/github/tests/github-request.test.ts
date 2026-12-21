@@ -150,17 +150,17 @@ describe('packages/github dependency and network boundaries', () => {
   const srcDir = new URL('../src/', import.meta.url);
   const srcFiles = readdirSync(srcDir, { recursive: true, encoding: 'utf8' }).filter((f) => /\.[cm]?[jt]sx?$/.test(f));
 
-  test('package.json depends only on @fieldstation/core (zero verifier or external deps)', () => {
+  test('package.json depends only on @fieldstationsh/core (zero verifier or external deps)', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
       dependencies?: Record<string, string>;
     };
-    assert.deepEqual(Object.keys(pkg.dependencies ?? {}), ['@fieldstation/core']);
+    assert.deepEqual(Object.keys(pkg.dependencies ?? {}), ['@fieldstationsh/core']);
   });
 
-  test('no source file imports packages/verifier or @fieldstation/verifier', () => {
+  test('no source file imports packages/verifier or @fieldstationsh/verifier', () => {
     const offenders = srcFiles.filter((f) => {
       const content = readFileSync(new URL(f, srcDir), 'utf8');
-      return /@fieldstation\/verifier|packages\/verifier|\/verifier\b/.test(content);
+      return /@fieldstationsh\/verifier|packages\/verifier|\/verifier\b/.test(content);
     });
     assert.deepEqual(offenders, []);
   });

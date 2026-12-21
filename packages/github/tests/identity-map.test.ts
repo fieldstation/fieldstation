@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 
-import { buildLedger, type CollectedInput, type CollectedItem } from '@fieldstation/core';
+import { buildLedger, type CollectedInput, type CollectedItem } from '@fieldstationsh/core';
 
 import { mapResponses, type Identity } from '../src/github-mapping.ts';
 import { noGovernedInputs } from '../src/governed-file.ts';

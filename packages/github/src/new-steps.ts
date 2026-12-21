@@ -11,7 +11,7 @@
 
 import { isDeepStrictEqual } from 'node:util';
 
-import { canonicalize, type CollectedInput, type CollectedItem, type CollectionStep, type Governance, type LedgerEntry, type TypedEntry } from '@fieldstation/core';
+import { canonicalize, type CollectedInput, type CollectedItem, type CollectionStep, type Governance, type LedgerEntry, type TypedEntry } from '@fieldstationsh/core';
 
 const GOVERNANCE_SECTIONS = [
   'roster',

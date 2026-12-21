@@ -4,7 +4,7 @@
 
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 
-import { appendToLedger, readLedger, serializeLedger, type CollectedInput, type Ledger, type LedgerEntry, type ReadResult } from '@fieldstation/core';
+import { appendToLedger, readLedger, serializeLedger, type CollectedInput, type Ledger, type LedgerEntry, type ReadResult } from '@fieldstationsh/core';
 
 import { sha256Hex } from './hash.ts';
 import { newStepsOnly } from './new-steps.ts';

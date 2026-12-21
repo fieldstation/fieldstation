@@ -27,7 +27,7 @@ import {
   type NotKnown,
   type SourceTime,
   type TypedEntry,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 
 import { sanitizeGitHubMentions, type OutputTier } from "./output.ts";
 

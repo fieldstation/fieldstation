@@ -5,7 +5,7 @@
 // plus optional fork-safe `.github/workflows/fieldstation.yml` (`--with-workflow`
 // or `--workflow-only`) and `.gitignore` entry (`--gitignore`).
 //
-// Stays 100% verifier-free: never imports `@fieldstation/verifier` (AGENTS.md DAG).
+// Stays 100% verifier-free: never imports `@fieldstationsh/verifier` (AGENTS.md DAG).
 
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
@@ -17,7 +17,7 @@ import {
   parseFieldstationConfig,
   type ConfigPolicy,
   type LocalVerifyProfile,
-} from "@fieldstation/github";
+} from "@fieldstationsh/github";
 
 import type { CliResult, CliRuntime } from "./commands.ts";
 

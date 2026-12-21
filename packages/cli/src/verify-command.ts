@@ -34,7 +34,7 @@ import {
   type ReviewDepthPlan,
   type RiskPolicy,
   type VerificationEvidenceBundle,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 import {
   collect,
   compileConfigToGovernance,
@@ -54,7 +54,7 @@ import {
   utcNow,
   type CollectDeps,
   type FieldstationConfig,
-} from "@fieldstation/github";
+} from "@fieldstationsh/github";
 import {
   ChromeCdpTransport,
   CredentialBlindHarness,
@@ -85,7 +85,7 @@ import {
   type ExecutorRegistry,
   type ProcessLauncher,
   type SecretStore,
-} from "@fieldstation/verifier";
+} from "@fieldstationsh/verifier";
 
 import type { CliResult, CliRuntime } from "./commands.ts";
 import { sanitizeGitHubMentions, type OutputTier } from "./output.ts";
@@ -801,7 +801,7 @@ export async function runVerifyCommand(
       const isTsSource = import.meta.url.endsWith(".ts");
       const cliEntry = fileURLToPath(new URL(isTsSource ? "./main.ts" : "./main.js", import.meta.url));
       const mcpServerArgs = isTsSource
-        ? ["--conditions=@fieldstation/source", cliEntry, "mcp"]
+        ? ["--conditions=@fieldstationsh/source", cliEntry, "mcp"]
         : [cliEntry, "mcp"];
       const execResult = await runExecutorAdapter(
         adapter!,

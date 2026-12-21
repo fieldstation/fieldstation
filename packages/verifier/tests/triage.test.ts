@@ -11,7 +11,7 @@ import {
   sealEvidenceBundle,
   validateEvidenceBundle,
   type VerificationEvidenceBundle,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 
 import {
   REPLAY_MANIFEST_SCHEMA,

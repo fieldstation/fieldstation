@@ -10,7 +10,7 @@
 
 import { existsSync } from 'node:fs';
 
-import { appendToLedger, type ChangeId, type CollectedItem, type CollectionStep, type Governance, type ReadResult, type RunBy, type SourceTime, type TypedEntry } from '@fieldstation/core';
+import { appendToLedger, type ChangeId, type CollectedItem, type CollectionStep, type Governance, type ReadResult, type RunBy, type SourceTime, type TypedEntry } from '@fieldstationsh/core';
 
 import type { CollectDeps } from './collect.ts';
 import { appendActionToLog, readCollectionLogFile, sameChange, tokenUser, type LedgerOutcome, type OperatorCommand, type RunEntry, type Source } from './collection-log.ts';

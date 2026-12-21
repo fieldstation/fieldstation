@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-import { gradeEvidenceBundle } from "@fieldstation/core";
+import { gradeEvidenceBundle } from "@fieldstationsh/core";
 import {
   assertBundleMatchesChange,
   bundleMatchesPublishHead,
@@ -23,7 +23,7 @@ import {
   resolveGitHubToken,
   utcNow,
   type PublishBriefResult,
-} from "@fieldstation/github";
+} from "@fieldstationsh/github";
 import {
   readOptionalRunNotes,
   startTriageServer,
@@ -34,7 +34,7 @@ import {
   type TriagePublishOutcome,
   type TriagePublishPreview,
   type TriageServerHandle,
-} from "@fieldstation/verifier";
+} from "@fieldstationsh/verifier";
 
 import { runCollectCommand, runPublishCommand, type CliResult, type CliRuntime } from "./commands.ts";
 

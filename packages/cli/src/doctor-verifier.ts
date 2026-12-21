@@ -1,11 +1,11 @@
 // Local Verifier environment probes for `fst doctor`.
 //
 // Lazy-loaded by `doctor-command.ts` ONLY when `--ci` is NOT set so that
-// `fst doctor --ci` never imports `@fieldstation/verifier` (AGENTS.md DAG).
+// `fst doctor --ci` never imports `@fieldstationsh/verifier` (AGENTS.md DAG).
 // Strictly non-destructive: never reads, writes, or prints keyring secrets.
 
-import { containsPersonalData, containsSecret } from "@fieldstation/github";
-import { createSecretStore, findChromiumExecutable } from "@fieldstation/verifier";
+import { containsPersonalData, containsSecret } from "@fieldstationsh/github";
+import { createSecretStore, findChromiumExecutable } from "@fieldstationsh/verifier";
 
 import type { DoctorCheck, DoctorExec, DoctorRuntime } from "./doctor-command.ts";
 

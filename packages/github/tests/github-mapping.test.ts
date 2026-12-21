@@ -11,7 +11,7 @@ import {
   type CollectedInput,
   type CollectedItem,
   type CollectionStep,
-} from '@fieldstation/core';
+} from '@fieldstationsh/core';
 
 import { actorDiffersUnrecorded, runProblems } from '../src/collection-log.ts';
 import { isDiffRequest, mapResponses, requestsNeeded, trailers, type ActorFor, type Findings, type GitHubResponse } from '../src/github-mapping.ts';

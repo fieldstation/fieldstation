@@ -19,7 +19,7 @@ import {
   validateEvidenceBundle,
   type ChangeId,
   type Governance,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 import {
   collect,
   compileConfigToGovernance,
@@ -39,7 +39,7 @@ import {
   utcNow,
   type CollectDeps,
   type FieldstationConfig,
-} from "@fieldstation/github";
+} from "@fieldstationsh/github";
 import {
   ChromeCdpTransport,
   DEFAULT_BUILD_META_TAG,
@@ -56,7 +56,7 @@ import {
   type ReplayManifest,
   type RunNotesManifest,
   type SecretStore,
-} from "@fieldstation/verifier";
+} from "@fieldstationsh/verifier";
 
 import type { CliResult, CliRuntime } from "./commands.ts";
 import { sanitizeGitHubMentions, type OutputTier } from "./output.ts";

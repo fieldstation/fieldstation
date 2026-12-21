@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { apiRoot, noGovernedInputs, tokenUser, type Fetch, type GitHubResponse } from "@fieldstation/github";
+import { apiRoot, noGovernedInputs, tokenUser, type Fetch, type GitHubResponse } from "@fieldstationsh/github";
 
 import { runCli, type AgentBrief } from "../src/main.ts";
 

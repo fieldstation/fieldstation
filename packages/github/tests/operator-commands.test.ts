@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 
-import { handoffReport, type Governance, type TypedEntry } from '@fieldstation/core';
+import { handoffReport, type Governance, type TypedEntry } from '@fieldstationsh/core';
 
 import {
   acceptRisk,

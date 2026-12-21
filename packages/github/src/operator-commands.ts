@@ -3,7 +3,7 @@
 // the ledger doesn't record, or that would record nothing new. Core's validator
 // checks the rest when the step is appended.
 
-import { declaredRunBy, type ObligationItem, type RunBy, type SufficiencyItem, type TypedEntry } from '@fieldstation/core';
+import { declaredRunBy, type ObligationItem, type RunBy, type SufficiencyItem, type TypedEntry } from '@fieldstationsh/core';
 
 import type { Command } from './act.ts';
 import { sha256Hex } from './hash.ts';
@@ -34,7 +34,7 @@ export function link(evidence: string, obligation: string): Command {
 /**
  * `judge`: a sufficiency judgment of an obligation at the ledger's current head,
  * naming recorded evidence. Whether it counts toward `human-confirmed-in-scope`
- * is strictly derived by `@fieldstation/core` (requiring `--run-by person`,
+ * is strictly derived by `@fieldstationsh/core` (requiring `--run-by person`,
  * independence from author/prompters, governed sufficiency rule, offered evidence,
  * and `coversWholeCriterion: true`).
  */

@@ -62,7 +62,7 @@ In all three layers, a steered agent **cannot publish to GitHub** and **cannot r
 
 ## GitHub Actions & fork PR safety (`action.yml`)
 
-- **Zero browser binaries in CI:** `packages/core` has zero runtime dependencies and `packages/github` + CI CLI paths never import `@fieldstation/verifier` (enforced by automated DAG tests on compiled `dist/`).
+- **Zero browser binaries in CI:** `packages/core` has zero runtime dependencies and `packages/github` + CI CLI paths never import `@fieldstationsh/verifier` (enforced by automated DAG tests on compiled `dist/`).
 - **Fork-safe checkout:** Both `fst init --with-workflow` and [README.md](../README.md) check out `ref: ${{ github.event.pull_request.base.ref }}` with `persist-credentials: false`, never `pull_request_target` with untrusted head code.
 - **No shell interpolation of inputs:** All `action.yml` and `release.yml` steps pass GitHub expressions through `env:` variables rather than inline `${{ ... }}` inside `run:` scripts.
 - **Same-repo publish guard:** `action.yml` skips publishing on fork PRs (`head.repo.full_name == github.repository`).

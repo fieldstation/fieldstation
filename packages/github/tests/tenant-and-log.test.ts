@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 
-import type { Governance } from '@fieldstation/core';
+import type { Governance } from '@fieldstationsh/core';
 
 import { appendRunToLog, headsNotInLedger, readCollectionLog, readCollectionLogFile, runProblems, userLookup } from '../src/collection-log.ts';
 import type { GitHubResponse } from '../src/github-mapping.ts';

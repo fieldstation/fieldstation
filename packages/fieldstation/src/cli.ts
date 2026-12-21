@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { runCli } from "@fieldstation/cli";
+import { runCli } from "@fieldstationsh/cli";
 
 const res = await runCli(process.argv.slice(2));
 if (res.stdout) process.stdout.write(res.stdout);

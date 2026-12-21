@@ -23,7 +23,7 @@ import {
   validateEvidenceBundle,
   type VerificationEvidenceBundle,
   type VerificationEvidenceBundleBody,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 
 import type { ReplayFrame, ReplayManifest } from "./harness/replay.ts";
 import { Redactor } from "./harness/secrets.ts";
@@ -31,7 +31,7 @@ import { resolveRunNotes, type RunNotesManifest } from "./run-notes.ts";
 
 const MAX_BODY_BYTES = 128 * 1024;
 const SHA256_RE = /^[0-9a-f]{64}$/;
-// Strict parity with `@fieldstation/github` `personalDataPattern` + `containsSecret`
+// Strict parity with `@fieldstationsh/github` `personalDataPattern` + `containsSecret`
 const PERSONAL_DATA_RE = /@[A-Za-z0-9]/;
 const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,

@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, describe, test } from "node:test";
 
-import { guaranteesLine, type VerificationEvidenceBundle } from "@fieldstation/core";
-import { containsPersonalData, containsSecret } from "@fieldstation/github";
+import { guaranteesLine, type VerificationEvidenceBundle } from "@fieldstationsh/core";
+import { containsPersonalData, containsSecret } from "@fieldstationsh/github";
 import {
   MemorySecretStore,
   runMcpStdioProxy,
@@ -14,7 +14,7 @@ import {
   type CdpEventListener,
   type CdpTransport,
   type ContainerProbeExec,
-} from "@fieldstation/verifier";
+} from "@fieldstationsh/verifier";
 
 import { runCli } from "../src/main.ts";
 import type { VerifyRuntime } from "../src/verify-command.ts";

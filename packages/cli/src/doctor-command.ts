@@ -1,6 +1,6 @@
 // Non-destructive environment diagnostics (`fst doctor`).
 //
-// Core / CI checks run without importing `@fieldstation/verifier`.
+// Core / CI checks run without importing `@fieldstationsh/verifier`.
 // Local Verifier checks are lazy-loaded via `./doctor-verifier.ts` ONLY when
 // `--ci` is NOT passed (AGENTS.md DAG).
 //
@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { containsPersonalData, containsSecret, readFieldstationConfig } from "@fieldstation/github";
+import { containsPersonalData, containsSecret, readFieldstationConfig } from "@fieldstationsh/github";
 
 import type { CliResult, CliRuntime } from "./commands.ts";
 

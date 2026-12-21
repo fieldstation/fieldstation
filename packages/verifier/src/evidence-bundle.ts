@@ -1,6 +1,6 @@
-// Re-exports the pure `fieldstation-evidence/1` contract from `@fieldstation/core`
-// so `@fieldstation/verifier` and `@fieldstation/github` share one canonical source
-// of truth without `@fieldstation/github` ever importing `@fieldstation/verifier`.
+// Re-exports the pure `fieldstation-evidence/1` contract from `@fieldstationsh/core`
+// so `@fieldstationsh/verifier` and `@fieldstationsh/github` share one canonical source
+// of truth without `@fieldstationsh/github` ever importing `@fieldstationsh/verifier`.
 
 export {
   BUILD_STATES,
@@ -23,4 +23,4 @@ export {
   type RiskTier,
   type VerificationEvidenceBundle,
   type VerificationEvidenceBundleBody,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";

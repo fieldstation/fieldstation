@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { buildLedger, type CollectedInput } from "@fieldstation/core";
+import { buildLedger, type CollectedInput } from "@fieldstationsh/core";
 
 import {
   assertPublishGate,

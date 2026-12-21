@@ -9,7 +9,7 @@ import {
   EVIDENCE_BUNDLE_SCHEMA,
   validateEvidenceBundle,
   type VerificationEvidenceBundle,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 import {
   apiRoot,
   sha256Hex,
@@ -17,7 +17,7 @@ import {
   type Fetch,
   type GitHubResponse,
   type PublishFetch,
-} from "@fieldstation/github";
+} from "@fieldstationsh/github";
 import {
   MemorySecretStore,
   SHOWN_IN_FRAME_EXPR,
@@ -25,7 +25,7 @@ import {
   saveAccessToKeyring,
   type CdpEventListener,
   type CdpTransport,
-} from "@fieldstation/verifier";
+} from "@fieldstationsh/verifier";
 
 import { runCli } from "../src/main.ts";
 import { AGENT_VERIFY_SCHEMA, type VerifyRuntime } from "../src/verify-command.ts";
@@ -524,10 +524,10 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     assert.equal(existsSync(join(tenantDir, "runs", "verify-bridge-fail", "bundle.json")), true);
   });
 
-  test("AGENTS.md DAG: only lazy-loaded local CLI commands import @fieldstation/verifier", () => {
+  test("AGENTS.md DAG: only lazy-loaded local CLI commands import @fieldstationsh/verifier", () => {
     const cliSrcDir = new URL("../src/", import.meta.url);
     const cliFiles = readdirSync(cliSrcDir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts"));
-    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
+    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstationsh\/verifier|[^"']*packages\/verifier)/;
     const importers = cliFiles.filter((f) => importVerifier.test(readFileSync(new URL(f, cliSrcDir), "utf8"))).sort();
     assert.deepEqual(importers, [
       "creds-command.ts",

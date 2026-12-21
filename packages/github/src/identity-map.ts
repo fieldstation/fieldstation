@@ -10,7 +10,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
-import type { CollectedInput } from '@fieldstation/core';
+import type { CollectedInput } from '@fieldstationsh/core';
 
 import type { ActorFor, Identity } from './github-mapping.ts';
 import { actorFields } from './new-steps.ts';

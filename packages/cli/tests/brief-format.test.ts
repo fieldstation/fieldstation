@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { buildLedger, type CollectedInput } from "@fieldstation/core";
-import { noGovernedInputs, sha256Hex } from "@fieldstation/github";
+import { buildLedger, type CollectedInput } from "@fieldstationsh/core";
+import { noGovernedInputs, sha256Hex } from "@fieldstationsh/github";
 
 import { buildAgentBrief, formatLedgerOutput } from "../src/brief-format.ts";
 

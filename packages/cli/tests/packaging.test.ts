@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { apiRoot, parseFieldstationConfig, readFieldstationConfig, type Fetch, type GitHubResponse } from "@fieldstation/github";
+import { apiRoot, parseFieldstationConfig, readFieldstationConfig, type Fetch, type GitHubResponse } from "@fieldstationsh/github";
 
 import { runCli } from "../src/main.ts";
 
@@ -16,10 +16,10 @@ const cliEntry = new URL("../src/main.ts", import.meta.url);
 const cliDistEntry = new URL("../dist/main.js", import.meta.url);
 
 const PUBLISHABLE_PACKAGES = [
-  { dir: "core", name: "@fieldstation/core", expectedMain: "./dist/index.js", expectedTypes: "./dist/index.d.ts" },
-  { dir: "github", name: "@fieldstation/github", expectedMain: "./dist/index.js", expectedTypes: "./dist/index.d.ts" },
-  { dir: "verifier", name: "@fieldstation/verifier", expectedMain: "./dist/index.js", expectedTypes: "./dist/index.d.ts" },
-  { dir: "cli", name: "@fieldstation/cli", expectedMain: "./dist/main.js", expectedTypes: "./dist/main.d.ts" },
+  { dir: "core", name: "@fieldstationsh/core", expectedMain: "./dist/index.js", expectedTypes: "./dist/index.d.ts" },
+  { dir: "github", name: "@fieldstationsh/github", expectedMain: "./dist/index.js", expectedTypes: "./dist/index.d.ts" },
+  { dir: "verifier", name: "@fieldstationsh/verifier", expectedMain: "./dist/index.js", expectedTypes: "./dist/index.d.ts" },
+  { dir: "cli", name: "@fieldstationsh/cli", expectedMain: "./dist/main.js", expectedTypes: "./dist/main.d.ts" },
   { dir: "fieldstation", name: "fieldstation", expectedMain: "./dist/index.js", expectedTypes: "./dist/index.d.ts" },
 ] as const;
 
@@ -121,7 +121,7 @@ async function seedMinimalTenant(tenantDir: string): Promise<void> {
 }
 
 describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub workflows", () => {
-  test("source (--conditions=@fieldstation/source) and compiled dist/main.js --help list all commands", () => {
+  test("source (--conditions=@fieldstationsh/source) and compiled dist/main.js --help list all commands", () => {
     const expectedCommands = [
       "fst init",
       "fst doctor",
@@ -141,7 +141,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
 
     const srcRes = spawnSync(
       process.execPath,
-      ["--conditions=@fieldstation/source", fileURLToPath(cliEntry), "--help"],
+      ["--conditions=@fieldstationsh/source", fileURLToPath(cliEntry), "--help"],
       { encoding: "utf8" },
     );
     assert.equal(srcRes.status, 0, srcRes.stderr);
@@ -190,10 +190,10 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       assert.equal(existsSync(new URL(spec.expectedTypes, pkgDir)), true, `${spec.name} dist .d.ts must exist`);
       versions.add(pkg.version);
 
-      if (spec.name === "@fieldstation/core") {
-        assert.deepEqual(Object.keys(pkg.dependencies ?? {}), [], "@fieldstation/core must retain zero runtime dependencies");
+      if (spec.name === "@fieldstationsh/core") {
+        assert.deepEqual(Object.keys(pkg.dependencies ?? {}), [], "@fieldstationsh/core must retain zero runtime dependencies");
       }
-      if (spec.name === "@fieldstation/cli") {
+      if (spec.name === "@fieldstationsh/cli") {
         assert.deepEqual(pkg.bin, { fst: "./dist/main.js" });
       }
       if (spec.name === "fieldstation") {
@@ -203,11 +203,11 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.equal(versions.size, 1, "all publishable workspace packages must share one version");
   });
 
-  test("compiled dist/ DAG boundary: CI code paths never statically import @fieldstation/verifier", () => {
+  test("compiled dist/ DAG boundary: CI code paths never statically import @fieldstationsh/verifier", () => {
     const cliDistDir = new URL("../dist/", import.meta.url);
     assert.equal(existsSync(cliDistDir), true, "packages/cli/dist/ must exist");
     const distJsFiles = readdirSync(cliDistDir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".js"));
-    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
+    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstationsh\/verifier|[^"']*packages\/verifier)/;
 
     const importers = distJsFiles
       .filter((f) => importVerifier.test(readFileSync(new URL(f, cliDistDir), "utf8")))
@@ -222,7 +222,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
 
     for (const ciFile of ["main.js", "commands.js", "brief-format.js", "output.js", "init-command.js", "doctor-command.js"]) {
       const content = readFileSync(new URL(ciFile, cliDistDir), "utf8");
-      assert.equal(importVerifier.test(content), false, `compiled ${ciFile} must never import @fieldstation/verifier`);
+      assert.equal(importVerifier.test(content), false, `compiled ${ciFile} must never import @fieldstationsh/verifier`);
     }
 
     // Also confirm compiled packages/github/dist never imports verifier
@@ -230,7 +230,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     const githubDistFiles = readdirSync(githubDistDir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".js"));
     for (const f of githubDistFiles) {
       const content = readFileSync(new URL(f, githubDistDir), "utf8");
-      assert.equal(importVerifier.test(content), false, `compiled github/${f} must never import @fieldstation/verifier`);
+      assert.equal(importVerifier.test(content), false, `compiled github/${f} must never import @fieldstationsh/verifier`);
     }
   });
 
@@ -238,7 +238,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     const readme = readFileSync(new URL("README.md", repoRoot), "utf8");
     assert.match(readme, /npm install -g fieldstation/);
     assert.match(readme, /npx fieldstation/);
-    assert.match(readme, /npx @fieldstation\/cli/);
+    assert.match(readme, /npx @fieldstationsh\/cli/);
     assert.match(readme, /fst init/);
     assert.match(readme, /fst doctor/);
 
@@ -261,7 +261,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.equal(existsSync(actionPath), true, "action.yml must exist at repo root");
     const content = readFileSync(actionPath, "utf8");
 
-    assert.equal(/playwright|chromium|@fieldstation\/verifier|fst verify|fst triage/i.test(content), false);
+    assert.equal(/playwright|chromium|@fieldstationsh\/verifier|fst verify|fst triage/i.test(content), false);
     assert.match(content, /version:\s*"12\.14\.0"/);
     assert.match(content, /--prod\s+--frozen-lockfile\s+--ignore-scripts/);
     assert.match(content, /head\.repo\.full_name == github\.repository/);
@@ -375,7 +375,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       assert.match(dockerfileCode, /^USER node$/m);
       assert.equal(/chromium|playwright/i.test(dockerfileCode), false, "agent container must not bundle Chromium");
 
-      // 2. Install ONLY the unscoped `fieldstation` wrapper directly (transitively pulling @fieldstation/* via overrides)
+      // 2. Install ONLY the unscoped `fieldstation` wrapper directly (transitively pulling @fieldstationsh/* via overrides)
       const tgzSpec = (name: string) => `file:${tarballs.get(name)!}`;
       writeFileSync(
         join(installDir, "package.json"),
@@ -387,10 +387,10 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
               fieldstation: tgzSpec("fieldstation"),
             },
             overrides: {
-              "@fieldstation/core": tgzSpec("@fieldstation/core"),
-              "@fieldstation/github": tgzSpec("@fieldstation/github"),
-              "@fieldstation/verifier": tgzSpec("@fieldstation/verifier"),
-              "@fieldstation/cli": tgzSpec("@fieldstation/cli"),
+              "@fieldstationsh/core": tgzSpec("@fieldstationsh/core"),
+              "@fieldstationsh/github": tgzSpec("@fieldstationsh/github"),
+              "@fieldstationsh/verifier": tgzSpec("@fieldstationsh/verifier"),
+              "@fieldstationsh/cli": tgzSpec("@fieldstationsh/cli"),
             },
           },
           null,
@@ -486,8 +486,8 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       assert.equal(briefJson.pr, "acme/shop#1");
       assert.equal(briefJson.state, "open");
 
-      // 6. Runtime DAG check: `fst doctor --ci` and `fst brief` still succeed even if @fieldstation/verifier is removed from node_modules/
-      rmSync(join(installDir, "node_modules", "@fieldstation", "verifier"), { recursive: true, force: true });
+      // 6. Runtime DAG check: `fst doctor --ci` and `fst brief` still succeed even if @fieldstationsh/verifier is removed from node_modules/
+      rmSync(join(installDir, "node_modules", "@fieldstationsh", "verifier"), { recursive: true, force: true });
       const doctorNoVerifier = spawnSync(join(binDir, "fst"), ["doctor", "--ci", "--json"], {
         cwd: workRepo,
         encoding: "utf8",

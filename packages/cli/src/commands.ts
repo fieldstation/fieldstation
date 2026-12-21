@@ -1,11 +1,11 @@
 // Implementation of `fst collect`, `fst brief`, `fst publish`, and operator commands
 // (`fst link`, `fst judge`, `fst accept-risk`, `fst retract`) wired to
-// `@fieldstation/github` and `@fieldstation/core`. Never imports browser/verifier packages.
+// `@fieldstationsh/github` and `@fieldstationsh/core`. Never imports browser/verifier packages.
 
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-import { gradeEvidenceBundle, runByValues, type BriefNames, type ChangeId, type Governance, type RunBy } from "@fieldstation/core";
+import { gradeEvidenceBundle, runByValues, type BriefNames, type ChangeId, type Governance, type RunBy } from "@fieldstationsh/core";
 import {
   acceptRisk,
   act,
@@ -52,7 +52,7 @@ import {
   type PublishFetch,
   type PublishGate,
   type RunEntry,
-} from "@fieldstation/github";
+} from "@fieldstationsh/github";
 
 import { AGENT_BRIEF_SCHEMA, formatLedgerOutput } from "./brief-format.ts";
 import type { OutputTier } from "./output.ts";

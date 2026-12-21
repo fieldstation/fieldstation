@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, describe, test } from "node:test";
 
-import { computeGuarantees, guaranteesLine } from "@fieldstation/core";
+import { computeGuarantees, guaranteesLine } from "@fieldstationsh/core";
 
 import {
   ClaudeCodeAdapter,

@@ -18,7 +18,7 @@ import {
   type Ledger,
   type LedgerError,
   type TypedEntry,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 
 import {
   publishMarkdownPrArtifact,

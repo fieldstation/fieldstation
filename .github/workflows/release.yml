@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-tarballs
-          for pkg in @fieldstation/core @fieldstation/github @fieldstation/verifier @fieldstation/cli fieldstation; do
+          for pkg in @fieldstationsh/core @fieldstationsh/github @fieldstationsh/verifier @fieldstationsh/cli fieldstation; do
             pnpm --filter "${pkg}" pack --pack-destination release-tarballs
           done
           ls -la release-tarballs
@@ -106,10 +106,10 @@ jobs:
 
           # Ordered by package dependency DAG so every consumer resolves published deps cleanly.
           PACKAGES=(
-            "@fieldstation/core:fieldstation-core-${EXPECTED_VERSION}.tgz"
-            "@fieldstation/github:fieldstation-github-${EXPECTED_VERSION}.tgz"
-            "@fieldstation/verifier:fieldstation-verifier-${EXPECTED_VERSION}.tgz"
-            "@fieldstation/cli:fieldstation-cli-${EXPECTED_VERSION}.tgz"
+            "@fieldstationsh/core:fieldstationsh-core-${EXPECTED_VERSION}.tgz"
+            "@fieldstationsh/github:fieldstationsh-github-${EXPECTED_VERSION}.tgz"
+            "@fieldstationsh/verifier:fieldstationsh-verifier-${EXPECTED_VERSION}.tgz"
+            "@fieldstationsh/cli:fieldstationsh-cli-${EXPECTED_VERSION}.tgz"
             "fieldstation:fieldstation-${EXPECTED_VERSION}.tgz"
           )
 

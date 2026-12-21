@@ -26,7 +26,7 @@ import {
   type RiskTier,
   type VerificationEvidenceBundle,
   type VerificationEvidenceBundleBody,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 
 import type { BrowserDriver } from "./harness/browser-harness.ts";
 import { buildRunNotes, sanitizeNoteText, type RunNotesManifest } from "./run-notes.ts";

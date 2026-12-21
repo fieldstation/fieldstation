@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { after, describe, test } from "node:test";
 
-import { validateEvidenceBundle } from "@fieldstation/core";
+import { validateEvidenceBundle } from "@fieldstationsh/core";
 
 import {
   CLAUDE_CODE_ADAPTER_ID,

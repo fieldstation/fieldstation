@@ -175,13 +175,13 @@ importers:
 
   packages/cli:
     dependencies:
-      '@fieldstation/core':
+      '@fieldstationsh/core':
         specifier: workspace:*
         version: link:../core
-      '@fieldstation/github':
+      '@fieldstationsh/github':
         specifier: workspace:*
         version: link:../github
-      '@fieldstation/verifier':
+      '@fieldstationsh/verifier':
         specifier: workspace:*
         version: link:../verifier
 
@@ -189,19 +189,19 @@ importers:
 
   packages/fieldstation:
     dependencies:
-      '@fieldstation/cli':
+      '@fieldstationsh/cli':
         specifier: workspace:*
         version: link:../cli
 
   packages/github:
     dependencies:
-      '@fieldstation/core':
+      '@fieldstationsh/core':
         specifier: workspace:*
         version: link:../core
 
   packages/verifier:
     dependencies:
-      '@fieldstation/core':
+      '@fieldstationsh/core':
         specifier: workspace:*
         version: link:../core
 

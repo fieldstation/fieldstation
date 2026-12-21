@@ -25,7 +25,7 @@ npx fieldstation init --yes --with-workflow --gitignore
 npx fieldstation doctor
 
 # Scoped CLI package also works directly
-npx @fieldstation/cli --help
+npx @fieldstationsh/cli --help
 ```
 
 Developing from a source checkout (requires **pnpm 12+**, `packageManager: pnpm@12.14.0`):

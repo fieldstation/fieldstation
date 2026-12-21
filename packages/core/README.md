@@ -1,4 +1,4 @@
-# `@fieldstation/core`
+# `@fieldstationsh/core`
 
 Zero-dependency, pure ES2024 revision-bound PR verification ledger and 6-dimension grading engine for [Fieldstation](https://github.com/fieldstation/fieldstation).
 

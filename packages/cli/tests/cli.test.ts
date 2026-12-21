@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { apiRoot, type Fetch, type GitHubResponse } from "@fieldstation/github";
+import { apiRoot, type Fetch, type GitHubResponse } from "@fieldstationsh/github";
 
 import { runCli, type AgentBrief } from "../src/main.ts";
 import { parseOutputTier, sanitizeGitHubMentions } from "../src/output.ts";
@@ -419,10 +419,10 @@ describe("fst collect + fst brief end-to-end (C1 -> C2 staleness + squash merge)
     assert.match(parsed.note, /^No report\./);
   });
 
-  test("CI/brief CLI modules never import @fieldstation/verifier (AGENTS.md DAG)", () => {
+  test("CI/brief CLI modules never import @fieldstationsh/verifier (AGENTS.md DAG)", () => {
     const srcDir = new URL("../src/", import.meta.url);
     const files = ["main.ts", "commands.ts", "brief-format.ts", "output.ts", "init-command.ts", "doctor-command.ts"];
-    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
+    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstationsh\/verifier|[^"']*packages\/verifier)/;
     const offenders = files.filter((f) => importVerifier.test(readFileSync(new URL(f, srcDir), "utf8")));
     assert.deepEqual(offenders, []);
   });

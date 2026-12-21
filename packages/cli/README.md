@@ -1,11 +1,11 @@
-# `@fieldstation/cli`
+# `@fieldstationsh/cli`
 
 Unified Fieldstation (`fst`) CLI combining headless PR verification briefs with local credential-blind browser verification.
 
 ## Usage
 
 ```bash
-npx @fieldstation/cli --help
+npx @fieldstationsh/cli --help
 # or install the unscoped wrapper:
 npm install -g fieldstation
 fst init --yes

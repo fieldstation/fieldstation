@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 
-import type { ChangeId, Governance } from '@fieldstation/core';
+import type { ChangeId, Governance } from '@fieldstationsh/core';
 
 import type { CollectDeps } from '../src/collect.ts';
 import type { GitHubResponse } from '../src/github-mapping.ts';

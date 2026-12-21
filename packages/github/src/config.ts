@@ -1,7 +1,7 @@
 // Unified repository configuration (`.fieldstation.json`): combines path-based
 // risk/governance policies, sufficiency/trust/CI-config rules, optional governed
 // claims, and optional local verification profiles into a single repo-committed
-// file, compiling cleanly to `@fieldstation/core`'s `Governance`.
+// file, compiling cleanly to `@fieldstationsh/core`'s `Governance`.
 //
 // Invariants:
 // - Never stores secrets (tokens, API keys, URL credentials, auth headers).
@@ -10,7 +10,7 @@
 
 import { readFileSync } from 'node:fs';
 
-import { validateCollectedInput, type Governance, type Policy } from '@fieldstation/core';
+import { validateCollectedInput, type Governance, type Policy } from '@fieldstationsh/core';
 
 import { noGovernedInputs } from './governed-file.ts';
 
@@ -300,7 +300,7 @@ export function parseFieldstationConfig(raw: unknown): FieldstationConfig {
     ...(profiles !== undefined ? { profiles } : {}),
   };
 
-  // Validate compiled Governance against `@fieldstation/core`'s validator (globs, IDs, rules, claims).
+  // Validate compiled Governance against `@fieldstationsh/core`'s validator (globs, IDs, rules, claims).
   if (version !== '') {
     const compiled = compileConfigToGovernance(candidate);
     const checked = validateCollectedInput({
@@ -331,7 +331,7 @@ export function readFieldstationConfig(path: string): FieldstationConfig {
 }
 
 /**
- * Compiles a validated `.fieldstation.json` config into `@fieldstation/core`'s
+ * Compiles a validated `.fieldstation.json` config into `@fieldstationsh/core`'s
  * `Governance` structure. Optional `rosterOverlay` comes from an external file,
  * never from the repo config itself.
  */

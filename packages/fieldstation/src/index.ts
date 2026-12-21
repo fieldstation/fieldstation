@@ -1,1 +1,1 @@
-export * from "@fieldstation/cli";
+export * from "@fieldstationsh/cli";

@@ -14,7 +14,7 @@ import {
   type Ledger,
   type LedgerError,
   type TypedEntry,
-} from '@fieldstation/core';
+} from '@fieldstationsh/core';
 
 import type { RunRecord } from './collection-log.ts';
 import { readIdentityMap, type IdentityMap } from './identity-map.ts';

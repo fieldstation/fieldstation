@@ -8,7 +8,7 @@ import {
   EVIDENCE_BUNDLE_SCHEMA,
   sealEvidenceBundle,
   type VerificationEvidenceBundleBody,
-} from '@fieldstation/core';
+} from '@fieldstationsh/core';
 
 import {
   assertBundleMatchesChange,
@@ -426,10 +426,10 @@ describe('evidence-bundle reading, local run handoff, and collect ingestion', ()
     assert.ok(conflictRes.problems.some((p) => /conflicting evidence bundles share run ID/i.test(p)));
   });
 
-  test('packages/github never imports @fieldstation/verifier (AGENTS.md DAG)', () => {
+  test('packages/github never imports @fieldstationsh/verifier (AGENTS.md DAG)', () => {
     const srcDir = new URL('../src/', import.meta.url);
     const files = readdirSync(srcDir, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.ts'));
-    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstation\/verifier|[^"']*packages\/verifier)/;
+    const importVerifier = /(?:from|import\s*\()\s*["'](?:@fieldstationsh\/verifier|[^"']*packages\/verifier)/;
     const offenders = files.filter((f) => importVerifier.test(readFileSync(new URL(f, srcDir), 'utf8')));
     assert.deepEqual(offenders, []);
   });

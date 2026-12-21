@@ -9,7 +9,7 @@
 
 import { existsSync } from 'node:fs';
 
-import { appendToLedger, buildLedger, evidenceBundleToCollectedItem, type ChangeId, type CollectedInput, type CollectionStep, type EvidenceItem, type Governance, type LedgerEntry, type ReadResult } from '@fieldstation/core';
+import { appendToLedger, buildLedger, evidenceBundleToCollectedItem, type ChangeId, type CollectedInput, type CollectionStep, type EvidenceItem, type Governance, type LedgerEntry, type ReadResult } from '@fieldstationsh/core';
 
 import { actorDiffersUnrecorded, appendRunToLog, readCollectionLogFile, type LedgerOutcome, type RunRecord, type Source, type Unrecorded } from './collection-log.ts';
 import { assertBundleMatchesChange, readEvidenceBundleFile } from './evidence-bundle.ts';
@@ -29,7 +29,7 @@ export const recordedBy = 'fieldstation-github/0.0.0 collect';
 /** The run's clock, random source, and network. Tests stand in for all three. */
 export type CollectDeps = { readonly now: () => string; readonly random: () => string; readonly fetchFn?: Fetch };
 
-/** UTC to the second, the one time format `@fieldstation/core` reads. */
+/** UTC to the second, the one time format `@fieldstationsh/core` reads. */
 export const utcNow = (): string => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 
 export type CollectResult = {

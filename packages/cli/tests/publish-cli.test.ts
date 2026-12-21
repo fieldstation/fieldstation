@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { EVIDENCE_BUNDLE_SCHEMA, sealEvidenceBundle } from "@fieldstation/core";
+import { EVIDENCE_BUNDLE_SCHEMA, sealEvidenceBundle } from "@fieldstationsh/core";
 import {
   apiRoot,
   sha256Hex,
@@ -13,7 +13,7 @@ import {
   type GitHubResponse,
   type PublishBriefResult,
   type PublishFetch,
-} from "@fieldstation/github";
+} from "@fieldstationsh/github";
 
 import { runCli } from "../src/main.ts";
 

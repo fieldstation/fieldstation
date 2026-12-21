@@ -4,7 +4,7 @@ Fieldstation (`fst`) is built around strict credential-isolation, honest-provena
 
 ## Supported Versions
 
-Security fixes are released on the latest `0.x` minor version of the `fieldstation` and `@fieldstation/*` packages.
+Security fixes are released on the latest `0.x` minor version of the `fieldstation` and `@fieldstationsh/*` packages.
 
 ## Reporting a Vulnerability
 

@@ -8,7 +8,7 @@
 // - If the observed build value changes mid-run, `build_state` permanently flips
 //   to `"changed"` so stale/mixed-deploy runs are surfaced honestly.
 
-import type { BuildState } from "@fieldstation/core";
+import type { BuildState } from "@fieldstationsh/core";
 import { normalizeOrigin } from "./access.ts";
 
 const FULL_SHA = /^[0-9a-f]{40}$/;

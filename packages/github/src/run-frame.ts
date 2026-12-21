@@ -5,7 +5,7 @@
 
 import { existsSync } from 'node:fs';
 
-import { canonicalize, type ChangeId, type Governance, type LedgerEntry, type ReadResult, type TypedEntry } from '@fieldstation/core';
+import { canonicalize, type ChangeId, type Governance, type LedgerEntry, type ReadResult, type TypedEntry } from '@fieldstationsh/core';
 
 import { deletionOf, headsNotInLedger, logEntryId, userLookup, type LogEntry } from './collection-log.ts';
 import { RateLimited } from './github-request.ts';

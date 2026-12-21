@@ -17,7 +17,7 @@ import {
   type RetestOutcome,
   type VerificationEvidenceBundle,
   type VerificationEvidenceBundleBody,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 
 import {
   CredentialBlindHarness,

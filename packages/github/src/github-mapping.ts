@@ -34,7 +34,7 @@ import {
   type SourceTime,
   type StatusState,
   type Unreached,
-} from '@fieldstation/core';
+} from '@fieldstationsh/core';
 
 import type { Source, SourceResult, Unrecorded } from './collection-log.ts';
 import { sha256Hex } from './hash.ts';
@@ -298,7 +298,7 @@ export function accountItem(id: string, type: string, login: string): ActorItem 
 /**
  * The run's findings from a complete set of responses.
  * When `claimPlaces` includes `'pr-body'` and the PR was read, returns the PR
- * body as a `PlaceRead` for `@fieldstation/core` to parse without storing raw
+ * body as a `PlaceRead` for `@fieldstationsh/core` to parse without storing raw
  * text in the ledger. Throws if a request is still needed or a response has an
  * unexpected shape.
  */

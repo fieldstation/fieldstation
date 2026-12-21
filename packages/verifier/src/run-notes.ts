@@ -14,7 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 
-import type { VerificationEvidenceBundle } from "@fieldstation/core";
+import type { VerificationEvidenceBundle } from "@fieldstationsh/core";
 
 import { REDACTED, Redactor } from "./harness/secrets.ts";
 
@@ -25,7 +25,7 @@ const SAFE_ID_SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_TITLE_CHARS = 300;
 const MAX_BODY_CHARS = 2_000;
 
-// Parity with `@fieldstation/github` personalDataPattern + secret patterns.
+// Parity with `@fieldstationsh/github` personalDataPattern + secret patterns.
 const PERSONAL_DATA_RE = /@[A-Za-z0-9]/;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g;
 const MENTION_RE = /@[A-Za-z0-9][A-Za-z0-9._-]*/g;

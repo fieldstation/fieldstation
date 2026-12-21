@@ -1,7 +1,7 @@
 // Deterministic, redacted replay frame recorder for M3 ephemeral localhost
 // triage UI and 0-token deterministic retest.
 
-import type { BuildState } from "@fieldstation/core";
+import type { BuildState } from "@fieldstationsh/core";
 import type { Redactor } from "./secrets.ts";
 
 export const REPLAY_MANIFEST_SCHEMA = "fieldstation-replay/1" as const;

@@ -9,7 +9,7 @@ import {
   sealEvidenceBundle,
   validateEvidenceBundle,
   type VerificationEvidenceBundle,
-} from "@fieldstation/core";
+} from "@fieldstationsh/core";
 import {
   apiRoot,
   openTenant,
@@ -18,8 +18,8 @@ import {
   type Fetch,
   type GitHubResponse,
   type PublishFetch,
-} from "@fieldstation/github";
-import { REPLAY_MANIFEST_SCHEMA, buildRunNotes } from "@fieldstation/verifier";
+} from "@fieldstationsh/github";
+import { REPLAY_MANIFEST_SCHEMA, buildRunNotes } from "@fieldstationsh/verifier";
 
 import { runCli } from "../src/main.ts";
 import { AGENT_TRIAGE_SCHEMA, type TriageRuntime } from "../src/triage-command.ts";

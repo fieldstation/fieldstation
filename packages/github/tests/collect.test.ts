@@ -10,7 +10,7 @@ import {
   renderHandoffBrief,
   type Governance,
   type TypedEntry,
-} from '@fieldstation/core';
+} from '@fieldstationsh/core';
 
 import { collect } from '../src/collect.ts';
 import { readCollectionLogFile, userLookup, type RunEntry } from '../src/collection-log.ts';

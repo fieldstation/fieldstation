@@ -6,7 +6,7 @@
 
 import { readFileSync } from 'node:fs';
 
-import { validateCollectedInput, type Governance } from '@fieldstation/core';
+import { validateCollectedInput, type Governance } from '@fieldstationsh/core';
 
 import { userLookup, type Source } from './collection-log.ts';
 import { containsPersonalData, containsSecret } from './config.ts';

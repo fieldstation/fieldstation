@@ -4,7 +4,7 @@
 
 import { execFileSync } from 'node:child_process';
 
-import type { ChangeId } from '@fieldstation/core';
+import type { ChangeId } from '@fieldstationsh/core';
 
 export type GhTokenReader = () => string;
 

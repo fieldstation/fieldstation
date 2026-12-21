@@ -55,11 +55,11 @@ flowchart LR
 
 | Package | Runtime & Purity | Responsibility |
 | --- | --- | --- |
-| **`packages/core`** (`@fieldstation/core`) | Pure ES2024 TS, **zero runtime deps**, injected clock & SHA-256 | Append-only hash-chained ledger, unified policy/risk rules, 6-dimension grading, `summaryLabel`, `fieldstation-evidence/1` ingestion, `HandoffBrief` computation |
-| **`packages/github`** (`@fieldstation/github`) | Node 24 TS (no browser) | GitHub REST/GraphQL collection, `patch-id` squash/rebase merge verification, commit status posting, additive Markdown + `--attach` PR Artifacts publishing |
-| **`packages/verifier`** (`@fieldstation/verifier`) | Node 24 TS *(lazy-loaded locally only, never in CI)* | Credential-blind Chromium `Fetch` header/auth injection, CDP-free cookie isolation, session redaction, screenshot withholding, build meta-tag check, OS Keychain/`libsecret`, host-fenced Claude Code / Codex / Gemini CLI adapters + optional Docker/Podman `--container` confinement, 0-token deterministic retest, ephemeral `localhost` triage UI, `fieldstation-evidence/1` schema |
-| **`packages/cli`** (`@fieldstation/cli`, bin `fst`) | Node 24 TS | Single unified CLI + single repo config. Two modes: headless **CI Ledger Mode** (100% of PRs) and interactive **Local Verify/Triage Mode** (CLI + ephemeral on-demand `localhost` screenshot triage page) |
-| **`packages/fieldstation`** (`fieldstation`, bins `fieldstation` & `fst`) | Node 24 TS | Unscoped npm/npx wrapper package forwarding directly to `@fieldstation/cli` |
+| **`packages/core`** (`@fieldstationsh/core`) | Pure ES2024 TS, **zero runtime deps**, injected clock & SHA-256 | Append-only hash-chained ledger, unified policy/risk rules, 6-dimension grading, `summaryLabel`, `fieldstation-evidence/1` ingestion, `HandoffBrief` computation |
+| **`packages/github`** (`@fieldstationsh/github`) | Node 24 TS (no browser) | GitHub REST/GraphQL collection, `patch-id` squash/rebase merge verification, commit status posting, additive Markdown + `--attach` PR Artifacts publishing |
+| **`packages/verifier`** (`@fieldstationsh/verifier`) | Node 24 TS *(lazy-loaded locally only, never in CI)* | Credential-blind Chromium `Fetch` header/auth injection, CDP-free cookie isolation, session redaction, screenshot withholding, build meta-tag check, OS Keychain/`libsecret`, host-fenced Claude Code / Codex / Gemini CLI adapters + optional Docker/Podman `--container` confinement, 0-token deterministic retest, ephemeral `localhost` triage UI, `fieldstation-evidence/1` schema |
+| **`packages/cli`** (`@fieldstationsh/cli`, bin `fst`) | Node 24 TS | Single unified CLI + single repo config. Two modes: headless **CI Ledger Mode** (100% of PRs) and interactive **Local Verify/Triage Mode** (CLI + ephemeral on-demand `localhost` screenshot triage page) |
+| **`packages/fieldstation`** (`fieldstation`, bins `fieldstation` & `fst`) | Node 24 TS | Unscoped npm/npx wrapper package forwarding directly to `@fieldstationsh/cli` |
 
 ### Tech Stack
 - **Runtime:** Node 24+ with native ESM TypeScript stripping (`erasableSyntaxOnly: true`).
@@ -70,7 +70,7 @@ flowchart LR
 
 ## 3. Internal Evidence Contract: `fieldstation-evidence/1`
 
-The Witness (`packages/verifier`) and Referee (`packages/core`) communicate strictly through a deterministic, zero-secret, allowlisted JSON document (`packages/verifier/src/evidence-bundle.ts`), mapped onto `@fieldstation/core`'s 6 evidence dimensions:
+The Witness (`packages/verifier`) and Referee (`packages/core`) communicate strictly through a deterministic, zero-secret, allowlisted JSON document (`packages/verifier/src/evidence-bundle.ts`), mapped onto `@fieldstationsh/core`'s 6 evidence dimensions:
 
 | Dimension | Mapping Rule | Invariant Protected |
 | --- | --- | --- |
@@ -108,5 +108,7 @@ The Witness (`packages/verifier`) and Referee (`packages/core`) communicate stri
 
 `fieldstation/fieldstation` is maintained with public-ready OSS hygiene from commit 1 (zero secrets, zero personal machine paths, zero private customer data):
 
-- **Open Source (`fieldstation/fieldstation`):** The full local-first CLI (`fst`), zero-dependency `@fieldstation/core` ledger engine, `@fieldstation/github` collector and PR Artifacts publisher, `@fieldstation/verifier` credential-blind browser harness, ephemeral `localhost` triage UI, and single-repo GitHub Action. Free for individuals and single-repo teams.
-- **Commercial Control Plane (separate repository when team pull warrants it):** Org-wide multi-repo release dashboard, hosted GitHub App emitting platform-authenticated `established` check runs, Sigstore/OIDC-anchored tamper-proof ledger storage, centralized org policies, SSO, and one-click SOC 2 CC8.1 audit-pack exports.
+- **Open Source (`fieldstation/fieldstation`):** The full local-first CLI (`fst`), zero-dependency `@fieldstationsh/core` ledger engine, `@fieldstationsh/github` collector and PR Artifacts publisher, `@fieldstationsh/verifier` credential-blind browser harness, ephemeral `localhost` triage UI, and single-repo GitHub Action. Free for individuals and single-repo teams.
+- **Commercial Control Plane (separate repository when team pull warrants it):** Starts with a hosted GitHub App emitting platform-authenticated `established` check runs, alongside an org-wide multi-repo release dashboard, Sigstore/OIDC-anchored tamper-proof ledger storage, centralized org policies, SSO, and one-click SOC 2 CC8.1 audit-pack exports.
+  - **Verifier stays local / customer-side:** Browsers, staging credentials, VPNs, and AI agents never move to a Fieldstation cloud; the control plane only receives GitHub metadata and zero-secret, zero-PII `fieldstation-evidence/1` records.
+  - **Deployment model (hosted-first, optional self-hosted / on-prem later):** Start hosted SaaS for fast team adoption, with an optional self-hosted / VPC deployment path later for GitHub Enterprise Server (GHES) or strict data-residency enterprises (operated by the customer's platform/security team with its own GitHub App and immutable storage so `established` provenance remains outside the PR author's control).

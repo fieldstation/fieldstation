@@ -1,5 +1,5 @@
 // Reading, validating, and handing off `fieldstation-evidence/1` bundles using
-// only `@fieldstation/core` and Node built-ins (zero browser harness coupling).
+// only `@fieldstationsh/core` and Node built-ins (zero browser harness coupling).
 //
 // Invariants:
 // - Rejects tampered digests, invalid schemas, secrets, and @-mentions/emails.
@@ -19,7 +19,7 @@ import {
   validateEvidenceBundle,
   type ChangeId,
   type VerificationEvidenceBundle,
-} from '@fieldstation/core';
+} from '@fieldstationsh/core';
 
 import { containsPersonalData, containsSecret } from './config.ts';
 import { sha256Hex } from './hash.ts';

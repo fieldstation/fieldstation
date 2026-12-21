@@ -5,7 +5,7 @@
 // Gemini CLI, OpenCode, etc. requires only implementing `AgentExecutorAdapter`
 // and registering it in `ExecutorRegistry`.
 
-import type { ConfinementKind, ExecutorKind } from "@fieldstation/core";
+import type { ConfinementKind, ExecutorKind } from "@fieldstationsh/core";
 
 export interface AgentExecutionSpec {
   readonly runId: string;

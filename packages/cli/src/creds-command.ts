@@ -9,7 +9,7 @@
 import { resolve } from "node:path";
 import type { Readable } from "node:stream";
 
-import { containsSecret } from "@fieldstation/github";
+import { containsSecret } from "@fieldstationsh/github";
 import {
   countHiddenCredentials,
   createSecretStore,
@@ -21,7 +21,7 @@ import {
   validateKeyringAccessSettings,
   type KeyringAccessSettings,
   type SecretStore,
-} from "@fieldstation/verifier";
+} from "@fieldstationsh/verifier";
 
 import type { CliResult, CliRuntime } from "./commands.ts";
 

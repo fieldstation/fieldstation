@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import type { ChangeId } from '@fieldstation/core';
+import type { ChangeId } from '@fieldstationsh/core';
 
 const tenantId = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** A path segment that stays inside its directory: GitHub's owner and repository names fit. */

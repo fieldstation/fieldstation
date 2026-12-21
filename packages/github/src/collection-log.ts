@@ -8,7 +8,7 @@
 
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 
-import { canonicalize, runByValues, utcSeconds, type ChangeId, type LedgerEntry, type RunBy } from '@fieldstation/core';
+import { canonicalize, runByValues, utcSeconds, type ChangeId, type LedgerEntry, type RunBy } from '@fieldstationsh/core';
 
 import { sha256Hex } from './hash.ts';
 import type { ActorDiffers } from './new-steps.ts';

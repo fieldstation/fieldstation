@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { containsPersonalData, containsSecret, readFieldstationConfig } from "@fieldstation/github";
+import { containsPersonalData, containsSecret, readFieldstationConfig } from "@fieldstationsh/github";
 
 import {
   AGENT_DOCTOR_SCHEMA,
@@ -286,7 +286,7 @@ describe("fst init", () => {
     assert.match(content, /ref:\s*\$\{\{\s*github\.event\.pull_request\.base\.ref\s*\}\}/);
     assert.match(content, /persist-credentials:\s*false/);
     assert.match(content, /uses:\s*fieldstation\/fieldstation@v\d+\.\d+\.\d+/);
-    assert.equal(/playwright|chromium|@fieldstation\/verifier|fst verify|fst triage/i.test(content), false);
+    assert.equal(/playwright|chromium|@fieldstationsh\/verifier|fst verify|fst triage/i.test(content), false);
     assert.equal(content.includes("--run-by person"), false);
     assert.equal(/^\s*run:\s*/m.test(content), false);
 
