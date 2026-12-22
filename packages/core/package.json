@@ -1,6 +1,6 @@
 {
   "name": "@fieldstationsh/core",
-  "version": "0.2.0",
+  "version": "0.2.0-rc.2",
   "description": "Zero-dependency, pure ES2024 revision-bound PR verification ledger and 6-dimension grading engine.",
   "keywords": [
     "fieldstation",
