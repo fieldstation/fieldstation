@@ -75,6 +75,8 @@ fst brief owner/repo#42 --tenant .fieldstation --full
 
 ## 3. Run Local Credential-Blind Verification (Optional)
 
+Local verification follows a strict **separation of execution and authority**: your coding agent drives the browser (`none`, `--restricted` host-fenced `agent-settings`, or `--container` OS isolation) without seeing credentials or GitHub tokens, Fieldstation injects origin-bound credentials from your OS keyring and withholds secret-bearing captures, and an independent human triages captures on `localhost` before anything leaves your machine. See [What Leaves Your Machine](what-leaves-your-machine.md) and [Security](security.md) for the exact boundaries and confinement limits.
+
 Run `fst doctor` (without `--ci`) to confirm Chrome/Chromium, your OS keyring, your agent CLIs, and optional Docker/Podman are ready:
 
 ```bash

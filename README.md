@@ -9,6 +9,14 @@ Fieldstation combines two complementary capabilities behind one CLI (`fst`) and 
 2. **Local Credential-Blind Behavioral Verifier (UI & high-risk PRs — optional, lazy-loaded locally only):**
    Drives a local Chromium instance over zero-dependency raw CDP with per-origin `Fetch` auth/header injection, CDP-free cookie isolation, OS Keychain/`libsecret` credential storage, screenshot secret-withholding, build meta-tag verification, 0-token deterministic retests, and an ephemeral `localhost` human triage page — using your own coding agent (Claude Code `--restricted`, Codex, Gemini CLI, or any MCP-capable agent).
 
+### Separation of Execution and Authority
+
+Fieldstation keeps agent execution, staging credentials, and PR approval in separate lanes (see [What Leaves Your Machine](docs/what-leaves-your-machine.md) and [Security](docs/security.md)):
+
+1. **Your agent drives the browser** — runs locally (`none`, host-fenced `agent-settings` via `--restricted`, or OS-isolated `container` via `--container`), never seeing staging credentials or GitHub tokens.
+2. **Fieldstation holds the credentials** — stores secrets in your OS keyring, injects origin-bound auth/headers over raw CDP, strips cross-origin cookies, and withholds screenshots that expose secrets.
+3. **An independent human holds the gavel** — visually triages captures on `localhost`, binds evidence to an exact 40-char commit SHA, and gates GitHub publishing behind explicit human confirmation.
+
 ---
 
 ## Quick Start
