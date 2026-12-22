@@ -45,7 +45,7 @@ Any untrusted text an agent reads — a PR body, a staging page, or user-submitt
   - *Limit:* Containers share the host kernel and have outbound network access to reach the model provider API. A kernel/container escape or an agent exfiltrating visible page text through its model API prompt is outside container scope. Fieldstation labels these runs `confinement: "container"` (`confined: true`).
 - **Unconfined (`--executor own-agent` or without `--restricted`/`--container`):** Runs with the agent's full user permissions. Fieldstation still keeps credentials out of its prompts and captures, but cannot stop the agent from reading your keyring directly. `passwords_hidden_count` is honestly recorded as `0`.
 
-In all three layers, a steered agent **cannot publish to GitHub** and **cannot record a human decision or sufficiency judgment**.
+Across all three layers, Fieldstation's MCP bridge exposes **no GitHub publishing, judgment, or sufficiency tools** to the agent. Under `--restricted` and `--container`, a steered agent also has no shell or GitHub token access to invoke `fst publish` or `fst judge` directly. (An unconfined agent still runs with your full shell and user permissions — including any local CLI or token your user can invoke — which is why `--restricted` or `--container` should be used for untrusted pages and why local runs remain `claimed` rather than `established`.)
 
 ---
 
