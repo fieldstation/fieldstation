@@ -4,7 +4,7 @@ All notable changes to Fieldstation (`fst`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.x` minor releases may introduce schema or CLI adjustments before `1.0.0`).
 
-## [Unreleased] — `0.2.0`
+## [0.2.0] - 2026-12-22
 
 ### Added
 - **Zero-friction onboarding & diagnostics:** `fst init` (scaffolds validated `.fieldstation.json`, fork-safe `.github/workflows/fieldstation.yml`, and `.gitignore`) and `fst doctor` (Core/CI checks + lazy-loaded Local Verifier diagnostics).
