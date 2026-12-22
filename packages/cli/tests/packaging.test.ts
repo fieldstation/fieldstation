@@ -292,6 +292,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.match(content, /environment:\s*release/);
     assert.match(content, /id-token:\s*write/);
     assert.match(content, /contents:\s*write/);
+    assert.match(content, /npm stage publish "\$\{TGZ_FILE\}" --access public --provenance --tag "\$\{DIST_TAG\}"/);
     assert.match(content, /--provenance/);
     assert.match(content, /--access public/);
     assert.match(content, /pnpm check/);

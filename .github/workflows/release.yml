@@ -74,7 +74,7 @@ jobs:
           retention-days: 1
 
   publish:
-    name: Publish to npm (OIDC --provenance) & GitHub Release
+    name: Stage on npm (OIDC --provenance) & GitHub Release
     needs: build-and-test
     runs-on: ubuntu-latest
     environment: release
@@ -93,7 +93,16 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Publish tarballs to npm via OIDC Trusted Publishing (--provenance)
+      - name: Ensure npm CLI supports staged publishing (npm >= 11.15.0)
+        run: |
+          set -euo pipefail
+          npm --version
+          if ! npm stage --help >/dev/null 2>&1; then
+            npm install -g npm@latest
+            npm --version
+          fi
+
+      - name: Stage tarballs on npm via OIDC Trusted Publishing (--provenance)
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
@@ -104,7 +113,7 @@ jobs:
             DIST_TAG="next"
           fi
 
-          # Ordered by package dependency DAG so every consumer resolves published deps cleanly.
+          # Ordered by package dependency DAG so maintainers approve/publish deps cleanly.
           PACKAGES=(
             "@fieldstationsh/core:fieldstationsh-core-${EXPECTED_VERSION}.tgz"
             "@fieldstationsh/github:fieldstationsh-github-${EXPECTED_VERSION}.tgz"
@@ -124,8 +133,9 @@ jobs:
               echo "Skipping ${PKG_NAME}@${EXPECTED_VERSION} (already published)"
               continue
             fi
-            npm publish "${TGZ_FILE}" --access public --provenance --tag "${DIST_TAG}"
+            npm stage publish "${TGZ_FILE}" --access public --provenance --tag "${DIST_TAG}"
           done
+          echo "All packages staged on npm with --provenance (tag: ${DIST_TAG}). Approve with 2FA on npmjs.com or via \`npm stage approve\` in DAG order."
 
       - name: Create GitHub Release
         env:
