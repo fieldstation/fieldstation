@@ -124,7 +124,8 @@ jobs:
 
           for entry in "${PACKAGES[@]}"; do
             PKG_NAME="${entry%%:*}"
-            TGZ_FILE="release-tarballs/${entry##*:}"
+            # Leading `./` is required so npm treats the path as a local tarball, not a GitHub owner/repo spec.
+            TGZ_FILE="./release-tarballs/${entry##*:}"
             if [[ ! -f "${TGZ_FILE}" ]]; then
               echo "Missing expected tarball: ${TGZ_FILE}" >&2
               exit 1

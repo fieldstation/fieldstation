@@ -1,6 +1,6 @@
 {
   "name": "fieldstation",
-  "version": "0.2.0-rc.2",
+  "version": "0.2.0-rc.3",
   "description": "Fieldstation (fst) — Proof-before-review for every pull request.",
   "keywords": [
     "fieldstation",

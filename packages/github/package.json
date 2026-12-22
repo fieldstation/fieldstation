@@ -1,6 +1,6 @@
 {
   "name": "@fieldstationsh/github",
-  "version": "0.2.0-rc.2",
+  "version": "0.2.0-rc.3",
   "description": "Headless GitHub PR collector, git patch-id squash/rebase reconciliation, commit statuses, and additive Markdown PR Artifacts publisher.",
   "keywords": [
     "fieldstation",
