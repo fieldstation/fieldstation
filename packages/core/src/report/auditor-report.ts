@@ -1,6 +1,6 @@
 import type { Claim, EvidenceBasis, EvidenceDimensions, ObligationAuthority, Provenance, RevisionApplicability } from '../evidence/dimensions.ts';
 import type { SummaryLabel } from '../evidence/summary-label.ts';
-import type { Affects, ChangeId, EvidenceItem, LandedRelation, MergeMethod, ReviewState, Run, RunBy, SourceTime, Unreached } from '../input/collected.ts';
+import type { Affects, ChangeId, CommitVerification, EvidenceItem, LandedRelation, MergeMethod, ReviewState, Run, RunBy, SourceTime, Unreached } from '../input/collected.ts';
 import type { Ledger } from '../ledger/ledger.ts';
 import type { SufficiencyCondition } from '../ledger/derive.ts';
 import type { RanOn } from '../ledger/ran-on.ts';
@@ -41,7 +41,7 @@ export type QuestionKey = (typeof questionKeys)[number];
 
 /** 1. What changed, at which revision? */
 export type ChangedFacts = {
-  readonly revisions: readonly { readonly sha: string; readonly tree: string; readonly at: SourceTime; readonly ref: EntryRef }[];
+  readonly revisions: readonly { readonly sha: string; readonly tree: string; readonly at: SourceTime; readonly verification: CommitVerification; readonly ref: EntryRef }[];
   /** The revision merged: the PR head at merge. */
   readonly mergedHead: string;
   readonly mergedBy: string;

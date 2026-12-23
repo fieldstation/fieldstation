@@ -522,4 +522,81 @@ describe('unreached gap handling (unknown is first-class)', () => {
     const fChecks = map(rChecks);
     assert.ok(fChecks.unreached.some((u) => u.affects.kind === 'evidence' && u.result === 'too-large'));
   });
+
+  test('extracts non-PII commit.verification status/reason, strips signatures/emails, and stays compatible across incremental runs', () => {
+    const r = buildRecording('merge');
+    const headCommitReq = `${ROOT}/commits/${HEAD_SHA}`;
+    const landedCommitReq = `${ROOT}/commits/${LANDED_SHA}`;
+    const mergeBaseReq = `${ROOT}/commits/${MERGE_BASE_SHA}`;
+
+    // Verified commit with raw SSH signature & payload containing PII -> only { verified: true, reason: 'valid' } kept
+    const headBody = structuredClone(r.get(headCommitReq)!.body as Record<string, any>);
+    headBody.commit.verification = {
+      verified: true,
+      reason: 'VALID',
+      signature: '-----BEGIN SSH SIGNATURE-----\nAAAAB3NzaC1yc2EAAAADAQABAAABAQ==\n-----END SSH SIGNATURE-----',
+      payload: 'tree 111\nauthor Alice <alice@secret-corp.example> 1700000000 +0000\n',
+      verified_at: '2026-12-10T09:00:00Z',
+    };
+    r.set(headCommitReq, { status: 200, body: headBody });
+
+    // Unverified commit with token-shaped reason -> rejected by containsSecret defense-in-depth, falls back to 'unknown'
+    const landedBody = structuredClone(r.get(landedCommitReq)!.body as Record<string, any>);
+    landedBody.commit.verification = {
+      verified: false,
+      reason: 'ghp_1234567890abcdefghijklmnop',
+      signature: null,
+      payload: null,
+    };
+    r.set(landedCommitReq, { status: 200, body: landedBody });
+
+    // Merge base commit has no verification property at all -> defaults to unknown/unknown
+    const baseBody = structuredClone(r.get(mergeBaseReq)!.body as Record<string, any>);
+    delete baseBody.commit.verification;
+    r.set(mergeBaseReq, { status: 200, body: baseBody });
+
+    const f = map(r);
+    const commits = ofType(f, 'commit');
+    assert.deepEqual(commits.find((c) => c.sha === HEAD_SHA)?.verification, { verified: true, reason: 'valid' });
+    assert.deepEqual(commits.find((c) => c.sha === LANDED_SHA)?.verification, { verified: false, reason: 'unknown' });
+    assert.deepEqual(commits.find((c) => c.sha === MERGE_BASE_SHA)?.verification, { verified: 'unknown', reason: 'unknown' });
+
+    const serialized = JSON.stringify(f.found);
+    assert.equal(serialized.includes('BEGIN SSH SIGNATURE'), false);
+    assert.equal(serialized.includes('alice@secret-corp.example'), false);
+    assert.equal(serialized.includes('ghp_1234567890abcdefghijklmnop'), false);
+
+    const input1 = asInput(step(f, 'run-1', '2026-12-10T10:30:00Z'));
+    valid(input1);
+    const ledger1 = buildLedger(input1, { sha256Hex, recordedBy: 'test' });
+
+    // Replaying the exact same step ID with matching verification succeeds
+    assert.equal(newStepsOnly(ledger1.entries, input1, sha256Hex).steps.length, 0);
+
+    // Replaying the same step ID with altered commit verification must STILL throw
+    const r2 = structuredClone(r);
+    const expiredHead = structuredClone(r2.get(headCommitReq)!.body as Record<string, any>);
+    expiredHead.commit.verification = { verified: false, reason: 'expired_key' };
+    r2.set(headCommitReq, { status: 200, body: expiredHead });
+    const f2 = map(r2);
+    assert.throws(
+      () => newStepsOnly(ledger1.entries, asInput(step(f2, 'run-1', '2026-12-10T10:30:00Z')), sha256Hex),
+      /already recorded with other content/,
+    );
+
+    // Incremental NEW step where GitHub's dynamic verification later changes (e.g. key expired) must NOT throw
+    const next = newStepsOnly(ledger1.entries, asInput(step(f2, 'run-2', '2026-12-10T10:40:00Z')), sha256Hex);
+    assert.equal(next.steps[0]!.kind === 'collection' && next.steps[0]!.found.some((i) => i.type === 'commit' && i.sha === HEAD_SHA), false);
+
+    // Legacy ledger whose revision entry predates `verification` also stays compatible with new mapped commits
+    const legacyInput = structuredClone(input1);
+    if (legacyInput.steps[0]!.kind === 'collection') {
+      for (const item of legacyInput.steps[0]!.found) {
+        if (item.type === 'commit') delete (item as { verification?: unknown }).verification;
+      }
+    }
+    const legacyLedger = buildLedger(legacyInput, { sha256Hex, recordedBy: 'test' });
+    const afterLegacy = newStepsOnly(legacyLedger.entries, asInput(step(f, 'run-2', '2026-12-10T10:40:00Z')), sha256Hex);
+    assert.equal(afterLegacy.steps[0]!.kind === 'collection' && afterLegacy.steps[0]!.found.some((i) => i.type === 'commit'), false);
+  });
 });

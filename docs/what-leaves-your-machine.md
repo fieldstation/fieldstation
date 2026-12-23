@@ -45,7 +45,7 @@ Fieldstation launches your locally installed Chrome or Chromium in a fresh tempo
 
 ## To GitHub (via `GITHUB_TOKEN` or `gh`)
 
-- **Reading (`fst collect`):** Reads PR metadata, commits, reviews, changed files, commit statuses, check runs, and compare diffs (for `git patch-id` reconciliation) over GitHub's REST API (`GET` only).
+- **Reading (`fst collect`):** Reads PR metadata, commits (including non-PII `commit.verification.{verified, reason}` signature status — never signer emails or signature payloads), reviews, changed files, commit statuses, check runs, and compare diffs (for `git patch-id` reconciliation) over GitHub's REST API (`GET` only).
 - **Writing (`fst publish` or confirmed Post to GitHub in `fst triage`):** Writes only when explicitly triggered with `--run-by person --confirm` (local) or `--ci` (GitHub Actions on same-repo PRs):
   - One SHA-bound commit status (`Fieldstation`) on the PR head SHA.
   - One upserted concise PR comment (sanitized — zero raw secrets, zero emails, backticked logins instead of `@`-mentions).

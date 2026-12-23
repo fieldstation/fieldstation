@@ -1,6 +1,6 @@
 import { assertNever } from '../assert-never.ts';
 import type { AuditorReport, ItemTiming } from './auditor-report.ts';
-import { code, entries, entryRuns, items, markdown, noticeTitle, text } from './markdown.ts';
+import { code, entries, entryRuns, formatCommitSignature, items, markdown, noticeTitle, text } from './markdown.ts';
 import { renderSummary } from './render-summary.ts';
 
 // Renders the auditor report as Markdown (docs/auditor-report.md). It adds no
@@ -41,7 +41,7 @@ export function renderAuditorReport(report: AuditorReport): string {
   answer(report.answers.changed, report.gaps.changed, (f) => {
     line('Revisions recorded on the PR:');
     line();
-    for (const r of f.revisions) line(`- ${code(r.sha)} (tree ${code(r.tree)}), ${time(r.at)}${entries([r.ref])}`);
+    for (const r of f.revisions) line(`- ${code(r.sha)} (tree ${code(r.tree)}, ${formatCommitSignature(r.verification)}), ${time(r.at)}${entries([r.ref])}`);
     line();
     line(`The revision merged, the PR head at merge, is ${code(f.mergedHead)}. Merged by ${code(f.mergedBy)}, ${time(f.mergedAt)}.`);
     line();

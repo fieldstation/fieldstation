@@ -1,6 +1,6 @@
 import type { Claim, EvidenceBasis, ObligationAuthority, Provenance, RevisionApplicability, Sufficiency } from '../evidence/dimensions.ts';
 import type { CheckboxState, ClaimsGrammar, DeclaredBasis, RowRefusal, TableRefusal } from '../claims/read.ts';
-import type { ChangedPathsItem, ChangeId, ClaimsPlace, CiConfigEntry, EvidenceItem, Policy, LandedRelation, MergeMethod, ReviewState, RunBy, SourceTime, TrustRule, Unreached } from '../input/collected.ts';
+import type { ChangedPathsItem, ChangeId, ClaimsPlace, CiConfigEntry, CommitVerification, EvidenceItem, Policy, LandedRelation, MergeMethod, ReviewState, RunBy, SourceTime, TrustRule, Unreached } from '../input/collected.ts';
 import type { EntryKind } from './ledger.ts';
 import type { RanOn } from './ran-on.ts';
 
@@ -116,7 +116,15 @@ export type EntryBodies = {
     readonly governance: Ref;
     readonly foundIn: FoundIn;
   };
-  revision: { readonly sha: string; readonly tree: string; readonly parents: readonly string[]; readonly at: SourceTime; readonly foundIn: FoundIn };
+  revision: {
+    readonly sha: string;
+    readonly tree: string;
+    readonly parents: readonly string[];
+    readonly at: SourceTime;
+    /** Optional platform-reported commit signature verification (informational, zero PII). */
+    readonly verification?: CommitVerification;
+    readonly foundIn: FoundIn;
+  };
   /** The paths a head revision changes against its merge base, as collected (ADR 0007, 2026-10-14 amendment). */
   'changed-paths': Omit<ChangedPathsItem, 'type'> & { readonly foundIn: FoundIn };
   /**

@@ -268,7 +268,14 @@ function record(w: Writer, s: State, item: CollectedItem, at: string, foundIn: F
       return keep(s, e);
     }
     case 'commit': {
-      const e = w.append('revision', at, { sha: item.sha, tree: item.tree, parents: item.parents, at: item.at, foundIn });
+      const e = w.append('revision', at, {
+        sha: item.sha,
+        tree: item.tree,
+        parents: item.parents,
+        at: item.at,
+        ...(item.verification !== undefined ? { verification: item.verification } : {}),
+        foundIn,
+      });
       s.revisions.set(item.sha, e);
       return e;
     }

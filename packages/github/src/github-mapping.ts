@@ -18,6 +18,8 @@
 // it with other content.
 
 import {
+  COMMIT_VERIFICATION_REASON_RE,
+  UNKNOWN_COMMIT_VERIFICATION,
   canonicalize,
   statusOutcome,
   statusStates,
@@ -26,6 +28,7 @@ import {
   type ChangeId,
   type ClaimsPlace,
   type CollectedItem,
+  type CommitVerification,
   type EvidenceItem,
   type LandedRelation,
   type MergeMethod,
@@ -37,6 +40,7 @@ import {
 } from '@fieldstationsh/core';
 
 import type { Source, SourceResult, Unrecorded } from './collection-log.ts';
+import { containsSecret } from './config.ts';
 import { sha256Hex } from './hash.ts';
 import { diffFiles, patchId } from './patch-id.ts';
 
@@ -288,6 +292,30 @@ export function requestsNeeded(change: ChangeId, responses: Responses): string[]
   return walk(change, responses).needed;
 }
 
+/**
+ * Extracts strictly non-PII commit signature verification status from GitHub's
+ * `commit.verification` object (`verified` + normalized `reason` slug). Never reads
+ * or retains `signature`, `payload`, emails, or names. Defaults to `unknown` when absent
+ * or if a reason string fails slug/secret checks.
+ */
+function extractCommitVerification(commitDetail: Json): CommitVerification {
+  const raw = commitDetail.verification;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    return UNKNOWN_COMMIT_VERIFICATION;
+  }
+  const v = raw as Json;
+  if (typeof v.verified !== 'boolean') {
+    return UNKNOWN_COMMIT_VERIFICATION;
+  }
+  const normalizedReason =
+    typeof v.reason === 'string' ? v.reason.trim().toLowerCase() : '';
+  const reason =
+    COMMIT_VERIFICATION_REASON_RE.test(normalizedReason) && !containsSecret(normalizedReason)
+      ? normalizedReason
+      : 'unknown';
+  return { verified: v.verified, reason };
+}
+
 /** The actor item for a GitHub account: what the platform says it is, and for a bot, its app. */
 export function accountItem(id: string, type: string, login: string): ActorItem {
   const kind = type === 'User' ? 'user' : type === 'Bot' ? 'bot' : 'unknown';
@@ -344,9 +372,18 @@ export function mapResponses(change: ChangeId, responses: Responses, actorFor: A
   }
 
   for (const [sha, c] of w.commitsRead) {
-    const committed = str(obj(obj(c.commit, 'commit').committer, 'committer').date, 'committer.date');
+    const commitDetail = obj(c.commit, 'commit');
+    const committed = str(obj(commitDetail.committer, 'committer').date, 'committer.date');
     const parents = arr(c.parents, 'parents').map((p, i) => str(obj(p, `parents[${i}]`).sha, `parents[${i}].sha`));
-    items.push({ type: 'commit', sha, tree: str(obj(obj(c.commit, 'commit').tree, 'tree').sha, 'tree.sha'), parents, at: { basis: 'producer-reported', time: committed } });
+    const verification = extractCommitVerification(commitDetail);
+    items.push({
+      type: 'commit',
+      sha,
+      tree: str(obj(commitDetail.tree, 'tree').sha, 'tree.sha'),
+      parents,
+      at: { basis: 'producer-reported', time: committed },
+      verification,
+    });
   }
   const recorded = (sha: string) => w.commitsRead.has(sha);
 

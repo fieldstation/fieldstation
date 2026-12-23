@@ -6,6 +6,7 @@
 //      and derivation support.
 
 import {
+  UNKNOWN_COMMIT_VERIFICATION,
   assertNever,
   auditorReport,
   handoffBrief,
@@ -17,6 +18,7 @@ import {
   type BriefNames,
   type CheckOnCommit,
   type CheckOutcome,
+  type CommitVerification,
   type DimensionName,
   type HandoffBrief,
   type HandoffReport,
@@ -98,7 +100,15 @@ export interface AgentBrief {
   readonly pr: string;
   readonly state: "open" | "merged";
   readonly head: string | null;
-  readonly landed: { readonly sha: string; readonly method: MergeMethod; readonly relation: LandedRelation } | null;
+  /** Informational platform commit signature verification for `head` (never overrides sufficiency). */
+  readonly headSignature: CommitVerification;
+  readonly landed: {
+    readonly sha: string;
+    readonly method: MergeMethod;
+    readonly relation: LandedRelation;
+  } | null;
+  /** Informational platform commit signature verification for `landed.sha` when merged, else null. */
+  readonly landedSignature: CommitVerification | null;
   readonly ledgerHead: { readonly seq: number; readonly hash: string };
   readonly attention: readonly AgentAttention[];
   readonly ci: {
@@ -296,9 +306,25 @@ function tallyChecks(checks: readonly AgentCheck[]) {
   return { total: checks.length, passed, failed, pending, other };
 }
 
+function formatSignatureBadge(sig: CommitVerification): string {
+  if (sig.verified === true) return " · signed";
+  if (sig.verified === false) return sig.reason === "unsigned" ? " · unsigned" : " · unverified";
+  return "";
+}
+
+function formatSignatureDetail(sig: CommitVerification): string {
+  if (sig.verified === true) return `${code("verified")} (${code(sig.reason)})`;
+  if (sig.verified === false) return `${code("unverified")} (${code(sig.reason)})`;
+  return code("unknown");
+}
+
 function buildOpenAgentBrief(report: HandoffReport, brief: HandoffBrief, bounds: Required<AgentBounds>): AgentBrief {
   const pr = `${brief.change.owner}/${brief.change.repo}#${brief.change.number}`;
   const head = brief.head;
+  const headSignature =
+    report.answers.underReview.status === "stated" && report.answers.underReview.facts.commit !== null
+      ? report.answers.underReview.facts.commit.verification
+      : UNKNOWN_COMMIT_VERIFICATION;
 
   const allChecks: AgentCheck[] =
     brief.ci.status === "stated"
@@ -379,7 +405,9 @@ function buildOpenAgentBrief(report: HandoffReport, brief: HandoffBrief, bounds:
     pr,
     state: "open",
     head,
+    headSignature,
     landed: null,
+    landedSignature: null,
     ledgerHead: brief.ledgerHead,
     attention: brief.attention.map(compactAttentionItem),
     ci: {
@@ -408,10 +436,22 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
   const pr = `${report.change.owner}/${report.change.repo}#${report.change.number}`;
   const changed = report.answers.changed.status === "stated" ? report.answers.changed.facts : null;
   const head = changed?.mergedHead ?? null;
+  const headSignature =
+    changed !== null && head !== null
+      ? (changed.revisions.find((r) => r.sha === head)?.verification ?? UNKNOWN_COMMIT_VERIFICATION)
+      : UNKNOWN_COMMIT_VERIFICATION;
   const landed =
     changed === null
       ? null
-      : { sha: changed.landed.sha, method: changed.landed.method, relation: changed.landed.relation };
+      : {
+          sha: changed.landed.sha,
+          method: changed.landed.method,
+          relation: changed.landed.relation,
+        };
+  const landedSignature =
+    changed === null
+      ? null
+      : (changed.revisions.find((r) => r.sha === changed.landed.sha)?.verification ?? UNKNOWN_COMMIT_VERIFICATION);
 
   const allGaps = new Map<string, string>();
   for (const list of Object.values(report.gaps)) {
@@ -550,7 +590,9 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
     pr,
     state: "merged",
     head,
+    headSignature,
     landed,
+    landedSignature,
     ledgerHead: report.ledgerHead,
     attention: cappedAttention.items,
     ci: {
@@ -653,12 +695,16 @@ function summarizeCiLine(checks: readonly CheckOnCommit[]): string {
 function renderHumanOpenBrief(report: HandoffReport, brief: HandoffBrief, names: BriefNames, logLine: string | null): string {
   const repo = `${brief.change.owner}/${brief.change.repo}#${brief.change.number}`;
   const headShort = brief.head === null ? "unknown" : code(shortSha(brief.head));
+  const headSignature =
+    report.answers.underReview.status === "stated" && report.answers.underReview.facts.commit !== null
+      ? report.answers.underReview.facts.commit.verification
+      : UNKNOWN_COMMIT_VERIFICATION;
   const readAt = brief.read === null ? "unread" : formatUtcMinute(brief.read.end);
 
   const out: string[] = [];
   out.push(`# Verification brief: ${repo}`);
   out.push("");
-  out.push(`**Status:** Open · **Head:** ${headShort} · **Read:** ${readAt}`);
+  out.push(`**Status:** Open · **Head:** ${headShort}${formatSignatureBadge(headSignature)} · **Read:** ${readAt}`);
   out.push("");
   out.push("## Needs attention");
   if (brief.attention.length === 0) {
@@ -701,6 +747,7 @@ function renderHumanOpenBrief(report: HandoffReport, brief: HandoffBrief, names:
   out.push(`<summary>Details: SHAs, timeline & unknowns (ledger seq ${brief.ledgerHead.seq})</summary>`);
   out.push("");
   out.push(`- **Head SHA:** ${brief.head === null ? "unknown" : code(brief.head)}`);
+  out.push(`- **Head signature (informational):** ${formatSignatureDetail(headSignature)}`);
   out.push(`- **Ledger head:** seq ${brief.ledgerHead.seq} (${code(brief.ledgerHead.hash)})`);
   if (brief.attention.length > 6) {
     out.push("");
@@ -752,13 +799,17 @@ function renderHumanMergedBrief(report: AuditorReport, names: BriefNames): strin
   const repo = `${report.change.owner}/${report.change.repo}#${report.change.number}`;
   const changed = report.answers.changed.status === "stated" ? report.answers.changed.facts : null;
   const headShort = changed === null ? "unknown" : code(shortSha(changed.mergedHead));
+  const headSignature =
+    changed === null
+      ? UNKNOWN_COMMIT_VERIFICATION
+      : (changed.revisions.find((r) => r.sha === changed.mergedHead)?.verification ?? UNKNOWN_COMMIT_VERIFICATION);
   const landedShort = changed === null ? "unknown" : code(shortSha(changed.landed.sha));
   const relation = changed === null ? "unknown" : code(changed.landed.relation);
 
   const out: string[] = [];
   out.push(`# Verification brief: ${repo}`);
   out.push("");
-  out.push(`**Status:** Merged · **Head:** ${headShort} → **Landed:** ${landedShort} (${relation})`);
+  out.push(`**Status:** Merged · **Head:** ${headShort}${formatSignatureBadge(headSignature)} → **Landed:** ${landedShort} (${relation})`);
   out.push("");
   out.push("## Flags");
   if (report.flags.length === 0) {
@@ -797,8 +848,9 @@ function renderHumanMergedBrief(report: AuditorReport, names: BriefNames): strin
   out.push(`<summary>Details: SHAs, merge equivalence & ledger head (ledger seq ${report.ledgerHead.seq})</summary>`);
   out.push("");
   if (changed !== null) {
-    out.push(`- **Merged head SHA:** ${code(changed.mergedHead)}`);
-    out.push(`- **Landed commit SHA:** ${code(changed.landed.sha)} (method: ${code(changed.landed.method)}, relation: ${code(changed.landed.relation)})`);
+    out.push(`- **Merged head SHA:** ${code(changed.mergedHead)} (signature: ${formatSignatureDetail(headSignature)})`);
+    const landedSig = changed.revisions.find((r) => r.sha === changed.landed.sha)?.verification ?? UNKNOWN_COMMIT_VERIFICATION;
+    out.push(`- **Landed commit SHA:** ${code(changed.landed.sha)} (method: ${code(changed.landed.method)}, relation: ${code(changed.landed.relation)}, signature: ${formatSignatureDetail(landedSig)})`);
     const cappedRevs = changed.revisions.slice(-MAX_DETAILS_REVISIONS);
     const revSuffix = changed.revisions.length > cappedRevs.length ? ` (+${changed.revisions.length - cappedRevs.length} earlier)` : "";
     out.push(`- **Revisions recorded:** ${cappedRevs.map((r) => code(shortSha(r.sha))).join(", ")}${revSuffix}`);

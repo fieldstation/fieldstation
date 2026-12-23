@@ -163,12 +163,32 @@ export type ParticipantItem = {
   readonly at: SourceTime;
 };
 
+/** Strict non-PII slug pattern for GitHub commit signature verification reason codes. */
+export const COMMIT_VERIFICATION_REASON_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+
+/**
+ * Platform-reported commit signature verification metadata (strictly informational, zero PII).
+ * Captures only verification status and a non-PII reason slug — never signer emails,
+ * author names, PGP/SSH keys, or raw signature payloads.
+ */
+export type CommitVerification = {
+  readonly verified: boolean | 'unknown';
+  readonly reason: string;
+};
+
+export const UNKNOWN_COMMIT_VERIFICATION: CommitVerification = Object.freeze({
+  verified: 'unknown',
+  reason: 'unknown',
+});
+
 export type CommitItem = {
   readonly type: 'commit';
   readonly sha: string;
   readonly tree: string;
   readonly parents: readonly string[];
   readonly at: SourceTime;
+  /** Optional platform-reported commit signature verification (informational, zero PII). */
+  readonly verification?: CommitVerification;
 };
 
 /**

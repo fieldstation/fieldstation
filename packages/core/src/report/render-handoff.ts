@@ -1,5 +1,5 @@
 import type { HandoffNotice, HandoffReport } from './handoff-report.ts';
-import { code, entries, markdown, noticeTitle, text } from './markdown.ts';
+import { code, entries, formatCommitSignature, markdown, noticeTitle, text } from './markdown.ts';
 import { renderSummary } from './render-summary.ts';
 
 // Renders the handoff report as Markdown (docs/handoff-report.md), with the auditor
@@ -41,14 +41,14 @@ export function renderHandoffReport(report: HandoffReport): string {
     line(`The current head is ${code(f.head)}, as run ${code(f.readBy.run)} read it (started ${f.readBy.start}, ended ${f.readBy.end})${entries([f.readBy.ref])}.`);
     line();
     if (f.commit === null) line("- Its commit isn't recorded, so nothing is assessed at it.");
-    else line(`- Its commit: tree ${code(f.commit.tree)}, ${time(f.commit.at)}${entries([f.commit.ref])}.`);
+    else line(`- Its commit: tree ${code(f.commit.tree)}, ${formatCommitSignature(f.commit.verification)}, ${time(f.commit.at)}${entries([f.commit.ref])}.`);
     const p = f.changedPaths;
     if (p === null) line('- No list of the paths the head changes is recorded.');
     else line(`- The paths it changes against its merge base${p.complete ? '' : ', from a list that may be cut off'}: ${p.paths.map(code).join(', ')}${entries([p.ref])}.`);
     line();
     line('Revisions recorded on the PR:');
     line();
-    for (const r of f.revisions) line(`- ${code(r.sha)} (tree ${code(r.tree)}), ${time(r.at)}${entries([r.ref])}`);
+    for (const r of f.revisions) line(`- ${code(r.sha)} (tree ${code(r.tree)}, ${formatCommitSignature(r.verification)}), ${time(r.at)}${entries([r.ref])}`);
     line();
   });
 

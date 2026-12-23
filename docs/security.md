@@ -11,7 +11,7 @@ Fieldstation is open-source (MIT), runs locally or inside your own GitHub Action
 1. **Zero secrets and zero PII in committed config, ledgers, or evidence bundles.**
    `.fieldstation.json`, append-only ledger entries, `fieldstation-evidence/1` bundles, and PR comments reject secrets (GitHub/OpenAI/Anthropic/AWS/JWT/Basic/Bearer tokens, private keys, embedded URL credentials) and personal data (`@`-mentions and email addresses).
 2. **Models propose; humans decide.**
-   Agent runs and local CLI statuses never emit `sufficiency: "human-confirmed-in-scope"`. Human judgments require explicit `--run-by person`, independence from the PR author and established prompters, and binding to an exact 40-character head commit SHA.
+   Agent runs and local CLI statuses never emit `sufficiency: "human-confirmed-in-scope"`. Human judgments require explicit `--run-by person`, independence from the PR author and established prompters, and binding to an exact 40-character head commit SHA. Platform commit signature status (`commit.verification.{verified, reason}`) is collected as a strictly non-PII informational signal (never storing signer emails, keys, or raw signature payloads, and never overriding human sufficiency).
 3. **Unknown is first-class.**
    Incomplete, inferred, `own-tools`, unserved-head, same-build retest, or no-assertion retest runs never coerce into passes.
 4. **Honest provenance.**
