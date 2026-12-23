@@ -69,6 +69,9 @@ export interface TriagePublishPreview {
   readonly withheldCount: number;
   readonly willIngest: boolean;
   readonly ingested: boolean;
+  /** Optional 3-part summary metadata (defaults derived from bundle execution when omitted). */
+  readonly sourceSummary?: string;
+  readonly surfaces?: readonly string[];
 }
 
 export interface TriagePublishRequest {
@@ -1347,23 +1350,38 @@ function renderTriageHtml(
 
   ${
     publishPreview !== null
-      ? `<dialog id="publish-dialog" class="confirm-dialog" aria-labelledby="publish-dialog-title">
+      ? (() => {
+          const defaultSourceDetails = [
+            ...(bundle.execution.model !== null && bundle.execution.model.trim() !== ""
+              ? [`model: ${bundle.execution.model}`]
+              : []),
+            `confinement: ${bundle.execution.confinement}`,
+          ];
+          const sourceSummaryText =
+            publishPreview.sourceSummary ??
+            `${bundle.execution.executor_kind} (${defaultSourceDetails.join(", ")}) · run ${bundle.run.id}`;
+          const surfacesText =
+            publishPreview.surfaces !== undefined && publishPreview.surfaces.length > 0
+              ? publishPreview.surfaces.join(" · ")
+              : "Commit status (Fieldstation) · PR comment (upserted) · Markdown PR Artifact (verification-brief)";
+          const attachmentsText = `${publishPreview.attachmentCount} verified screenshot${publishPreview.attachmentCount === 1 ? "" : "s"} · ${publishPreview.withheldCount} withheld excluded · notes.json excluded · zero secrets / zero PII`;
+          return `<dialog id="publish-dialog" class="confirm-dialog" aria-labelledby="publish-dialog-title">
           <div class="confirm-body">
             <h1 id="publish-dialog-title">Post verification to GitHub?</h1>
-            <p class="confirm-lead">Nothing is sent until you confirm below. Review what will be published:</p>
+            <p class="confirm-lead">Nothing is sent until you confirm below. Review the 3-part approval summary:</p>
             <dl class="confirm-summary">
-              <dt>Pull request</dt>
+              <dt>1. Produced by</dt>
+              <dd><code id="pub-dlg-source">${escapeHtml(sourceSummaryText)}</code></dd>
+              <dt>2. Pull request</dt>
               <dd><code id="pub-dlg-pr">${escapeHtml(publishPreview.pr)}</code></dd>
               <dt>Target commit</dt>
               <dd><code id="pub-dlg-sha">${escapeHtml(publishPreview.targetSha ?? "unknown")}</code></dd>
+              <dt>GitHub surfaces</dt>
+              <dd id="pub-dlg-surfaces">${escapeHtml(surfacesText)}</dd>
               <dt>Commit status</dt>
               <dd><span id="pub-dlg-status-pill" class="pill ${publishPreview.statusState === "success" ? "ok" : publishPreview.statusState === "failure" ? "danger" : "warn"}">${escapeHtml(publishPreview.statusState)}</span> <span id="pub-dlg-status-summary">${escapeHtml(publishPreview.statusSummary)}</span></dd>
-              <dt>Attachments</dt>
-              <dd id="pub-dlg-attachments">${escapeHtml(
-                publishPreview.withheldCount > 0
-                  ? `${publishPreview.attachmentCount} screenshot${publishPreview.attachmentCount === 1 ? "" : "s"} (${publishPreview.withheldCount} withheld & notes.json excluded)`
-                  : `${publishPreview.attachmentCount} screenshot${publishPreview.attachmentCount === 1 ? "" : "s"} (notes.json excluded)`,
-              )}</dd>
+              <dt>3. Data leaving</dt>
+              <dd id="pub-dlg-attachments">${escapeHtml(attachmentsText)}</dd>
               <dt>Local ledger</dt>
               <dd id="pub-dlg-ledger">${escapeHtml(
                 publishPreview.willIngest
@@ -1371,14 +1389,15 @@ function renderTriageHtml(
                   : "Already recorded in the local PR ledger",
               )}</dd>
             </dl>
-            <p class="confirm-guardrail">Published locally as <code>claimed</code> verification by a human operator. Never marks human sign-off automatically, and never uploads withheld screenshots or <code>notes.json</code>.</p>
+            <p class="confirm-guardrail">Published locally as <code>claimed</code> verification by a human operator. Never marks human sign-off automatically, and never uploads withheld screenshots, <code>notes.json</code>, secrets, or PII.</p>
             <p id="pub-dlg-error" class="publish-error" role="alert" hidden></p>
             <div class="confirm-actions">
               <button id="pub-dlg-cancel" type="button" autofocus>Cancel</button>
               <button id="pub-dlg-confirm" class="primary" type="button">Confirm &amp; post to GitHub</button>
             </div>
           </div>
-        </dialog>`
+        </dialog>`;
+        })()
       : ""
   }
 
@@ -1425,8 +1444,10 @@ function renderTriageHtml(
     const publishErrorEl = document.getElementById("publish-error");
     const publishResultEl = document.getElementById("publish-result");
     const publishDialog = document.getElementById("publish-dialog");
+    const pubDlgSourceEl = document.getElementById("pub-dlg-source");
     const pubDlgPrEl = document.getElementById("pub-dlg-pr");
     const pubDlgShaEl = document.getElementById("pub-dlg-sha");
+    const pubDlgSurfacesEl = document.getElementById("pub-dlg-surfaces");
     const pubDlgStatusPillEl = document.getElementById("pub-dlg-status-pill");
     const pubDlgStatusSummaryEl = document.getElementById("pub-dlg-status-summary");
     const pubDlgAttachmentsEl = document.getElementById("pub-dlg-attachments");
@@ -1689,8 +1710,12 @@ function renderTriageHtml(
         publishBlockedEl.textContent = preview.blockedReason || "";
         publishBlockedEl.hidden = preview.eligible || !preview.blockedReason;
       }
+      if (pubDlgSourceEl && preview.sourceSummary) pubDlgSourceEl.textContent = preview.sourceSummary;
       if (pubDlgPrEl) pubDlgPrEl.textContent = preview.pr;
       if (pubDlgShaEl) pubDlgShaEl.textContent = preview.targetSha || "unknown";
+      if (pubDlgSurfacesEl && Array.isArray(preview.surfaces) && preview.surfaces.length > 0) {
+        pubDlgSurfacesEl.textContent = preview.surfaces.join(" · ");
+      }
       if (pubDlgStatusPillEl) {
         const tone =
           preview.statusState === "success" ? "ok" : preview.statusState === "failure" ? "danger" : "warn";
@@ -1699,11 +1724,12 @@ function renderTriageHtml(
       }
       if (pubDlgStatusSummaryEl) pubDlgStatusSummaryEl.textContent = preview.statusSummary;
       if (pubDlgAttachmentsEl) {
-        const countWord = preview.attachmentCount + " screenshot" + (preview.attachmentCount === 1 ? "" : "s");
+        const countWord = preview.attachmentCount + " verified screenshot" + (preview.attachmentCount === 1 ? "" : "s");
         pubDlgAttachmentsEl.textContent =
-          preview.withheldCount > 0
-            ? countWord + " (" + preview.withheldCount + " withheld & notes.json excluded)"
-            : countWord + " (notes.json excluded)";
+          countWord +
+          " · " +
+          preview.withheldCount +
+          " withheld excluded · notes.json excluded · zero secrets / zero PII";
       }
       if (pubDlgLedgerEl) {
         pubDlgLedgerEl.textContent = preview.willIngest

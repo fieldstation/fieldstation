@@ -132,7 +132,7 @@ fst collect owner/repo#42 --bundle .fieldstation/runs/<run-id>/bundle.json
 #    (add --expect-text / --forbid-text to verify prior findings automatically, or review fresh captures in `fst triage`)
 fst retest <run-id> --head-sha <new-40-char-sha> --credential-slot staging-qa --ingest
 
-# 6. Human-gated publish (SHA-bound commit status, sanitized comment, additive Markdown PR Artifact)
+# 6. Human-gated publish (interactive TTY 3-part approval prompt; fails closed on non-TTY stdin)
 fst publish owner/repo#42 --run-by person --confirm --run <run-id>
 ```
 

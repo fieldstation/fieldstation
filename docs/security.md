@@ -17,13 +17,14 @@ Fieldstation is open-source (MIT), runs locally or inside your own GitHub Action
 4. **Honest provenance.**
    Local laptop runs stay permanently `claimed` / `poster-stated`. Only platform-authenticated CI / GitHub App / OIDC runs may earn `established`.
 5. **Human-gated publishing.**
-   Nothing publishes to GitHub under a developer's token without `--run-by person --confirm` (or explicit modal confirmation inside `fst triage`).
+   Nothing publishes to GitHub under a developer's token without explicit interactive human confirmation: `fst publish --run-by person --confirm` fails closed on non-TTY `stdin` and prompts on an interactive TTY after showing a 3-part approval summary (who/what produced the run, exact target + 40-char head SHA + GitHub surfaces, and exact data leaving the machine). `fst triage` renders the same 3-part summary in its localhost confirmation modal. Headless `--ci` publishing works only inside GitHub Actions.
 
 ---
 
 ## Credential handling & OS keyring
 
-- Staging credentials (`basicAuth`, custom `headers`, `cookies`, and origin-scoped web `storage`) are stored only in macOS Keychain (`/usr/bin/security -i`) or Linux `libsecret` (`secret-tool`), piped over `stdin` so values never appear in process `argv` or shell history.
+- Staging credentials (`basicAuth`, custom `headers`, `cookies`, `storage`, and `formLogin`) are stored only in macOS Keychain (`/usr/bin/security -i`), Linux `libsecret` (`secret-tool`), or a pluggable external user-presence helper configured via `FIELDSTATION_SECRET_HELPER` (e.g., Touch ID / biometric keychain wrapper or 1Password `op`), piped over `stdin` so values never appear in process `argv` or shell history.
+- Optional GitHub publish token retrieval can also be gated behind a user-presence helper via `FIELDSTATION_GITHUB_TOKEN_HELPER` (absolute path, `shell: false`, fails closed without falling back to ambient tokens).
 - Every credential slot is bound to explicit allowed origin(s). `fst verify` and `fst retest` verify every target origin against the slot's allowlist before launching Chrome or injecting credentials.
 - Inside Chrome, `AccessController` intercepts requests via CDP `Fetch` on every hop (including redirects and auto-attached OOPIFs): credentials are injected only on allowlisted origins, and `Cookie` headers are stripped on every cross-origin hop (preventing even same-host different-port RFC 6265 cookie leaks).
 - Session values, basic-auth tokens, header values, URL tokens, and common secret patterns are scrubbed (`[redacted]`) from snapshots, console logs, network summaries, `replay.json`, and `notes.json`.

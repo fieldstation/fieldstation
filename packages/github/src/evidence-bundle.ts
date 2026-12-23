@@ -40,6 +40,7 @@ export interface LocalVerificationRun {
   readonly bundlePath: string;
   readonly bundle: VerificationEvidenceBundle;
   readonly captures: readonly VerifiedLocalCapture[];
+  readonly withheldCount: number;
 }
 
 function sha256Bytes(buf: Uint8Array): string {
@@ -183,6 +184,7 @@ export function readLocalRun(tenant: TenantDir | string, runId: string): LocalVe
   // Exclude any capture marked withheld in `replay.json` so secret-bearing
   // screenshots can never be uploaded to GitHub PR Artifacts (Hard Invariant #5).
   const withheldHashes = new Set<string>();
+  let withheldCount = 0;
   const replayPath = join(runReal, 'replay.json');
   if (existsSync(replayPath)) {
     const replayReal = realpathSync(replayPath);
@@ -206,8 +208,11 @@ export function readLocalRun(tenant: TenantDir | string, runId: string): LocalVe
     for (const frame of frames) {
       if (typeof frame !== 'object' || frame === null) continue;
       const f = frame as { capture_sha256?: unknown; withheld_reason?: unknown };
-      if (typeof f.capture_sha256 === 'string' && f.withheld_reason != null) {
-        withheldHashes.add(f.capture_sha256);
+      if (typeof f.withheld_reason === 'string' && f.withheld_reason.length > 0) {
+        withheldCount++;
+        if (typeof f.capture_sha256 === 'string') {
+          withheldHashes.add(f.capture_sha256);
+        }
       }
     }
   }
@@ -240,7 +245,7 @@ export function readLocalRun(tenant: TenantDir | string, runId: string): LocalVe
     }
   }
 
-  return { runId, runDir: runReal, bundlePath: bundleReal, bundle, captures };
+  return { runId, runDir: runReal, bundlePath: bundleReal, bundle, captures, withheldCount };
 }
 
 /**

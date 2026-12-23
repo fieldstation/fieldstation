@@ -577,11 +577,24 @@ describe("ephemeral localhost human triage server (triage-server.ts)", () => {
     });
 
     try {
-      // HTML renders accessible confirmation <dialog> without role="dialog"/aria-modal, autofocus on Cancel, and valid JS
+      // HTML renders accessible confirmation <dialog> with 3-part approval summary, without role="dialog"/aria-modal, autofocus on Cancel, and valid JS
       const html = await (await fetch(handle.url)).text();
       assert.match(html, /id="publish-open-btn"/);
       assert.match(html, /<dialog id="publish-dialog" class="confirm-dialog" aria-labelledby="publish-dialog-title">/);
       assert.match(html, /<h1 id="publish-dialog-title">Post verification to GitHub\?<\/h1>/);
+      assert.match(html, /<dt>1\. Produced by<\/dt>/);
+      assert.match(
+        html,
+        /<code id="pub-dlg-source">claude-code \(model: claude-sonnet-4-6, confinement: agent-settings\) · run run-triage-publish-unit<\/code>/,
+      );
+      assert.match(html, /<dt>2\. Pull request<\/dt>/);
+      assert.match(html, new RegExp(`<code id="pub-dlg-sha">${HEAD_SHA}<\\/code>`));
+      assert.match(html, /id="pub-dlg-surfaces"/);
+      assert.match(html, /<dt>3\. Data leaving<\/dt>/);
+      assert.match(
+        html,
+        /<dd id="pub-dlg-attachments">1 verified screenshot · 1 withheld excluded · notes\.json excluded · zero secrets \/ zero PII<\/dd>/,
+      );
       assert.match(html, /<button id="pub-dlg-cancel" type="button" autofocus>Cancel<\/button>/);
       assert.equal(html.includes('role="dialog"'), false);
       assert.equal(html.includes("aria-modal"), false);

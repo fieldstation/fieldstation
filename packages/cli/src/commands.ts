@@ -4,6 +4,7 @@
 
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import { createInterface } from "node:readline";
 
 import { gradeEvidenceBundle, runByValues, type BriefNames, type ChangeId, type Governance, type RunBy } from "@fieldstationsh/core";
 import {
@@ -13,11 +14,13 @@ import {
   apiVersion,
   assertBundleMatchesChange,
   briefNames,
+  buildPublishApprovalSummary,
   bundleMatchesPublishHead,
   collect,
   compileConfigToGovernance,
   computeCommitStatus,
   deletionOf,
+  formatPublishApprovalSummary,
   formatRunVerificationSection,
   headsNotInLedger,
   judge,
@@ -49,6 +52,8 @@ import {
   type CommentAuthorMatch,
   type GhExec,
   type LogError,
+  type PublishApprovalSourceInput,
+  type PublishApprovalSummary,
   type PublishFetch,
   type PublishGate,
   type RunEntry,
@@ -70,6 +75,16 @@ export interface CliRuntime {
   readonly resolveToken?: (env: Readonly<Record<string, string | undefined>>) => string;
   readonly publishFetch?: PublishFetch;
   readonly execGh?: GhExec;
+  /** Optional interactive input stream (defaults to `process.stdin`) used for TTY publish confirmation. */
+  readonly stdin?: NodeJS.ReadableStream & { readonly isTTY?: boolean };
+  /** Optional prompt output stream (defaults to `process.stderr`) used for interactive TTY prompts. */
+  readonly promptOutput?: NodeJS.WritableStream;
+  /**
+   * Optional in-process human confirmation callback for already-gated UIs
+   * (e.g., `fst triage`'s localhost confirmation modal) and deterministic tests.
+   * Never exposed via CLI flags or environment variables.
+   */
+  readonly publishConfirm?: (summary: PublishApprovalSummary) => Promise<boolean> | boolean;
   /** Opaque runtime overrides forwarded exclusively to the lazy-loaded `verify-command.ts`. */
   readonly verifyRuntime?: unknown;
   /** Opaque runtime overrides forwarded to `init-command.ts`. */
@@ -715,14 +730,56 @@ async function publishApiGet(
   return sendGet(`GET ${path}`, token);
 }
 
+async function promptPublishConfirmation(
+  summary: PublishApprovalSummary,
+  stdin: NodeJS.ReadableStream & {
+    readonly isTTY?: boolean;
+    readonly readableEnded?: boolean;
+    readonly destroyed?: boolean;
+  },
+  output: NodeJS.WritableStream,
+): Promise<boolean> {
+  if (stdin.readableEnded === true || stdin.destroyed === true) {
+    return false;
+  }
+  output.write(`${formatPublishApprovalSummary(summary)}\nConfirm publish to GitHub? [y/N]: `);
+  return new Promise((resolvePromise) => {
+    const rl = createInterface({ input: stdin, terminal: false });
+    let settled = false;
+    const onSigint = () => finish(false);
+    const onError = () => finish(false);
+    const finish = (answer: boolean) => {
+      if (settled) return;
+      settled = true;
+      stdin.off("error", onError);
+      if (stdin === process.stdin) {
+        process.off("SIGINT", onSigint);
+      }
+      rl.close();
+      resolvePromise(answer);
+    };
+    stdin.once("error", onError);
+    if (stdin === process.stdin) {
+      process.once("SIGINT", onSigint);
+    }
+    rl.once("line", (line) => {
+      const normalized = line.trim().toLowerCase();
+      finish(normalized === "y" || normalized === "yes");
+    });
+    rl.once("close", () => finish(false));
+  });
+}
+
 export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRuntime = {}): Promise<CliResult> {
   const env = runtime.env ?? process.env;
   const cwd = runtime.cwd ?? process.cwd();
+  const stdin = runtime.stdin ?? process.stdin;
+  const promptOutput = runtime.promptOutput ?? process.stderr;
   const errLines: string[] = [];
   const warn = (line: string) => errLines.push(line);
 
   let gate: PublishGate;
-  let token: string;
+  let token: string | undefined;
   if (args.ci && args.runId !== undefined) {
     return {
       code: 2,
@@ -768,10 +825,13 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
         stderr: "Local publishing is strictly human-gated: pass --run-by person --confirm.\n",
       };
     }
-    try {
-      token = (runtime.resolveToken ?? resolveGitHubToken)(env);
-    } catch (e) {
-      return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
+    if (runtime.publishConfirm === undefined && stdin.isTTY !== true) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr:
+          "Local publishing requires an interactive TTY confirmation prompt (non-TTY stdin refused even with --confirm). Run `fst publish` in an interactive terminal, use `fst triage <run-id>`, or run in GitHub Actions with --ci.\n",
+      };
     }
     gate = { kind: "human", runBy: "person", confirmed: true };
   }
@@ -848,53 +908,16 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
     }
 
     const computed = computeCommitStatus(read);
-
-    // For open PRs, verify the live GitHub PR is still open and its head still matches the ledger head.
-    const isMerged = read.entries.some((e) => e.kind === "merge");
-    if (!isMerged) {
-      const prRes = await publishApiGet(
-        `/repos/${args.change.owner}/${args.change.repo}/pulls/${args.change.number}`,
-        token,
-        runtime,
-      );
-      const prBody = prRes.body as { head?: { sha?: unknown }; merged?: unknown } | null;
-      const liveSha = prBody?.head?.sha;
-      if (
-        prRes.status === null ||
-        prRes.status < 200 ||
-        prRes.status > 299 ||
-        typeof liveSha !== "string" ||
-        !/^[0-9a-f]{40}$/.test(liveSha)
-      ) {
-        return {
-          code: 1,
-          stdout: "",
-          stderr: `Could not verify live PR head for ${pr} (${prRes.status === null ? "no response" : `HTTP ${prRes.status}`}): refusing to publish.\n`,
-        };
-      }
-      if (prBody?.merged === true) {
-        return {
-          code: 1,
-          stdout: "",
-          stderr: `PR ${pr} is now merged on GitHub, while the local ledger is still open: run \`fst collect ${pr}\` before publishing.\n`,
-        };
-      }
-      if (liveSha !== computed.sha) {
-        return {
-          code: 1,
-          stdout: "",
-          stderr: `Live PR head ${liveSha} differs from ledger head ${computed.sha}: run \`fst collect ${pr}\` before publishing.\n`,
-        };
-      }
-    }
-
     const names = readNamesSafe(tenant.identityMap, read, warn);
     const brief = formatLedgerOutput(read, { tier: "human", names, logLine: latestLine });
 
     // Optional local verification run handoff (`--run <run-id>`): verify integrity,
-    // PR match, and exact head SHA match before attaching local captures.
+    // PR match, and exact head SHA match before prompting or touching GitHub.
     let briefMarkdown = brief.text;
     const allAttachments: ArtifactAttachment[] = [...args.attachments];
+    let localRunSource: PublishApprovalSourceInput | null = null;
+    let attachedCaptureCount = 0;
+    let withheldCaptureCount = 0;
     if (args.runId !== undefined) {
       const localRun = readLocalRun(tenant, args.runId);
       assertBundleMatchesChange(localRun.bundle, args.change);
@@ -928,6 +951,14 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
           stderr: `Run ${args.runId} graded ${runGrade.claim} (while ledger status is ${computed.state}); ingest it into the ledger (\`fst collect --bundle ...\`) before publishing so commit status matches the run verdict.\n`,
         };
       }
+      localRunSource = {
+        runId: localRun.bundle.run.id,
+        executorKind: localRun.bundle.execution.executor_kind,
+        model: localRun.bundle.execution.model,
+        confinement: localRun.bundle.execution.confinement,
+      };
+      attachedCaptureCount = localRun.captures.length;
+      withheldCaptureCount = localRun.withheldCount;
       briefMarkdown = `${brief.text.trimEnd()}\n\n${formatRunVerificationSection(localRun.bundle)}\n`;
       for (const cap of localRun.captures) {
         allAttachments.push({
@@ -937,12 +968,87 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
       }
     }
 
+    // Require explicit human confirmation of the 3-part summary BEFORE resolving a
+    // user-presence GitHub token or making any GitHub network request.
+    if (!args.ci) {
+      const approvalSummary = buildPublishApprovalSummary({
+        change: args.change,
+        commitSha: computed.sha,
+        status: { state: computed.state, description: computed.description },
+        source: localRunSource,
+        ...(args.artifactName !== undefined ? { artifactName: args.artifactName } : {}),
+        attachedCaptureCount,
+        extraAttachmentCount: args.attachments.length,
+        withheldCaptureCount,
+        skipStatus: args.skipStatus,
+        skipComment: args.skipComment,
+        skipArtifact: args.skipArtifact,
+      });
+      const approved =
+        runtime.publishConfirm !== undefined
+          ? await runtime.publishConfirm(approvalSummary)
+          : await promptPublishConfirmation(approvalSummary, stdin, promptOutput);
+      if (!approved) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "Publish cancelled; nothing was sent to GitHub.\n",
+        };
+      }
+      try {
+        token = (runtime.resolveToken ?? resolveGitHubToken)(env);
+      } catch (e) {
+        return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
+      }
+    }
+
+    const activeToken = token!;
+
+    // For open PRs, verify the live GitHub PR is still open and its head still matches the ledger head.
+    const isMerged = read.entries.some((e) => e.kind === "merge");
+    if (!isMerged) {
+      const prRes = await publishApiGet(
+        `/repos/${args.change.owner}/${args.change.repo}/pulls/${args.change.number}`,
+        activeToken,
+        runtime,
+      );
+      const prBody = prRes.body as { head?: { sha?: unknown }; merged?: unknown } | null;
+      const liveSha = prBody?.head?.sha;
+      if (
+        prRes.status === null ||
+        prRes.status < 200 ||
+        prRes.status > 299 ||
+        typeof liveSha !== "string" ||
+        !/^[0-9a-f]{40}$/.test(liveSha)
+      ) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Could not verify live PR head for ${pr} (${prRes.status === null ? "no response" : `HTTP ${prRes.status}`}): refusing to publish.\n`,
+        };
+      }
+      if (prBody?.merged === true) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `PR ${pr} is now merged on GitHub, while the local ledger is still open: run \`fst collect ${pr}\` before publishing.\n`,
+        };
+      }
+      if (liveSha !== computed.sha) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Live PR head ${liveSha} differs from ledger head ${computed.sha}: run \`fst collect ${pr}\` before publishing.\n`,
+        };
+      }
+    }
+
     // Scope comment upsert per actor (CI vs GitHub numeric user ID) with zero login PII in marker.
     let commentKey = "ci";
     let expectedCommentAuthor: CommentAuthorMatch | undefined;
     if (!args.skipComment) {
       if (args.ci) {
-        const userRes = await publishApiGet("/user", token, runtime);
+        const userRes = await publishApiGet("/user", activeToken, runtime);
         const id = (userRes.body as { id?: unknown } | null)?.id;
         if (
           userRes.status !== null &&
@@ -957,7 +1063,7 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
           expectedCommentAuthor = { login: env.FIELDSTATION_CI_BOT_LOGIN?.trim() || "github-actions[bot]" };
         }
       } else {
-        const userRes = await publishApiGet("/user", token, runtime);
+        const userRes = await publishApiGet("/user", activeToken, runtime);
         const id = (userRes.body as { id?: unknown } | null)?.id;
         if (
           userRes.status === null ||
@@ -983,7 +1089,7 @@ export async function runPublishCommand(args: PublishCommandArgs, runtime: CliRu
       status: { state: computed.state, description: computed.description },
       briefMarkdown,
       gate,
-      token,
+      token: activeToken,
       commentKey,
       ...(expectedCommentAuthor !== undefined ? { expectedCommentAuthor } : {}),
       ...(args.artifactName !== undefined ? { artifactName: args.artifactName } : {}),

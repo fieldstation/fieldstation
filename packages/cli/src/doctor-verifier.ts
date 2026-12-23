@@ -5,7 +5,12 @@
 // Strictly non-destructive: never reads, writes, or prints keyring secrets.
 
 import { containsPersonalData, containsSecret } from "@fieldstationsh/github";
-import { createSecretStore, findChromiumExecutable } from "@fieldstationsh/verifier";
+import {
+  createSecretStore,
+  findChromiumExecutable,
+  SECRET_HELPER_ENV_VAR,
+  validateHelperExecutablePath,
+} from "@fieldstationsh/verifier";
 
 import type { DoctorCheck, DoctorExec, DoctorRuntime } from "./doctor-command.ts";
 
@@ -55,53 +60,36 @@ export function runVerifierDoctorChecks(options: {
     });
   }
 
-  // 2. OS keyring backend availability (never reads or prints any stored secret)
-  const store = createSecretStore("doctor-probe", {
-    env: options.env,
-    platform: options.platform,
-  });
-  if (options.platform === "darwin") {
-    const securityPath = "/usr/bin/security";
-    const hasSecurity = options.fileExists(securityPath);
-    const keychainProbe = hasSecurity ? options.exec(securityPath, ["default-keychain"], { env: options.env }) : null;
-    if (hasSecurity && keychainProbe !== null && keychainProbe.errorCode === undefined && keychainProbe.status === 0) {
-      checks.push({
-        group: "verifier",
-        id: "keyring",
-        status: "pass",
-        required: false,
-        detail: `${store.backend} available (${securityPath})`,
-      });
-    } else if (hasSecurity) {
-      checks.push({
-        group: "verifier",
-        id: "keyring",
-        status: "warn",
-        required: false,
-        detail: `${store.backend} binary found, but default keychain is unavailable or locked`,
-        fix: "Unlock your macOS login keychain before running `fst creds`",
-      });
-    } else {
-      checks.push({
-        group: "verifier",
-        id: "keyring",
-        status: "warn",
-        required: false,
-        detail: `${store.backend} unavailable (${securityPath} not found)`,
-        fix: "Ensure macOS Keychain CLI (/usr/bin/security) is available",
-      });
+  // 2. Secret store / OS keyring backend availability (never reads or prints any stored secret,
+  // and never invokes external user-presence helpers during `fst doctor`).
+  const rawSecretHelper = options.env[SECRET_HELPER_ENV_VAR];
+  if (rawSecretHelper !== undefined && rawSecretHelper.trim().length > 0) {
+    let helperPath: string | null = null;
+    try {
+      helperPath = validateHelperExecutablePath(rawSecretHelper, SECRET_HELPER_ENV_VAR);
+    } catch {
+      helperPath = null;
     }
-  } else if (options.platform === "linux") {
-    const customTool = options.env.FIELDSTATION_SECRET_TOOL?.trim();
-    const tool = customTool && customTool.startsWith("/") ? customTool : "secret-tool";
-    const probe = options.exec(tool, ["--version"], { env: options.env });
-    if (probe.errorCode === undefined && probe.status === 0) {
+    if (helperPath === null) {
+      checks.push({
+        group: "verifier",
+        id: "keyring",
+        status: "warn",
+        required: false,
+        detail: `${SECRET_HELPER_ENV_VAR} is invalid (must be an absolute executable path)`,
+        fix: `Set ${SECRET_HELPER_ENV_VAR} to an absolute executable path or unset it to use the default OS keyring`,
+      });
+    } else if (options.fileExists(helperPath)) {
+      const store = createSecretStore("doctor-probe", {
+        env: options.env,
+        platform: options.platform,
+      });
       checks.push({
         group: "verifier",
         id: "keyring",
         status: "pass",
         required: false,
-        detail: `${store.backend} available (${safePathForDisplay(tool)})`,
+        detail: `${store.backend} configured via ${SECRET_HELPER_ENV_VAR} (${safePathForDisplay(helperPath)})`,
       });
     } else {
       checks.push({
@@ -109,19 +97,78 @@ export function runVerifierDoctorChecks(options: {
         id: "keyring",
         status: "warn",
         required: false,
-        detail: `${store.backend} unavailable (${safePathForDisplay(tool)} not runnable)`,
-        fix: "Install libsecret-tools (Debian/Ubuntu) or libsecret (Fedora)",
+        detail: `${SECRET_HELPER_ENV_VAR} target not found (${safePathForDisplay(helperPath)})`,
+        fix: `Create or install the executable at ${safePathForDisplay(helperPath)}, or unset ${SECRET_HELPER_ENV_VAR}`,
       });
     }
   } else {
-    checks.push({
-      group: "verifier",
-      id: "keyring",
-      status: "warn",
-      required: false,
-      detail: `OS keyring backend ${store.backend}`,
-      fix: "Local credential storage requires macOS Keychain or Linux libsecret",
+    const store = createSecretStore("doctor-probe", {
+      env: options.env,
+      platform: options.platform,
     });
+    if (options.platform === "darwin") {
+      const securityPath = "/usr/bin/security";
+      const hasSecurity = options.fileExists(securityPath);
+      const keychainProbe = hasSecurity ? options.exec(securityPath, ["default-keychain"], { env: options.env }) : null;
+      if (hasSecurity && keychainProbe !== null && keychainProbe.errorCode === undefined && keychainProbe.status === 0) {
+        checks.push({
+          group: "verifier",
+          id: "keyring",
+          status: "pass",
+          required: false,
+          detail: `${store.backend} available (${securityPath})`,
+        });
+      } else if (hasSecurity) {
+        checks.push({
+          group: "verifier",
+          id: "keyring",
+          status: "warn",
+          required: false,
+          detail: `${store.backend} binary found, but default keychain is unavailable or locked`,
+          fix: "Unlock your macOS login keychain before running `fst creds`",
+        });
+      } else {
+        checks.push({
+          group: "verifier",
+          id: "keyring",
+          status: "warn",
+          required: false,
+          detail: `${store.backend} unavailable (${securityPath} not found)`,
+          fix: "Ensure macOS Keychain CLI (/usr/bin/security) is available",
+        });
+      }
+    } else if (options.platform === "linux") {
+      const customTool = options.env.FIELDSTATION_SECRET_TOOL?.trim();
+      const tool = customTool && customTool.startsWith("/") ? customTool : "secret-tool";
+      const probe = options.exec(tool, ["--version"], { env: options.env });
+      if (probe.errorCode === undefined && probe.status === 0) {
+        checks.push({
+          group: "verifier",
+          id: "keyring",
+          status: "pass",
+          required: false,
+          detail: `${store.backend} available (${safePathForDisplay(tool)})`,
+        });
+      } else {
+        checks.push({
+          group: "verifier",
+          id: "keyring",
+          status: "warn",
+          required: false,
+          detail: `${store.backend} unavailable (${safePathForDisplay(tool)} not runnable)`,
+          fix: "Install libsecret-tools (Debian/Ubuntu) or libsecret (Fedora)",
+        });
+      }
+    } else {
+      checks.push({
+        group: "verifier",
+        id: "keyring",
+        status: "warn",
+        required: false,
+        detail: `OS keyring backend ${store.backend}`,
+        fix: `Local credential storage requires macOS Keychain, Linux libsecret, or ${SECRET_HELPER_ENV_VAR}`,
+      });
+    }
   }
 
   // 3. Installed agent CLIs (claude, codex, gemini)

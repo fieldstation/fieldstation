@@ -458,4 +458,62 @@ describe("fst doctor", () => {
     assert.equal(missingCfg.code, 1);
     assert.equal((JSON.parse(missingCfg.stdout) as DoctorJsonOutput).checks.find((c) => c.id === "config")?.status, "fail");
   });
+
+  test("fst doctor checks FIELDSTATION_SECRET_HELPER non-destructively without executing it", async () => {
+    const repo = makeTempRepo("doctor-secret-helper");
+    let invokedHelper = false;
+    const baseExec = createMockDoctorExec();
+    const exec: DoctorExec = (cmd, args, opts) => {
+      if (cmd.includes("secret-helper")) invokedHelper = true;
+      return baseExec(cmd, args, opts);
+    };
+
+    const okRes = await runCli(["doctor", "--json"], {
+      cwd: repo,
+      env: {
+        FIELDSTATION_SECRET_HELPER: "/usr/local/bin/fst-secret-helper",
+        FIELDSTATION_GITHUB_TOKEN_HELPER: "/usr/local/bin/fst-gh-token-helper",
+      },
+      doctorRuntime: {
+        nodeVersion: "24.4.0",
+        platform: "darwin",
+        exec,
+        fileExists: (p) => p === "/usr/local/bin/fst-secret-helper" || p === "/usr/local/bin/fst-gh-token-helper",
+        findChromium: () => "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      } satisfies DoctorRuntime,
+    });
+    assert.equal(okRes.code, 0);
+    assert.equal(invokedHelper, false, "fst doctor must never execute FIELDSTATION_SECRET_HELPER");
+    const okParsed = JSON.parse(okRes.stdout) as DoctorJsonOutput;
+    const keyringPass = okParsed.checks.find((c) => c.id === "keyring");
+    assert.equal(keyringPass?.status, "pass");
+    assert.match(keyringPass?.detail ?? "", /external helper \(fst-secret-helper\)/);
+    const ghAuthPass = okParsed.checks.find((c) => c.id === "github-auth");
+    assert.equal(ghAuthPass?.status, "pass");
+    assert.match(ghAuthPass?.detail ?? "", /FIELDSTATION_GITHUB_TOKEN_HELPER/);
+
+    const invalidRes = await runCli(["doctor", "--json"], {
+      cwd: repo,
+      env: {
+        GITHUB_TOKEN: "tok",
+        FIELDSTATION_SECRET_HELPER: "./relative-helper",
+        FIELDSTATION_GITHUB_TOKEN_HELPER: "./relative-gh-helper",
+      },
+      doctorRuntime: {
+        nodeVersion: "24.4.0",
+        platform: "darwin",
+        exec,
+        fileExists: () => false,
+        findChromium: () => null,
+      } satisfies DoctorRuntime,
+    });
+    assert.equal(invalidRes.code, 0);
+    const invalidParsed = JSON.parse(invalidRes.stdout) as DoctorJsonOutput;
+    const keyringWarn = invalidParsed.checks.find((c) => c.id === "keyring");
+    assert.equal(keyringWarn?.status, "warn");
+    assert.match(keyringWarn?.detail ?? "", /FIELDSTATION_SECRET_HELPER is invalid/);
+    const ghAuthWarn = invalidParsed.checks.find((c) => c.id === "github-auth");
+    assert.equal(ghAuthWarn?.status, "warn");
+    assert.match(ghAuthWarn?.detail ?? "", /FIELDSTATION_GITHUB_TOKEN_HELPER is invalid/);
+  });
 });

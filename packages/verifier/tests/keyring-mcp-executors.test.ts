@@ -11,6 +11,7 @@ import { validateEvidenceBundle } from "@fieldstationsh/core";
 import {
   CLAUDE_CODE_ADAPTER_ID,
   ClaudeCodeAdapter,
+  CommandSecretStore,
   CredentialBlindHarness,
   FIELDSTATION_MCP_TOOLS,
   FieldstationMcpServer,
@@ -19,6 +20,8 @@ import {
   MemorySecretStore,
   OWN_AGENT_ADAPTER_ID,
   OwnAgentAdapter,
+  SECRET_HELPER_ENV_VAR,
+  SECRET_HELPER_SCHEMA,
   SHOWN_IN_FRAME_EXPR,
   createDefaultExecutorRegistry,
   createSecretStore,
@@ -175,6 +178,139 @@ describe("OS keyring secret stores (keyring.ts)", () => {
       headers: { "X-Key": "val" },
     });
     await assert.rejects(() => loadAccessFromKeyring(mem, "../escape"), /Invalid credential slot/);
+  });
+
+  test("CommandSecretStore uses stdin JSON protocol (zero argv secrets), redacts stderr errors, and fails closed on invalid paths", async () => {
+    const calls: { cmd: string; args: readonly string[]; stdin?: string; timeoutMs?: number }[] = [];
+    const backing = new Map<string, string>();
+    const runner: CommandRunner = async (cmd, args, opts) => {
+      calls.push({
+        cmd,
+        args,
+        ...(opts?.stdin !== undefined ? { stdin: opts.stdin } : {}),
+        ...(opts?.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      });
+      const req = JSON.parse(opts?.stdin ?? "{}") as {
+        schema: string;
+        action: string;
+        scope: string;
+        key: string;
+        value?: string;
+      };
+      assert.equal(req.schema, SECRET_HELPER_SCHEMA);
+      assert.equal(req.scope, "acme");
+      if (req.action === "set") {
+        backing.set(req.key, req.value ?? "");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (req.action === "get") {
+        if (!backing.has(req.key)) {
+          return { code: 0, stdout: JSON.stringify({ schema: SECRET_HELPER_SCHEMA, found: false }), stderr: "" };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({ schema: SECRET_HELPER_SCHEMA, found: true, value: backing.get(req.key) }),
+          stderr: "",
+        };
+      }
+      if (req.action === "delete") {
+        backing.delete(req.key);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "unknown action" };
+    };
+
+    const store = createSecretStore("acme", {
+      platform: "darwin",
+      env: { [SECRET_HELPER_ENV_VAR]: "/usr/local/bin/fst-touchid-helper" },
+      runner,
+    });
+    assert.ok(store instanceof CommandSecretStore);
+    assert.equal(store.backend, "external helper (fst-touchid-helper)");
+
+    assert.equal(await store.get("slot:staging"), null);
+    await saveAccessToKeyring(store, "staging", {
+      basicAuth: { username: "qa-user", password: "SuperSecretPassword!42" },
+    });
+    // Zero secrets or keys may ever appear in process argv
+    for (const c of calls) {
+      assert.deepEqual(c.args, []);
+      assert.equal(c.cmd, "/usr/local/bin/fst-touchid-helper");
+    }
+    const loaded = await loadAccessFromKeyring(store, "staging");
+    assert.deepEqual(loaded, {
+      basicAuth: { username: "qa-user", password: "SuperSecretPassword!42" },
+    });
+    await store.delete("slot:staging");
+    assert.equal(await store.get("slot:staging"), null);
+
+    // Plain-text stdout and exit 44 not-found are also supported
+    const plainStore = new CommandSecretStore("acme", "/usr/local/bin/op-wrap", {
+      runner: async (_cmd, _args, opts) => {
+        const req = JSON.parse(opts?.stdin ?? "{}") as { key: string };
+        if (req.key === "missing") return { code: 44, stdout: "", stderr: "not found" };
+        return { code: 0, stdout: "plain-secret-value\n", stderr: "" };
+      },
+    });
+    assert.equal(await plainStore.get("missing"), null);
+    assert.equal(await plainStore.get("present"), "plain-secret-value");
+
+    // Non-zero stderr echoing nested JSON credentials or raw tokens must be redacted
+    const leakyStore = new CommandSecretStore("acme", "/usr/local/bin/leaky-helper", {
+      runner: async () => ({
+        code: 1,
+        stdout: "",
+        stderr:
+          'Touch ID denied while storing {"basicAuth":{"username":"qa","password":"LeakedPassword999!"}} token ghp_1234567890abcdefghij1234567890',
+      }),
+    });
+    await assert.rejects(
+      () =>
+        leakyStore.set(
+          "slot:staging",
+          JSON.stringify({ basicAuth: { username: "qa", password: "LeakedPassword999!" } }),
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Touch ID denied while storing/);
+        assert.equal(err.message.includes("LeakedPassword999!"), false, "nested password must be redacted");
+        assert.equal(err.message.includes("ghp_1234567890abcdefghij1234567890"), false, "token must be redacted");
+        assert.equal(err.message.includes("12345678"), false, "token substrings must not leak through character-splitting");
+        assert.equal(err.message.includes("[RED[REDACTED]CTED]"), false, "[REDACTED] marker must remain intact");
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      },
+    );
+
+    // Malformed envelope fails closed without echoing stdout
+    const badEnvelopeStore = new CommandSecretStore("acme", "/usr/local/bin/bad-env", {
+      runner: async () => ({
+        code: 0,
+        stdout: JSON.stringify({ schema: SECRET_HELPER_SCHEMA, found: true, value: 12345 }),
+        stderr: "",
+      }),
+    });
+    await assert.rejects(() => badEnvelopeStore.get("slot:staging"), /malformed fieldstation-secret-helper\/1/);
+
+    // ENOENT gives actionable hint
+    const enoentStore = new CommandSecretStore("acme", "/usr/local/bin/missing-helper", {
+      runner: async () => {
+        const e = new Error("spawn ENOENT") as NodeJS.ErrnoException;
+        e.code = "ENOENT";
+        throw e;
+      },
+    });
+    await assert.rejects(() => enoentStore.get("slot:staging"), /could not be executed \(ENOENT\)/);
+
+    // Relative or control-char FIELDSTATION_SECRET_HELPER fails closed (never silently falls back to OS Keychain)
+    assert.throws(
+      () => createSecretStore("acme", { platform: "darwin", env: { [SECRET_HELPER_ENV_VAR]: "./local-helper" } }),
+      /must be an absolute path/,
+    );
+    assert.throws(
+      () => createSecretStore("acme", { platform: "darwin", env: { [SECRET_HELPER_ENV_VAR]: "/bin/helper\n--bad" } }),
+      /must be an absolute path/,
+    );
   });
 });
 
