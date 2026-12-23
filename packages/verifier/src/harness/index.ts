@@ -5,6 +5,7 @@ export {
   normalizeOrigin,
   type AccessSettings,
   type FetchCdpClient,
+  type FormLoginCredentials,
   type HeaderEntry,
   type OriginStorageEntry,
   type SessionCookie,

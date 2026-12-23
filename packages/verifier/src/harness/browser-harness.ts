@@ -21,7 +21,13 @@ import {
   accessSecrets,
   normalizeOrigin,
   type AccessSettings,
+  type FormLoginCredentials,
 } from "./access.ts";
+import {
+  executeFormLoginStep,
+  type FormLoginProfileConfig,
+  type FormLoginResult,
+} from "../form-login.ts";
 import {
   BuildTracker,
   DEFAULT_BUILD_META_TAG,
@@ -286,6 +292,7 @@ export class CredentialBlindHarness implements BrowserDriver {
   #currentUrl = "about:blank";
   #lastNavStatus: number | null = null;
   #loadWaiters: (() => void)[] = [];
+  #suppressRecording = false;
 
   readonly #captures: HarnessCapture[] = [];
   readonly #consoleLogs: RedactedConsoleEntry[] = [];
@@ -402,6 +409,7 @@ export class CredentialBlindHarness implements BrowserDriver {
     this.#transport.on(
       "Runtime.consoleAPICalled",
       (params) => {
+        if (this.#suppressRecording) return;
         const level = typeof params.type === "string" ? params.type : "log";
         const args = Array.isArray(params.args) ? params.args : [];
         const rawText = args
@@ -426,6 +434,7 @@ export class CredentialBlindHarness implements BrowserDriver {
     this.#transport.on(
       "Network.requestWillBeSent",
       (params) => {
+        if (this.#suppressRecording) return;
         const requestId = typeof params.requestId === "string" ? params.requestId : "";
         const req = params.request as { url?: unknown; method?: unknown } | undefined;
         if (requestId === "" || typeof req?.url !== "string") return;
@@ -461,9 +470,13 @@ export class CredentialBlindHarness implements BrowserDriver {
           params.type === "Document" &&
           (this.#mainFrameId === null || frameId === null || frameId === this.#mainFrameId);
         if (isMainDoc && status !== null) {
+          if (this.#mainFrameId === null && frameId !== null) {
+            this.#mainFrameId = frameId;
+          }
           this.#lastNavStatus = status;
           if (typeof res?.url === "string") this.#currentUrl = res.url;
         }
+        if (this.#suppressRecording) return;
         const existing = this.#networkMap.get(requestId);
         if (existing !== undefined) {
           this.#networkMap.set(requestId, {
@@ -480,6 +493,77 @@ export class CredentialBlindHarness implements BrowserDriver {
     );
 
     this.#started = true;
+  }
+
+  /**
+   * Executes a credential-blind HTML form sign-in step BEFORE any agent connects or
+   * any replay frames are recorded. Suppresses and clears all login-step console,
+   * network, and replay artifacts so login DOM/inputs never leak (Hard Invariant #5).
+   */
+  async performFormLogin(
+    config: FormLoginProfileConfig,
+    credentials: FormLoginCredentials,
+    options: { readonly timeoutMs?: number; readonly pollIntervalMs?: number } = {},
+  ): Promise<FormLoginResult> {
+    this.#assertReady();
+    this.#suppressRecording = true;
+    try {
+      const result = await executeFormLoginStep({
+        transport: this.#transport,
+        sessionId: this.#sessionId!,
+        allowedOrigins: this.allowedOrigins,
+        config,
+        credentials,
+        registerSecrets: (secrets) => this.#redactor.add(secrets),
+        getLastDocStatus: () => ({ status: this.#lastNavStatus, url: this.#currentUrl }),
+        resetLastDocStatus: () => {
+          this.#lastNavStatus = null;
+        },
+        setMainFrameId: (frameId) => {
+          this.#mainFrameId = frameId;
+        },
+        prepareLoadWait: () => {
+          let loaded = false;
+          let resolveWait: (() => void) | null = null;
+          const onLoad = () => {
+            loaded = true;
+            resolveWait?.();
+            resolveWait = null;
+          };
+          this.#loadWaiters.push(onLoad);
+          return {
+            isLoaded: () => loaded,
+            wait: (timeoutMs) =>
+              loaded
+                ? Promise.resolve()
+                : new Promise<void>((resolve) => {
+                    const timer = setTimeout(() => {
+                      resolveWait = null;
+                      resolve();
+                    }, timeoutMs);
+                    resolveWait = () => {
+                      clearTimeout(timer);
+                      resolve();
+                    };
+                  }),
+            cleanup: () => {
+              const idx = this.#loadWaiters.indexOf(onLoad);
+              if (idx >= 0) this.#loadWaiters.splice(idx, 1);
+            },
+          };
+        },
+        ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        ...(options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {}),
+        now: this.#now,
+      });
+      await this.#refreshSessionSecrets();
+      return result;
+    } finally {
+      this.#suppressRecording = false;
+      this.#consoleLogs.length = 0;
+      this.#networkMap.clear();
+      this.#lastNavStatus = null;
+    }
   }
 
   async navigate(rawUrl: string): Promise<NavigateResult> {

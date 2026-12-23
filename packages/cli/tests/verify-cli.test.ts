@@ -811,6 +811,192 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     assert.equal(readFileSync(interactiveOut.bundlePath, "utf8").includes("captured-interactive-secret-1234"), false);
   });
 
+  test("executes declarative formLogin before agent connects and fails closed as blocked-or-not-assessed on failure (#31)", async () => {
+    const tenantDir = join(dir, "tenant-form-verify");
+    const cfgPath = join(dir, "form-login-fieldstation.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: "1",
+        profiles: {
+          staging: {
+            origin: "https://staging.example.com",
+            formLogin: {
+              url: "/login",
+              usernameSelector: "#email",
+              passwordSelector: "#password",
+              submitSelector: "#submit",
+              postLoginUrl: "/dashboard",
+              postLoginSelector: "#app-ready",
+            },
+          },
+        },
+      }),
+    );
+
+    const store = new MemorySecretStore();
+
+    // 1. Missing formLogin credentials in slot -> blocked-or-not-assessed before launching Chrome or agent
+    let agentInvoked = false;
+    const missingCreds = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--config",
+        cfgPath,
+        "--profile",
+        "staging",
+        "--tenant",
+        tenantDir,
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-form-missing",
+          secretStore: store,
+          now: () => "2026-12-23T12:00:00Z",
+          sessionDriver: async () => {
+            agentInvoked = true;
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "ok", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(missingCreds.code, 1);
+    assert.equal(agentInvoked, false);
+    const missingOut = JSON.parse(missingCreds.stdout) as {
+      grade: { claim: string };
+      sessionBlocked: boolean;
+      bundlePath: string;
+    };
+    assert.equal(missingOut.grade.claim, "blocked-or-not-assessed");
+    assert.equal(missingOut.sessionBlocked, true);
+
+    // 2. Valid formLogin credentials -> executes before agent, excludes login trace from replay/bundle
+    await saveAccessToKeyring(store, "staging-form", {
+      allowedOrigins: ["https://staging.example.com"],
+      formLogin: { username: "qa@staging.test", password: "SecretFormPassword!99" },
+    });
+
+    const events: string[] = [];
+    const formListeners = new Map<string, ((p: Record<string, unknown>, s?: string) => void)[]>();
+    let currentUrl = "about:blank";
+    let submitted = false;
+    const formTransport: CdpTransport = {
+      async send(method, params = {}, sessionId) {
+        if (method === "Target.createBrowserContext") return { browserContextId: "ctx-1" };
+        if (method === "Target.createTarget") return { targetId: "t-1" };
+        if (method === "Target.attachToTarget") return { sessionId: "s-1" };
+        if (method === "Page.navigate") {
+          currentUrl = String(params.url ?? "about:blank");
+          events.push(`nav:${currentUrl}`);
+          for (const fn of formListeners.get("Network.responseReceived") ?? []) {
+            fn({ requestId: "r-doc", frameId: "f-1", type: "Document", response: { url: currentUrl, status: 200 } }, sessionId);
+          }
+          return { frameId: "f-1" };
+        }
+        if (method === "Input.insertText") {
+          events.push("insertText");
+          return {};
+        }
+        if (method === "Page.captureScreenshot") {
+          return { data: Buffer.from("form-verified-png").toString("base64") };
+        }
+        if (method === "Runtime.evaluate") {
+          const expr = String(params.expression ?? "");
+          if (expr === SHOWN_IN_FRAME_EXPR) return { result: { value: "Authenticated dashboard" } };
+          if (expr.includes("querySelectorAll('meta')")) {
+            return { result: { value: { url: currentUrl, contents: [HEAD_SHA] } } };
+          }
+          if (expr.includes("localStorage.length")) return { result: { value: [] } };
+          if (expr.includes("HTMLInputElement.prototype")) return { result: { value: true } };
+          if (expr.includes("el.click()")) {
+            submitted = true;
+            currentUrl = "https://staging.example.com/dashboard";
+            events.push("submit-clicked");
+            return { result: { value: true } };
+          }
+          if (expr.includes("selectorPresent")) {
+            return { result: { value: { origin: "https://staging.example.com", href: currentUrl, selectorPresent: submitted } } };
+          }
+        }
+        return {};
+      },
+      on(method, listener) {
+        const list = formListeners.get(method) ?? [];
+        list.push(listener);
+        formListeners.set(method, list);
+      },
+      async close() {},
+    };
+
+    const formOkRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--config",
+        cfgPath,
+        "--profile",
+        "staging",
+        "--credential-slot",
+        "staging-form",
+        "--restricted",
+        "--tenant",
+        tenantDir,
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-form-ok",
+          secretStore: store,
+          transport: formTransport,
+          formLoginTimeoutMs: 1_000,
+          now: () => "2026-12-23T12:05:00Z",
+          sessionDriver: async ({ mcp }) => {
+            events.push("agent-started");
+            const shotResp = await mcp.handleRequest({
+              id: 1,
+              method: "tools/call",
+              params: { name: "screenshot", arguments: { label: "post-form-login" } },
+            });
+            const parsedShot = JSON.parse(
+              ((shotResp?.result as { content: { text: string }[] }).content[0]!).text,
+            ) as { sha256: string };
+            await mcp.handleRequest({
+              id: 2,
+              method: "tools/call",
+              params: {
+                name: "report_check",
+                arguments: {
+                  id: "chk-form",
+                  text: "Authenticated dashboard renders",
+                  source: "ticket",
+                  outcome: "passed",
+                  basis: "seen",
+                  evidence_hashes: [parsedShot.sha256],
+                },
+              },
+            });
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "verified", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(formOkRes.code, 0, formOkRes.stderr);
+    assert.ok(events.indexOf("submit-clicked") < events.indexOf("agent-started"), "form login must complete before agent connects");
+    const formOkOut = JSON.parse(formOkRes.stdout) as { bundlePath: string; replayPath: string };
+    const formReplayRaw = readFileSync(formOkOut.replayPath, "utf8");
+    const formBundleRaw = readFileSync(formOkOut.bundlePath, "utf8");
+    assert.equal(formReplayRaw.includes("/login"), false, "login URL must not appear in replay.json");
+    assert.equal(formReplayRaw.includes("SecretFormPassword!99"), false);
+    assert.equal(formReplayRaw.includes("qa@staging.test"), false);
+    assert.equal(formBundleRaw.includes("SecretFormPassword!99"), false);
+  });
+
   test("AGENTS.md DAG: only lazy-loaded local CLI commands import @fieldstationsh/verifier", () => {
     const cliSrcDir = new URL("../src/", import.meta.url);
     const cliFiles = readdirSync(cliSrcDir, { recursive: true, encoding: "utf8" }).filter((f) => f.endsWith(".ts"));

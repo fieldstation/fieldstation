@@ -20,6 +20,10 @@ import {
 } from "@fieldstationsh/core";
 
 import {
+  FormLoginError,
+  type FormLoginProfileConfig,
+} from "./form-login.ts";
+import {
   CredentialBlindHarness,
   DEFAULT_BUILD_META_TAG,
   REDACTED,
@@ -63,6 +67,8 @@ export interface DeterministicRetestOptions {
   readonly buildMetaTag?: string | undefined;
   readonly access?: AccessSettings | undefined;
   readonly credentialSlot?: string | undefined;
+  readonly formLogin?: FormLoginProfileConfig | undefined;
+  readonly formLoginTimeoutMs?: number | undefined;
   readonly capturesDir?: string | undefined;
   readonly actorId: string;
   /** Optional deterministic visible-text assertions that must appear during replay to claim `fixed`. */
@@ -242,8 +248,55 @@ export async function runDeterministicRetest(
 
     await harness.start();
 
+    // Execute declarative credential-blind HTML form sign-in BEFORE replaying any frames.
+    if (options.formLogin !== undefined) {
+      const hintOrigin = [...allowedOrigins][0] ?? "";
+      const slotArg = options.credentialSlot ?? "<slot>";
+      if (options.access?.formLogin === undefined) {
+        hadBlock = true;
+        sessionRejected = true;
+        sessionHint = `Store formLogin credentials via \`fst creds set ${slotArg} --origin ${hintOrigin}\` and pass \`--credential-slot ${slotArg}\`.`;
+        const msg = `Profile requires formLogin, but no formLogin credentials were provided in slot ${JSON.stringify(slotArg)}. ${sessionHint}`;
+        pushLimit("lim-form-login-failed", msg);
+        steps.push({
+          seq: 1,
+          action: "navigate",
+          status: "blocked",
+          detail: msg,
+          captureSha256: null,
+          withheldReason: null,
+        });
+      } else {
+        try {
+          await harness.performFormLogin(
+            options.formLogin,
+            options.access.formLogin,
+            options.formLoginTimeoutMs !== undefined ? { timeoutMs: options.formLoginTimeoutMs } : {},
+          );
+        } catch (e) {
+          hadBlock = true;
+          sessionRejected = true;
+          const reason =
+            e instanceof FormLoginError
+              ? e.message
+              : harness.redactText(e instanceof Error ? e.message : String(e));
+          sessionHint = `Verify formLogin selectors in .fieldstation.json and credentials in slot \`${slotArg}\` (\`fst creds set ${slotArg} --origin ${hintOrigin}\`).`;
+          const msg = `Form sign-in failed: ${reason}. ${sessionHint}`;
+          pushLimit("lim-form-login-failed", msg);
+          steps.push({
+            seq: 1,
+            action: "navigate",
+            status: "blocked",
+            detail: msg,
+            captureSha256: null,
+            withheldReason: null,
+          });
+        }
+      }
+    }
+
     let navigatedOnce = false;
-    for (const frame of replayManifest.frames) {
+    for (const frame of hadBlock ? [] : replayManifest.frames) {
       if (frame.action === "wait") {
         steps.push({
           seq: frame.seq,

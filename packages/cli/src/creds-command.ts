@@ -460,6 +460,7 @@ export async function runCredsCommand(
           : "unrestricted (bind with --origin recommended)";
       const parts = [
         summary.hasBasicAuth ? "basicAuth" : null,
+        summary.hasFormLogin ? "formLogin" : null,
         summary.headerNames.length > 0 ? `headers: ${summary.headerNames.join(", ")}` : null,
         summary.cookieCount > 0 ? `${summary.cookieCount} cookie(s)` : null,
         summary.storageOriginCount > 0
@@ -545,6 +546,7 @@ export async function runCredsCommand(
     backend: store.backend,
     allowedOrigins: validated.allowedOrigins ?? null,
     hasBasicAuth: validated.basicAuth !== undefined,
+    hasFormLogin: validated.formLogin !== undefined,
     headerNames: Object.keys(validated.headers ?? {}).sort(),
     cookieCount: validated.cookies?.length ?? 0,
     hiddenCredentialCount: countHiddenCredentials(validated),
