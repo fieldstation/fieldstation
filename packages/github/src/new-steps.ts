@@ -80,11 +80,20 @@ export function newSteps(entries: readonly LedgerEntry[], input: CollectedInput,
   ]);
 
   const actorDiffers: ActorDiffers[] = [];
-  const sameAsRecorded = (item: CollectedItem, where: string): boolean => {
+  const sameAsRecorded = (item: CollectedItem, where: string, replayed: boolean): boolean => {
     const was = recorded.get(keyOf(item));
     if (was === undefined) return false;
     const [now, then] = [JSON.parse(canonicalize(item)) as Record<string, unknown>, JSON.parse(canonicalize(was)) as Record<string, unknown>];
     if (isDeepStrictEqual(now, then)) return true;
+    // On a NEW step (not a replayed step), commit signature verification is mutable
+    // platform-computed metadata (keys can be uploaded/revoked later, and legacy ledgers
+    // predate it); keep the recorded commit entry as long as the commit's cryptographic
+    // identity (sha, tree, parents, at) matches. Replayed steps still enforce exact equality.
+    if (!replayed && item.type === 'commit') {
+      const { verification: _nowV, ...nowCore } = now;
+      const { verification: _thenV, ...thenCore } = then;
+      if (isDeepStrictEqual(nowCore, thenCore)) return true;
+    }
     const fields = actorFields[item.type].filter((f) => !isDeepStrictEqual(now[f], then[f]));
     if (fields.length > 0 && isDeepStrictEqual({ ...now, ...Object.fromEntries(fields.map((f) => [f, then[f]])) }, then)) {
       actorDiffers.push({ id: keyOf(item), fields });
@@ -99,7 +108,7 @@ export function newSteps(entries: readonly LedgerEntry[], input: CollectedInput,
     const where = `steps[${i}] (${step.id})`;
     if (!stepIds.has(step.id)) {
       if (step.kind === 'governance') steps.push(step);
-      else steps.push({ ...step, found: step.found.filter((item, j) => !sameAsRecorded(item, `${where}.found[${j}]`)) });
+      else steps.push({ ...step, found: step.found.filter((item, j) => !sameAsRecorded(item, `${where}.found[${j}]`, false)) });
       return;
     }
     // A replayed step: everything in it must be recorded as it is offered.
@@ -113,7 +122,7 @@ export function newSteps(entries: readonly LedgerEntry[], input: CollectedInput,
       return;
     }
     step.found.forEach((item, j) => {
-      if (!sameAsRecorded(item, `${where}.found[${j}]`)) throw new Error(`${where}: the step is already recorded, but ${keyOf(item)} isn't; the step offered differs from the one recorded`);
+      if (!sameAsRecorded(item, `${where}.found[${j}]`, true)) throw new Error(`${where}: the step is already recorded, but ${keyOf(item)} isn't; the step offered differs from the one recorded`);
     });
     const run = typed.find((e): e is TypedEntry<'collection'> => e.kind === 'collection' && e.run.id === step.id);
     if (step.kind === 'collection' && run !== undefined && canonicalize(step.unreached) !== canonicalize(run.unreached)) {
@@ -139,7 +148,14 @@ function asCollected(e: TypedEntry): CollectedItem | null {
     case 'participant':
       return { type: 'participant', id: e.id, role: e.role, actor: e.actor, source: e.source, detail: e.detail, at: e.at };
     case 'revision':
-      return { type: 'commit', sha: e.sha, tree: e.tree, parents: e.parents, at: e.at };
+      return {
+        type: 'commit',
+        sha: e.sha,
+        tree: e.tree,
+        parents: e.parents,
+        at: e.at,
+        ...(e.verification !== undefined ? { verification: e.verification } : {}),
+      };
     case 'changed-paths':
       return { type: 'changed-paths', id: e.id, revision: e.revision, mergeBase: e.mergeBase, source: e.source, complete: e.complete, paths: e.paths, at: e.at };
     case 'obligation':

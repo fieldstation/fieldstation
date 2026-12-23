@@ -1,3 +1,4 @@
+import { UNKNOWN_COMMIT_VERIFICATION } from '../input/collected.ts';
 import type { EvidenceSnapshot, TypedEntry } from '../ledger/entries.ts';
 import { skewToleranceSeconds } from '../ledger/ledger.ts';
 import type { Answer, CommitPresence, Fact, PolicyFacts, RequiredFacts } from './auditor-report.ts';
@@ -90,8 +91,8 @@ export function computeHandoffReport(read: ReadLedger): HandoffReport {
           facts: {
             head,
             readBy: { run: latestRun.run.id, start: latestRun.run.start, end: latestRun.run.end, ref: ref(latestRun) },
-            commit: headCommit === undefined ? null : { tree: headCommit.tree, at: headCommit.at, ref: ref(headCommit) },
-            revisions: revisions.map((r) => ({ sha: r.sha, tree: r.tree, at: r.at, ref: ref(r) })),
+            commit: headCommit === undefined ? null : { tree: headCommit.tree, at: headCommit.at, verification: headCommit.verification ?? UNKNOWN_COMMIT_VERIFICATION, ref: ref(headCommit) },
+            revisions: revisions.map((r) => ({ sha: r.sha, tree: r.tree, at: r.at, verification: r.verification ?? UNKNOWN_COMMIT_VERIFICATION, ref: ref(r) })),
             changedPaths: paths === undefined ? null : { paths: paths.paths.map((p) => p.path), complete: paths.complete, ref: ref(paths) },
           },
         };

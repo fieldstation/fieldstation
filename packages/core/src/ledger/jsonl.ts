@@ -1,5 +1,5 @@
 import { claims, evidenceBases, obligationAuthorities, provenances, revisionApplicabilities, sufficiencies } from '../evidence/dimensions.ts';
-import { runByValues } from '../input/collected.ts';
+import { COMMIT_VERIFICATION_REASON_RE, runByValues } from '../input/collected.ts';
 import { utcSeconds } from '../time/utc.ts';
 import type { SupportedDimensions } from './entries.ts';
 import { canonicalize } from './jcs.ts';
@@ -134,10 +134,38 @@ export function readLedger(text: string, deps: { readonly sha256Hex: (text: stri
       for (const k of bodyFields[kind]) if (!(k in o)) fail('missing-field', `a ${kind} entry has no ${k}`);
       // ADR 0011, 2026-10-20 amendment: runBy, only on the entries of an operator step's items, other than its actor.
       const declares = (runByKinds as readonly string[]).includes(kind) && (o.foundIn as { step?: unknown } | undefined)?.step === 'operator';
+      const allowsVerification = kind === 'revision';
       for (const k of Object.keys(o)) {
-        if (!(envelopeFields as readonly string[]).includes(k) && !bodyFields[kind].includes(k) && !(k === 'runBy' && declares)) fail('unexpected-field', `a ${kind} entry has no field ${k}`);
+        if (
+          !(envelopeFields as readonly string[]).includes(k) &&
+          !bodyFields[kind].includes(k) &&
+          !(k === 'runBy' && declares) &&
+          !(k === 'verification' && allowsVerification)
+        ) {
+          fail('unexpected-field', `a ${kind} entry has no field ${k}`);
+        }
       }
       if (declares && 'runBy' in o && !(runByValues as readonly unknown[]).includes(o.runBy)) fail('missing-field', `runBy ${JSON.stringify(o.runBy)} is neither ${runByValues.join(' nor ')}`);
+      if (allowsVerification && 'verification' in o) {
+        const v = o.verification;
+        if (typeof v !== 'object' || v === null || Array.isArray(v)) {
+          fail('missing-field', 'revision verification is not an object');
+        } else {
+          const rec = v as Record<string, unknown>;
+          const keys = Object.keys(rec);
+          for (const k of keys) {
+            if (k !== 'verified' && k !== 'reason') fail('unexpected-field', `revision verification has no field ${k}`);
+          }
+          if (!('verified' in rec) || (typeof rec.verified !== 'boolean' && rec.verified !== 'unknown')) {
+            fail('missing-field', 'revision verification.verified must be true, false, or "unknown"');
+          }
+          if (!('reason' in rec) || typeof rec.reason !== 'string' || !COMMIT_VERIFICATION_REASON_RE.test(rec.reason)) {
+            fail('missing-field', 'revision verification.reason must be a lowercase non-PII reason slug');
+          } else if (rec.verified === 'unknown' && rec.reason !== 'unknown') {
+            fail('missing-field', 'revision verification.reason must be "unknown" when verified is "unknown"');
+          }
+        }
+      }
     }
 
     let canonical: string | null = null;

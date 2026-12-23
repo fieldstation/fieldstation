@@ -148,4 +148,138 @@ describe("brief-format bounds, determinism, and sanitization", () => {
     // Wrapped in double-backtick fence (not single) and newline folded, so no bare @victim or unquoted marker
     assert.match(res.text, /``ci`<!-- fieldstation:brief:ci --> @victim``/);
   });
+
+  test("surfaces commit signature verification across --json, --full, and default brief without changing verdicts", () => {
+    const at = { basis: "platform-recorded", clock: "github", time: "2026-12-17T10:00:00Z" } as const;
+    const makeLedger = (verification?: { readonly verified: boolean | "unknown"; readonly reason: string }) =>
+      buildLedger(
+        {
+          change: { host: "github.com", owner: "acme", repo: "shop", number: 19 },
+          tenant: { id: "acme", governed: noGovernedInputs },
+          steps: [
+            {
+              kind: "collection",
+              id: "run-000000000001",
+              start: "2026-12-17T10:05:00Z",
+              end: "2026-12-17T10:05:05Z",
+              head: SHA_2,
+              found: [
+                { type: "actor", id: "act-000000000001", account: "user", app: null },
+                { type: "participant", id: "pa-author", role: "author", actor: "act-000000000001", source: "platform", detail: "PR author", at },
+                {
+                  type: "commit",
+                  sha: SHA_2,
+                  tree: TREE,
+                  parents: [BASE],
+                  at: { basis: "producer-reported", time: "2026-12-17T09:30:00Z" },
+                  ...(verification !== undefined ? { verification } : {}),
+                },
+              ],
+              unreached: [],
+            },
+          ],
+        },
+        { sha256Hex, recordedBy: "test" },
+      );
+
+    const signedLedger = makeLedger({ verified: true, reason: "valid" });
+    const unsignedLedger = makeLedger({ verified: false, reason: "unsigned" });
+    const expiredKeyLedger = makeLedger({ verified: false, reason: "expired_key" });
+    const missingLedger = makeLedger(undefined);
+
+    assert.deepEqual(buildAgentBrief(signedLedger).headSignature, { verified: true, reason: "valid" });
+    assert.equal(buildAgentBrief(signedLedger).landedSignature, null);
+    assert.deepEqual(buildAgentBrief(unsignedLedger).headSignature, { verified: false, reason: "unsigned" });
+    assert.deepEqual(buildAgentBrief(expiredKeyLedger).headSignature, { verified: false, reason: "expired_key" });
+    assert.deepEqual(buildAgentBrief(missingLedger).headSignature, { verified: "unknown", reason: "unknown" });
+
+    // Strictly informational: attention items are identical regardless of commit signature status
+    assert.deepEqual(buildAgentBrief(signedLedger).attention, buildAgentBrief(unsignedLedger).attention);
+    assert.deepEqual(buildAgentBrief(signedLedger).attention, buildAgentBrief(missingLedger).attention);
+
+    const signedHuman = formatLedgerOutput(signedLedger, { tier: "human" }).text;
+    assert.match(signedHuman, /\*\*Head:\*\* `bbbbbbb` · signed/);
+    assert.match(signedHuman, /\*\*Head signature \(informational\):\*\* `verified` \(`valid`\)/);
+
+    const unsignedHuman = formatLedgerOutput(unsignedLedger, { tier: "human" }).text;
+    assert.match(unsignedHuman, /\*\*Head:\*\* `bbbbbbb` · unsigned/);
+    assert.match(unsignedHuman, /\*\*Head signature \(informational\):\*\* `unverified` \(`unsigned`\)/);
+
+    const expiredHuman = formatLedgerOutput(expiredKeyLedger, { tier: "human" }).text;
+    assert.match(expiredHuman, /\*\*Head:\*\* `bbbbbbb` · unverified/);
+    assert.match(expiredHuman, /\*\*Head signature \(informational\):\*\* `unverified` \(`expired_key`\)/);
+
+    const missingHuman = formatLedgerOutput(missingLedger, { tier: "human" }).text;
+    assert.doesNotMatch(missingHuman, /· signed|· unsigned|· unverified/);
+    assert.match(missingHuman, /\*\*Head signature \(informational\):\*\* `unknown`/);
+
+    const signedFull = formatLedgerOutput(signedLedger, { tier: "full" }).text;
+    assert.match(signedFull, /signature `verified` \(`valid`\)/);
+
+    // Merged PR surfaces both headSignature and landedSignature in --json, default human, and --full
+    const mergedLedger = buildLedger(
+      {
+        change: { host: "github.com", owner: "acme", repo: "shop", number: 20 },
+        tenant: { id: "acme", governed: noGovernedInputs },
+        steps: [
+          {
+            kind: "collection",
+            id: "run-000000000001",
+            start: "2026-12-17T10:05:00Z",
+            end: "2026-12-17T10:05:05Z",
+            head: SHA_2,
+            found: [
+              { type: "actor", id: "act-000000000001", account: "user", app: null },
+              { type: "participant", id: "pa-author", role: "author", actor: "act-000000000001", source: "platform", detail: "PR author", at },
+              {
+                type: "commit",
+                sha: SHA_2,
+                tree: TREE,
+                parents: [BASE],
+                at: { basis: "producer-reported", time: "2026-12-17T09:30:00Z" },
+                verification: { verified: true, reason: "valid" },
+              },
+              {
+                type: "commit",
+                sha: SHA_1,
+                tree: TREE,
+                parents: [BASE],
+                at: { basis: "producer-reported", time: "2026-12-17T10:04:00Z" },
+                verification: { verified: false, reason: "unsigned" },
+              },
+              {
+                type: "merge",
+                id: "mg-20",
+                by: "act-000000000001",
+                headAtMerge: SHA_2,
+                landed: SHA_1,
+                method: "squash",
+                relation: "patch-equivalent-established",
+                at,
+              },
+            ],
+            unreached: [],
+          },
+        ],
+      },
+      { sha256Hex, recordedBy: "test" },
+    );
+    const mergedAgent = buildAgentBrief(mergedLedger);
+    assert.deepEqual(mergedAgent.headSignature, { verified: true, reason: "valid" });
+    assert.deepEqual(mergedAgent.landedSignature, { verified: false, reason: "unsigned" });
+    assert.deepEqual(mergedAgent.landed, {
+      sha: SHA_1,
+      method: "squash",
+      relation: "patch-equivalent-established",
+    });
+
+    const mergedHuman = formatLedgerOutput(mergedLedger, { tier: "human" }).text;
+    assert.match(mergedHuman, /\*\*Head:\*\* `bbbbbbb` · signed → \*\*Landed:\*\* `aaaaaaa`/);
+    assert.match(mergedHuman, /Merged head SHA:\*\* `b{40}` \(signature: `verified` \(`valid`\)\)/);
+    assert.match(mergedHuman, /Landed commit SHA:\*\* `a{40}` \(method: `squash`, relation: `patch-equivalent-established`, signature: `unverified` \(`unsigned`\)\)/);
+
+    const mergedFull = formatLedgerOutput(mergedLedger, { tier: "full" }).text;
+    assert.match(mergedFull, /signature `verified` \(`valid`\)/);
+    assert.match(mergedFull, /signature `unverified` \(`unsigned`\)/);
+  });
 });

@@ -1,5 +1,5 @@
 import { assertNever } from '../assert-never.ts';
-import type { Affects, EvidenceItem, Run, SourceTime } from '../input/collected.ts';
+import type { Affects, CommitVerification, EvidenceItem, Run, SourceTime } from '../input/collected.ts';
 import type { RanOn } from '../ledger/ran-on.ts';
 import { utcSeconds } from '../time/utc.ts';
 import type {
@@ -657,6 +657,12 @@ function assertsShown(e: EvidenceAtApprovalFacts['evidence'][number]): string | 
 
 export function code(s: string): string {
   return `\`${s}\``;
+}
+
+export function formatCommitSignature(sig: CommitVerification): string {
+  if (sig.verified === true) return `signature ${code('verified')} (${code(sig.reason)})`;
+  if (sig.verified === false) return `signature ${code('unverified')} (${code(sig.reason)})`;
+  return `signature ${code('unknown')}`;
 }
 
 export function text(s: string): string {

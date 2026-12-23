@@ -4,7 +4,7 @@ import { utcSeconds } from '../time/utc.ts';
 import { globProblem } from '../ledger/glob.ts';
 import { derivedClaimPrefix } from '../ledger/claims.ts';
 import { derivedIdPrefix, PolicyTracker, type PolicyList } from '../ledger/policy.ts';
-import { affectsKinds, claimsPlaces, runByValues, statusOutcome, statusStates, unreachedResults, type ClaimsPlace, type CollectedInput, type Policy, type StatusState } from './collected.ts';
+import { COMMIT_VERIFICATION_REASON_RE, affectsKinds, claimsPlaces, runByValues, statusOutcome, statusStates, unreachedResults, type ClaimsPlace, type CollectedInput, type Policy, type StatusState } from './collected.ts';
 
 // Checks the CLI's collected input before core builds a ledger from it. The input
 // is untrusted data: this checks shapes and closed values, that every reference
@@ -64,6 +64,10 @@ const itemFields: Readonly<Record<string, readonly string[]>> = {
   'risk-accepted': ['type', 'id', 'obligation', 'actor', 'scope', 'reason', 'at'],
   correction: ['type', 'id', 'corrects', 'action', 'actor', 'reason', 'at'],
   merge: ['type', 'id', 'by', 'headAtMerge', 'landed', 'method', 'relation', 'at'],
+};
+
+const itemOptionalFields: Readonly<Record<string, readonly string[]>> = {
+  commit: ['verification'],
 };
 
 /**
@@ -138,9 +142,9 @@ class Problems {
     }
     return v;
   }
-  keys(o: Record<string, unknown>, allowed: readonly string[], path: string): void {
-    for (const k of Object.keys(o)) if (!allowed.includes(k)) this.add(`${path}.${k}`, 'unexpected field');
-    for (const k of allowed) if (!(k in o)) this.add(`${path}.${k}`, 'missing');
+  keys(o: Record<string, unknown>, required: readonly string[], path: string, optional: readonly string[] = []): void {
+    for (const k of Object.keys(o)) if (!required.includes(k) && !optional.includes(k)) this.add(`${path}.${k}`, 'unexpected field');
+    for (const k of required) if (!(k in o)) this.add(`${path}.${k}`, 'missing');
   }
 }
 
@@ -461,7 +465,7 @@ export function validateCollectedInput(value: unknown, recorded?: RecordedBefore
       const type = p.oneOf(item.type, Object.keys(itemFields), `${ip}.type`);
       const fields = itemFields[type];
       if (fields === undefined) return;
-      p.keys(item, fields, ip);
+      p.keys(item, fields, ip, itemOptionalFields[type] ?? []);
       if (kind === 'operator' && !operatorOnly.includes(type) && !operatorAlso.includes(type)) p.add(ip, `an operator action can't record a ${type}`);
       if (kind === 'collection' && operatorOnly.includes(type)) p.add(ip, `a ${type} comes from an operator action, not a collection run`);
       if ('at' in item) sourceTime(p, item.at, `${ip}.at`);
@@ -490,6 +494,21 @@ export function validateCollectedInput(value: unknown, recorded?: RecordedBefore
         const c = p.sha(item.sha, `${ip}.sha`);
         p.sha(item.tree, `${ip}.tree`);
         p.array(item.parents, `${ip}.parents`).forEach((x, i) => p.sha(x, `${ip}.parents[${i}]`));
+        if ('verification' in item) {
+          const vp = `${ip}.verification`;
+          const v = p.object(item.verification, vp);
+          if (v !== null) {
+            p.keys(v, ['verified', 'reason'], vp);
+            if (typeof v.verified !== 'boolean' && v.verified !== 'unknown') {
+              p.add(`${vp}.verified`, 'expected true, false, or "unknown"');
+            }
+            if (typeof v.reason !== 'string' || !COMMIT_VERIFICATION_REASON_RE.test(v.reason)) {
+              p.add(`${vp}.reason`, 'expected a lowercase non-PII verification reason slug');
+            } else if (v.verified === 'unknown' && v.reason !== 'unknown') {
+              p.add(`${vp}.reason`, 'reason must be "unknown" when verified is "unknown"');
+            }
+          }
+        }
         if (seen.commits.has(c)) p.add(`${ip}.sha`, `duplicate commit ${c}`);
         seen.commits.add(c);
         return;

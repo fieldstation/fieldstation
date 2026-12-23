@@ -1,5 +1,5 @@
 import type { EvidenceSnapshot, TypedEntry } from '../ledger/entries.ts';
-import type { SourceTime } from '../input/collected.ts';
+import { UNKNOWN_COMMIT_VERIFICATION, type SourceTime } from '../input/collected.ts';
 import { skewToleranceSeconds } from '../ledger/ledger.ts';
 import { declaredRunBy } from '../ledger/run-by.ts';
 import { timing } from '../ledger/timing.ts';
@@ -106,7 +106,7 @@ export function computeAuditorReport(read: ReadLedger): AuditorReport {
     status: 'stated',
     provenance: [...revisions.map(ref), ref(merge)],
     facts: {
-      revisions: revisions.map((r) => ({ sha: r.sha, tree: r.tree, at: r.at, ref: ref(r) })),
+      revisions: revisions.map((r) => ({ sha: r.sha, tree: r.tree, at: r.at, verification: r.verification ?? UNKNOWN_COMMIT_VERIFICATION, ref: ref(r) })),
       mergedHead,
       mergedBy: merge.by,
       mergedAt: merge.at,

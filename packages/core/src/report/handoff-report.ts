@@ -1,4 +1,4 @@
-import type { Affects, ChangeId, ReviewState, SourceTime } from '../input/collected.ts';
+import type { Affects, ChangeId, CommitVerification, ReviewState, SourceTime } from '../input/collected.ts';
 import type {
   Answer,
   ApprovalsFacts,
@@ -34,9 +34,9 @@ export type UnderReviewFacts = {
   /** That collection entry: when its run read the PR. */
   readonly readBy: { readonly run: string; readonly start: string; readonly end: string; readonly ref: EntryRef };
   /** The head's commit, or null when it isn't recorded: then nothing is assessed at it (ADR 0010, 2026-10-15 amendment). */
-  readonly commit: { readonly tree: string; readonly at: SourceTime; readonly ref: EntryRef } | null;
+  readonly commit: { readonly tree: string; readonly at: SourceTime; readonly verification: CommitVerification; readonly ref: EntryRef } | null;
   /** Every revision recorded, in recording order. */
-  readonly revisions: readonly { readonly sha: string; readonly tree: string; readonly at: SourceTime; readonly ref: EntryRef }[];
+  readonly revisions: readonly { readonly sha: string; readonly tree: string; readonly at: SourceTime; readonly verification: CommitVerification; readonly ref: EntryRef }[];
   /** The paths the head changes against its merge base, or null when no list is recorded for it. */
   readonly changedPaths: { readonly paths: readonly string[]; readonly complete: boolean; readonly ref: EntryRef } | null;
 };
