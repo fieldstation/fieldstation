@@ -25,12 +25,23 @@ export interface OriginStorageEntry {
   readonly sessionStorage?: Readonly<Record<string, string>>;
 }
 
-/** Basic auth, custom headers, session cookies, and origin-scoped web storage for allowlisted origins. */
+/** Credentials for a declarative HTML form sign-in step (stored strictly in OS keyring). */
+export interface FormLoginCredentials {
+  readonly username: string;
+  readonly password: string;
+  /** Optional Base32 RFC 6238 TOTP secret seed (6-digit SHA-1, 30s period). */
+  readonly totpSecret?: string;
+  /** Optional extra form field values keyed by logical field name. */
+  readonly extraFields?: Readonly<Record<string, string>>;
+}
+
+/** Basic auth, custom headers, session cookies, origin-scoped web storage, and form-login secrets for allowlisted origins. */
 export interface AccessSettings {
   readonly basicAuth?: { readonly username: string; readonly password: string };
   readonly headers?: Readonly<Record<string, string>>;
   readonly cookies?: readonly SessionCookie[];
   readonly storage?: readonly OriginStorageEntry[];
+  readonly formLogin?: FormLoginCredentials;
 }
 
 export interface HeaderEntry {
@@ -111,10 +122,22 @@ export function accessSecrets(access: AccessSettings): string[] {
       for (const v of Object.values(entry.sessionStorage ?? {})) collectOpaqueTokens(v);
     }
   }
+  if (access.formLogin !== undefined) {
+    if (access.formLogin.password !== "") out.push(access.formLogin.password);
+    if (access.formLogin.totpSecret !== undefined && access.formLogin.totpSecret !== "") {
+      out.push(access.formLogin.totpSecret);
+    }
+    for (const val of Object.values(access.formLogin.extraFields ?? {})) {
+      if (val !== "") {
+        out.push(val);
+        for (const piece of tokenPieces(val)) out.push(piece);
+      }
+    }
+  }
   return out;
 }
 
-/** Counts distinct hidden credential items (basic auth, secret headers, cookies, storage) configured. */
+/** Counts distinct hidden credential items (basic auth, secret headers, cookies, storage, formLogin) configured. */
 export function countHiddenCredentials(access: AccessSettings | undefined): number {
   if (access === undefined) return 0;
   let count = 0;
@@ -127,6 +150,7 @@ export function countHiddenCredentials(access: AccessSettings | undefined): numb
       Object.keys(s.sessionStorage ?? {}).length > 0,
   );
   if (hasStorage) count += 1;
+  if (access.formLogin !== undefined) count += 1;
   return count;
 }
 

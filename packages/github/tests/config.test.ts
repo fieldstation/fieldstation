@@ -212,6 +212,144 @@ describe('unified .fieldstation.json config schema', () => {
     };
     assert.throws(() => validateGovernedInputs(withIdPii, 'governed.json'), /policies\[0\]\.id/);
   });
+
+  test('validates non-secret profile formLogin config and rejects embedded credentials or cross-origin URLs', () => {
+    const parsed = parseFieldstationConfig({
+      ...validRaw,
+      profiles: {
+        staging: {
+          origin: 'https://staging.example.com',
+          depth: 'deep',
+          formLogin: {
+            url: '/login',
+            usernameSelector: 'input[name="email"]',
+            passwordSelector: 'input[type="password"]',
+            submitSelector: 'button[type="submit"]',
+            postLoginUrl: '/dashboard',
+            postLoginSelector: '#app-shell',
+            totpSelector: 'input[name="totp"]',
+            extraFieldSelectors: { workspace: 'input[name="workspace"]' },
+          },
+        },
+      },
+    });
+    assert.equal(parsed.profiles?.staging?.formLogin?.url, 'https://staging.example.com/login');
+    assert.equal(parsed.profiles?.staging?.formLogin?.postLoginUrl, 'https://staging.example.com/dashboard');
+    assert.equal(parsed.profiles?.staging?.formLogin?.totpSelector, 'input[name="totp"]');
+    assert.deepEqual({ ...parsed.profiles?.staging?.formLogin?.extraFieldSelectors }, {
+      workspace: 'input[name="workspace"]',
+    });
+
+    // Rejects any credential field inside repo-committed .fieldstation.json formLogin
+    for (const secretField of ['username', 'password', 'totpSecret', 'extraFields']) {
+      assert.throws(
+        () =>
+          parseFieldstationConfig({
+            ...validRaw,
+            profiles: {
+              staging: {
+                origin: 'https://staging.example.com',
+                formLogin: {
+                  url: '/login',
+                  usernameSelector: '#u',
+                  passwordSelector: '#p',
+                  submitSelector: '#s',
+                  postLoginUrl: '/dashboard',
+                  [secretField]: 'never-commit-me',
+                },
+              },
+            },
+          }),
+        /credential values must never be stored in \.fieldstation\.json/,
+      );
+    }
+
+    // Rejects cross-origin login URL, missing postLogin indicator, and [value=...] selectors
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          profiles: {
+            staging: {
+              origin: 'https://staging.example.com',
+              formLogin: {
+                url: 'https://evil.example.com/login',
+                usernameSelector: '#u',
+                passwordSelector: '#p',
+                submitSelector: '#s',
+                postLoginUrl: '/dashboard',
+              },
+            },
+          },
+        }),
+      /must match profile origin/,
+    );
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          profiles: {
+            staging: {
+              origin: 'https://staging.example.com',
+              formLogin: {
+                url: '/login',
+                usernameSelector: '#u',
+                passwordSelector: '#p',
+                submitSelector: '#s',
+              },
+            },
+          },
+        }),
+      /at least one of postLoginUrl or postLoginSelector/,
+    );
+    for (const badSelector of [
+      'input[value^="a"]',
+      'input[/*x*/value^="a"]',
+      'input[\\76 alue^="a"]',
+      'input[*|value^="a"]',
+    ]) {
+      assert.throws(
+        () =>
+          parseFieldstationConfig({
+            ...validRaw,
+            profiles: {
+              staging: {
+                origin: 'https://staging.example.com',
+                formLogin: {
+                  url: '/login',
+                  usernameSelector: badSelector,
+                  passwordSelector: '#p',
+                  submitSelector: '#s',
+                  postLoginUrl: '/dashboard',
+                },
+              },
+            },
+          }),
+        /must not (?:match input \[value\]|contain backslash escapes or comments)/,
+      );
+    }
+
+    // Rejects login url already matching postLoginUrl when no postLoginSelector is given
+    assert.throws(
+      () =>
+        parseFieldstationConfig({
+          ...validRaw,
+          profiles: {
+            staging: {
+              origin: 'https://staging.example.com',
+              formLogin: {
+                url: '/login',
+                usernameSelector: '#u',
+                passwordSelector: '#p',
+                submitSelector: '#s',
+                postLoginUrl: '/login',
+              },
+            },
+          },
+        }),
+      /login url already matches postLoginUrl/,
+    );
+  });
 });
 
 describe('free-text PII and secret guard', () => {

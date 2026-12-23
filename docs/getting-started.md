@@ -102,7 +102,7 @@ fst creds login staging-sso --origin https://staging.example.com --ttl 4h
 fst creds check staging-qa --origin https://staging.example.com
 ```
 
-> **Auth scope:** `fst creds` supports HTTP Basic Auth (`basicAuth`), custom request headers (`headers`), session cookies (`cookies`), and interactive human SSO/MFA/Cloudflare session capture (`fst creds login` or `fst verify --interactive-login`). Declarative automated HTML form sign-in is tracked in [#31](https://github.com/fieldstation/fieldstation/issues/31).
+> **Auth scope:** `fst creds` supports HTTP Basic Auth (`basicAuth`), custom request headers (`headers`), session cookies (`cookies`), interactive human SSO/MFA/Cloudflare session capture (`fst creds login` or `fst verify --interactive-login`), and declarative credential-blind HTML form sign-in (`profiles.<name>.formLogin` in `.fieldstation.json` paired with `formLogin` secrets in `fst creds set`).
 
 ### Step 2: Verify the PR or preview URL
 

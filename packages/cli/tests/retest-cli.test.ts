@@ -434,5 +434,60 @@ describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
     assert.equal(runtimeParsed.grade.claim, "blocked-or-not-assessed");
     assert.equal(runtimeParsed.sessionBlocked, true);
     assert.match(runtimeParsed.sessionHint, /fst creds login staging-bound/);
+
+    // 6. `fst retest --profile staging` with formLogin fails closed as blocked-or-not-assessed when formLogin creds missing
+    const formCfgPath = join(dir, "retest-form-config.json");
+    writeFileSync(
+      formCfgPath,
+      JSON.stringify({
+        version: "1",
+        profiles: {
+          staging: {
+            origin: "https://staging.example.com",
+            formLogin: {
+              url: "/login",
+              usernameSelector: "#email",
+              passwordSelector: "#password",
+              submitSelector: "#submit",
+              postLoginUrl: "/dashboard",
+            },
+          },
+        },
+      }),
+    );
+    const missingFormRetest = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--config",
+        formCfgPath,
+        "--profile",
+        "staging",
+        "--head-sha",
+        C2,
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "retest-form-missing",
+          secretStore: store,
+          transport: new FakeRetestTransport(),
+          now: () => "2026-12-18T11:40:00Z",
+        },
+      },
+    );
+    assert.equal(missingFormRetest.code, 1);
+    const missingFormParsed = JSON.parse(missingFormRetest.stdout) as {
+      retestOutcome: string;
+      grade: { claim: string };
+      sessionBlocked: boolean;
+    };
+    assert.equal(missingFormParsed.retestOutcome, "inconclusive");
+    assert.equal(missingFormParsed.grade.claim, "blocked-or-not-assessed");
+    assert.equal(missingFormParsed.sessionBlocked, true);
   });
 });

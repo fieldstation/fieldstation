@@ -332,5 +332,30 @@ describe("fst creds CLI: OS keyring credential slots without argv secrets", () =
     assert.match(checkExpired.stdout, /EXPIRED/);
     assert.match(checkExpired.stderr, /fst creds login staging-sso --origin https:\/\/staging\.example\.com/);
     assert.equal(checkExpired.stdout.includes(cookieSecret), false);
+
+    // 5. `fst creds set` & `check` support `formLogin` credentials without echoing secrets
+    const formSet = await runCli(
+      ["creds", "set", "staging-form", "--origin", "https://staging.example.com", "--json"],
+      {
+        verifyRuntime: {
+          secretStore: store,
+          stdinText: JSON.stringify({
+            formLogin: { username: "qa-bot@staging.test", password: "HiddenFormPassword!123" },
+          }),
+        },
+      },
+    );
+    assert.equal(formSet.code, 0, formSet.stderr);
+    const parsedFormSet = JSON.parse(formSet.stdout) as { hasFormLogin: boolean; hiddenCredentialCount: number };
+    assert.equal(parsedFormSet.hasFormLogin, true);
+    assert.equal(parsedFormSet.hiddenCredentialCount, 1);
+    assert.equal(formSet.stdout.includes("HiddenFormPassword!123"), false);
+
+    const formCheck = await runCli(["creds", "check", "staging-form", "--origin", "https://staging.example.com"], {
+      verifyRuntime: { secretStore: store },
+    });
+    assert.equal(formCheck.code, 0, formCheck.stderr);
+    assert.match(formCheck.stdout, /formLogin/);
+    assert.equal(formCheck.stdout.includes("HiddenFormPassword!123"), false);
   });
 });
