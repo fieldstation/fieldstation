@@ -6,6 +6,7 @@
 // `@fieldstationsh/github` and `@fieldstationsh/verifier` share the exact same
 // contract without `@fieldstationsh/github` ever importing `@fieldstationsh/verifier`.
 
+import { isCiVerifiedAttestationForCommit, type OperatorAttestation } from '../attestation/signature.ts';
 import type { EvidenceItem } from '../input/collected.ts';
 import { canonicalize } from '../ledger/jcs.ts';
 import { utcSeconds } from '../time/utc.ts';
@@ -162,6 +163,8 @@ export interface BundleToEvidenceOptions {
   readonly id?: string;
   readonly name?: string;
   readonly locator?: string;
+  /** Optional boundary-verified SSH attestation for this bundle. */
+  readonly attestation?: OperatorAttestation;
 }
 
 const FULL_SHA = /^[0-9a-f]{40}$/;
@@ -409,6 +412,7 @@ export function validateEvidenceBundle(
 export function gradeEvidenceBundle(
   bundle: VerificationEvidenceBundle,
   assessedHeadSha: string | null = bundle.change.head_sha,
+  attestation: OperatorAttestation | null = null,
 ): BundleGrade {
   const reasons: string[] = [];
 
@@ -464,7 +468,18 @@ export function gradeEvidenceBundle(
       : 'none';
 
   // Local laptop runs stay permanently `claimed` (SOC 2 CC8.1 aligned).
-  const provenance: Provenance = 'claimed';
+  // Only a CI-verified SSH attestation against governed `allowed_signers` bound to
+  // the exact served head SHA may upgrade provenance to `established` (Hard Invariant #4).
+  const ciAttested =
+    bundle.change.pr_head_served === true &&
+    bundle.change.build_state === 'known' &&
+    bundle.change.checked_sha !== null &&
+    bundle.change.checked_sha === assessedHeadSha &&
+    isCiVerifiedAttestationForCommit(attestation, assessedHeadSha);
+  const provenance: Provenance = ciAttested ? 'established' : 'claimed';
+  if (ciAttested && attestation !== null) {
+    reasons.push(`CI verified SSH attestation (${attestation.keyFingerprint})`);
+  }
 
   let revision: RevisionApplicability;
   if (bundle.change.build_state === 'changed') {
@@ -536,5 +551,6 @@ export function evidenceBundleToCollectedItem(
     locator: options.locator ?? `fieldstation-bundle://${bundle.run.id}/${bundle.integrity.bundle_sha256.slice(0, 12)}`,
     contentHash: bundle.integrity.bundle_sha256,
     at: { basis: 'producer-reported', time: bundle.exported_at },
+    ...(options.attestation !== undefined ? { attestation: options.attestation } : {}),
   };
 }

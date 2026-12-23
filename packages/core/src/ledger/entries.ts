@@ -1,3 +1,4 @@
+import type { OperatorAttestation } from '../attestation/signature.ts';
 import type { Claim, EvidenceBasis, ObligationAuthority, Provenance, RevisionApplicability, Sufficiency } from '../evidence/dimensions.ts';
 import type { CheckboxState, ClaimsGrammar, DeclaredBasis, RowRefusal, TableRefusal } from '../claims/read.ts';
 import type { ChangedPathsItem, ChangeId, ClaimsPlace, CiConfigEntry, CommitVerification, EvidenceItem, Policy, LandedRelation, MergeMethod, ReviewState, RunBy, SourceTime, TrustRule, Unreached } from '../input/collected.ts';
@@ -238,6 +239,8 @@ export type EntryBodies = {
     readonly locator: string;
     readonly contentHash: string;
     readonly at: SourceTime;
+    /** Optional boundary-verified SSH attestation metadata (zero raw signatures/PII). */
+    readonly attestation?: OperatorAttestation;
     /** The first governed trust rule in force that it met when recorded, in full; null if none (ADR 0007). */
     readonly trustRule: TrustRule | null;
     /** Every governed CI-config entry in force that covered it when recorded, in full; possibly none (ADR 0007, 2026-10-15 amendment). */
@@ -258,6 +261,8 @@ export type EntryBodies = {
     readonly evidence: readonly ItemEntryRef[];
     readonly coversWholeCriterion: boolean;
     readonly at: SourceTime;
+    /** Optional boundary-verified SSH attestation metadata (zero raw signatures/PII). */
+    readonly attestation?: OperatorAttestation;
     /** The first governed sufficiency rule in force whose role, if any, the judge held when recorded; null if none (ADR 0007). */
     readonly rule: { readonly id: string; readonly role: string | null } | null;
     /** The governance entry in force when recorded. */
@@ -280,7 +285,17 @@ export type EntryBodies = {
   };
   /** A snapshot recomputed after late collection, for the approval or the merge `of` names. The original stays as written. */
   'snapshot-revised': { readonly of: ItemEntryRef; readonly reason: string; readonly snapshot: EvidenceSnapshot };
-  'risk-accepted': { readonly id: string; readonly obligation: string; readonly actor: string; readonly scope: string; readonly reason: string; readonly at: SourceTime; readonly foundIn: FoundIn } & Declared;
+  'risk-accepted': {
+    readonly id: string;
+    readonly obligation: string;
+    readonly actor: string;
+    readonly scope: string;
+    readonly reason: string;
+    readonly at: SourceTime;
+    /** Optional boundary-verified SSH attestation metadata (zero raw signatures/PII). */
+    readonly attestation?: OperatorAttestation;
+    readonly foundIn: FoundIn;
+  } & Declared;
   /** `actor` is null only for a retraction core derives when a run sees a claim changed or gone (ADR 0016). */
   correction: { readonly id: string; readonly corrects: ItemEntryRef; readonly action: 'retract'; readonly actor: string | null; readonly reason: string; readonly at: SourceTime; readonly foundIn: FoundIn } & Declared;
   merge: {

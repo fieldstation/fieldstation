@@ -2176,6 +2176,9 @@ export async function startTriageServer(options: TriageServerOptions): Promise<T
               rmSync(tmpPath, { force: true });
               throw writeErr;
             }
+            // Invalidate any prior sibling detached SSH signature because `bundle_sha256` changed.
+            // `rmSync` unlinks the directory entry itself (never following symlinks).
+            rmSync(join(runDirReal, "bundle.sig.json"), { force: true });
             currentBundle = applied.bundle;
             decisionsUpdated += applied.updatedCount;
           }

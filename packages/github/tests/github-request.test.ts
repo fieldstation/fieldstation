@@ -177,9 +177,10 @@ describe('packages/github dependency and network boundaries', () => {
     assert.ok(srcFiles.includes('publish.ts'));
     assert.ok(srcFiles.includes('github-auth.ts'));
     assert.ok(srcFiles.includes('artifacts.ts'));
+    assert.ok(srcFiles.includes('ssh-signing.ts'));
 
     const httpAllowed = new Set(['github-request.ts', 'publish.ts']);
-    const procAllowed = new Set(['github-auth.ts', 'artifacts.ts']);
+    const procAllowed = new Set(['github-auth.ts', 'artifacts.ts', 'ssh-signing.ts']);
     const httpOffenders = srcFiles.filter((f) => !httpAllowed.has(f) && httpNetwork.some((p) => p.test(readFileSync(new URL(f, srcDir), 'utf8'))));
     const procOffenders = srcFiles.filter((f) => !procAllowed.has(f) && childProc.some((p) => p.test(readFileSync(new URL(f, srcDir), 'utf8'))));
     assert.deepEqual(httpOffenders, []);

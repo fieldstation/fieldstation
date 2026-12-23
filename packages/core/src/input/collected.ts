@@ -1,3 +1,4 @@
+import type { OperatorAttestation } from '../attestation/signature.ts';
 import type { ClaimsGrammar, GovernedCheckbox } from '../claims/read.ts';
 import type { Claim } from '../evidence/dimensions.ts';
 
@@ -331,6 +332,8 @@ export type EvidenceItem = {
   readonly locator: string;
   readonly contentHash: string;
   readonly at: SourceTime;
+  /** Optional boundary-verified SSH attestation metadata (zero raw signatures/PII). */
+  readonly attestation?: OperatorAttestation;
 };
 
 export type SufficiencyItem = {
@@ -348,6 +351,8 @@ export type SufficiencyItem = {
   /** Whether the judge states the evidence covers the whole criterion. A confirmation counts only if so. */
   readonly coversWholeCriterion: boolean;
   readonly at: SourceTime;
+  /** Optional boundary-verified SSH attestation metadata (zero raw signatures/PII). */
+  readonly attestation?: OperatorAttestation;
 };
 
 export type ReviewItem = {
@@ -372,6 +377,8 @@ export type RiskAcceptedItem = {
   readonly scope: string;
   readonly reason: string;
   readonly at: SourceTime;
+  /** Optional boundary-verified SSH attestation metadata (zero raw signatures/PII). */
+  readonly attestation?: OperatorAttestation;
 };
 
 export type CorrectionItem = {

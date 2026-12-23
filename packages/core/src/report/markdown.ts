@@ -1,4 +1,5 @@
 import { assertNever } from '../assert-never.ts';
+import type { OperatorAttestation } from '../attestation/signature.ts';
 import type { Affects, CommitVerification, EvidenceItem, Run, SourceTime } from '../input/collected.ts';
 import type { RanOn } from '../ledger/ran-on.ts';
 import { utcSeconds } from '../time/utc.ts';
@@ -250,7 +251,7 @@ export function markdown(renderer: string, listedInFull: readonly string[] = [])
       ? `${j.rule === null ? 'under no sufficiency rule' : `under rule ${code(j.rule)}`}, ${named}, ${j.coversWholeCriterion ? 'stated to cover the whole criterion' : 'not stated to cover the whole criterion'}`
       : named;
     const independence = j.independence === null ? '' : ` Independence of the judge: ${v(j.independence.value)}. ${why(j.independence.why)}${entries(j.independence.support)}`;
-    return `${code(j.id)} by ${code(j.actor)}${entries([j.ref])}: ${v(j.value)} for ${code(j.obligation)} at ${sha(j.revision)}, ${states}. Scope: "${text(j.scope)}". Reason: "${text(j.reason)}".${independence}${declared(j.runBy)} ${why(j.why)}`;
+    return `${code(j.id)} by ${code(j.actor)}${entries([j.ref])}: ${v(j.value)} for ${code(j.obligation)} at ${sha(j.revision)}, ${states}. Scope: "${text(j.scope)}". Reason: "${text(j.reason)}".${independence}${declared(j.runBy)}${formatOperatorAttestation(j.attestation)} ${why(j.why)}`;
   }
 
   /** Question 2's policies, whatever its status (ADR 0006, 2026-10-15 amendment). */
@@ -663,6 +664,12 @@ export function formatCommitSignature(sig: CommitVerification): string {
   if (sig.verified === true) return `signature ${code('verified')} (${code(sig.reason)})`;
   if (sig.verified === false) return `signature ${code('unverified')} (${code(sig.reason)})`;
   return `signature ${code('unknown')}`;
+}
+
+export function formatOperatorAttestation(att: OperatorAttestation | undefined): string {
+  if (att === undefined) return '';
+  const who = att.principal === null ? '' : `, principal ${code(att.principal)}`;
+  return ` SSH attestation: ${code(att.status)} (${code(att.verifiedBy)}, ${code(att.keyFingerprint)}${who}).`;
 }
 
 export function text(s: string): string {

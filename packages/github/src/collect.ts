@@ -7,9 +7,25 @@
 // key, or a recorded item). So a stopped run logs a sanitized reason, and the
 // error's own message goes only to the operator in `problems`.
 
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 
-import { appendToLedger, buildLedger, evidenceBundleToCollectedItem, type ChangeId, type CollectedInput, type CollectionStep, type EvidenceItem, type Governance, type LedgerEntry, type ReadResult } from '@fieldstationsh/core';
+import {
+  SSH_ATTESTATION_SCHEME,
+  SSH_EVIDENCE_NAMESPACE,
+  appendToLedger,
+  buildLedger,
+  evidenceBundleToCollectedItem,
+  type ChangeId,
+  type CollectedInput,
+  type CollectionStep,
+  type EvidenceItem,
+  type EvidenceSignaturePayload,
+  type Governance,
+  type LedgerEntry,
+  type OperatorAttestation,
+  type ReadResult,
+} from '@fieldstationsh/core';
 
 import { actorDiffersUnrecorded, appendRunToLog, readCollectionLogFile, type LedgerOutcome, type RunRecord, type Source, type Unrecorded } from './collection-log.ts';
 import { assertBundleMatchesChange, readEvidenceBundleFile } from './evidence-bundle.ts';
@@ -22,6 +38,12 @@ import { appendEntriesToLedgerFile, readLedgerFile, writeNewLedgerFile } from '.
 import { newSteps, type ActorDiffers } from './new-steps.ts';
 import { awaitsMerge, logLine, renderReport, tenantView } from './report.ts';
 import { beforeRequests, headOf, inForce, isOk, loggedReason, message, pins, readPrLedger, Stop } from './run-frame.ts';
+import {
+  isVerifiedCiContext,
+  readDetachedSignatureFile,
+  verifyDetachedSshSignature,
+  type SshKeygenRunner,
+} from './ssh-signing.ts';
 import { ledgerPath, type TenantDir } from './tenant.ts';
 
 export const recordedBy = 'fieldstation-github/0.0.0 collect';
@@ -46,6 +68,12 @@ export type CollectResult = {
   readonly problems: readonly string[];
 };
 
+export type CollectSigningOptions = {
+  readonly allowedSignersPath?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly runSshKeygen?: SshKeygenRunner;
+};
+
 /**
  * One collection run for `change`, with the tenant directory's lock already held.
  * Returns what the run did. Throws only when the run can't be logged at all.
@@ -59,6 +87,7 @@ export async function collect(
   full = false,
   skipReport = false,
   bundlePaths: readonly string[] = [],
+  signing?: CollectSigningOptions,
 ): Promise<CollectResult> {
   const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
   if (log.errors.length > 0) {
@@ -95,7 +124,78 @@ export async function collect(
     for (const bundlePath of bundlePaths) {
       const bundle = readEvidenceBundleFile(bundlePath);
       assertBundleMatchesChange(bundle, change);
-      const item = evidenceBundleToCollectedItem(bundle);
+
+      // Optional sibling `bundle.sig.json` boundary verification (never escapes bundle directory).
+      let attestation: OperatorAttestation | undefined;
+      const bundleReal = realpathSync(bundlePath);
+      const bundleDirReal = realpathSync(dirname(bundleReal));
+      const candidateSigPath = join(bundleDirReal, 'bundle.sig.json');
+      if (existsSync(candidateSigPath)) {
+        const sigReal = realpathSync(candidateSigPath);
+        const relSig = relative(bundleDirReal, sigReal);
+        if (relSig === '' || relSig.startsWith('..') || isAbsolute(relSig)) {
+          throw new Stop(
+            `Detached signature for bundle ${bundle.run.id} escapes bundle directory`,
+            `Detached signature ${candidateSigPath} escapes bundle directory`,
+          );
+        }
+        let sig: ReturnType<typeof readDetachedSignatureFile>;
+        try {
+          sig = readDetachedSignatureFile(sigReal);
+        } catch (e) {
+          throw new Stop(`Detached signature for bundle ${bundle.run.id} is malformed`, message(e));
+        }
+        if (sig.namespace !== SSH_EVIDENCE_NAMESPACE) {
+          throw new Stop(
+            `Detached signature for bundle ${bundle.run.id} has namespace ${sig.namespace}, expected ${SSH_EVIDENCE_NAMESPACE}`,
+            `Detached signature ${candidateSigPath} has namespace ${sig.namespace}, expected ${SSH_EVIDENCE_NAMESPACE}`,
+          );
+        }
+        const p = sig.payload as EvidenceSignaturePayload;
+        if (
+          p.run_id !== bundle.run.id ||
+          p.bundle_sha256 !== bundle.integrity.bundle_sha256 ||
+          p.head_sha !== bundle.change.head_sha ||
+          p.checked_sha !== bundle.change.checked_sha ||
+          p.change.host !== bundle.change.host ||
+          p.change.repo !== bundle.change.repo ||
+          p.change.pr !== bundle.change.pr
+        ) {
+          throw new Stop(
+            `Detached signature for bundle ${bundle.run.id} does not match bundle digest or commit bindings`,
+            `Detached signature ${candidateSigPath} does not match bundle ${bundle.run.id} digest or commit bindings`,
+          );
+        }
+        if (signing?.allowedSignersPath !== undefined) {
+          const verified = verifyDetachedSshSignature(sig, {
+            expectedNamespace: SSH_EVIDENCE_NAMESPACE,
+            expectedHeadSha: p.head_sha,
+            allowedSignersPath: signing.allowedSignersPath,
+            verifiedBy: isVerifiedCiContext(change, signing.env) ? 'ci' : 'local',
+            ...(signing.env !== undefined ? { env: signing.env } : {}),
+            ...(signing.runSshKeygen !== undefined ? { runSshKeygen: signing.runSshKeygen } : {}),
+          });
+          if (verified.status !== 'verified') {
+            throw new Stop(
+              `Detached SSH signature for bundle ${bundle.run.id} (${sig.key_fingerprint}) failed verification against allowed_signers`,
+            );
+          }
+          attestation = verified;
+        } else {
+          attestation = {
+            scheme: SSH_ATTESTATION_SCHEME,
+            namespace: SSH_EVIDENCE_NAMESPACE,
+            status: 'unverified',
+            verifiedBy: 'local',
+            keyFingerprint: sig.key_fingerprint,
+            principal: null,
+            payloadSha256: sig.payload_sha256,
+            headSha: p.head_sha,
+          };
+        }
+      }
+
+      const item = evidenceBundleToCollectedItem(bundle, attestation !== undefined ? { attestation } : {});
       const prevHash = seenBundleHashes.get(item.id);
       if (prevHash !== undefined) {
         if (prevHash !== item.contentHash) {

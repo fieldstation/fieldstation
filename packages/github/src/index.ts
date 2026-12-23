@@ -3,6 +3,7 @@ export {
   personalDataPattern,
   recordedByFor,
   whoHoldsTheToken,
+  type ActSigningOptions,
   type ActionContext,
   type ActionResult,
   type Command,
@@ -21,6 +22,7 @@ export {
   utcNow,
   type CollectDeps,
   type CollectResult,
+  type CollectSigningOptions,
 } from './collect.ts';
 export {
   assertBundleMatchesChange,
@@ -216,6 +218,21 @@ export {
   refuseDeleted,
   Stop,
 } from './run-frame.ts';
+export {
+  ALLOWED_SIGNERS_ENV_VAR,
+  SIGNING_KEY_ENV_VAR,
+  defaultRunSshKeygen,
+  isVerifiedCiContext,
+  readDetachedSignatureFile,
+  resolveSshSigningKey,
+  signPayloadWithSsh,
+  verifyDetachedSshSignature,
+  writeDetachedSignatureFile,
+  type SshKeygenExecResult,
+  type SshKeygenRunner,
+  type SshSignOptions,
+  type SshVerifyOptions,
+} from './ssh-signing.ts';
 export {
   ledgerFile,
   ledgerPath,

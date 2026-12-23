@@ -56,7 +56,7 @@ Fieldstation launches your locally installed Chrome or Chromium in a fresh tempo
 ## What stays on your machine
 
 - **Ledger and run store (`.fieldstation/` by default, or `--tenant <dir>`):** Append-only hash-chained PR ledgers (`*.jsonl`), local `identity-map.json`, verification runs (`bundle.json`, `replay.json`, local-only redacted `notes.json`, and `captures/*.png` written with `0o600` permissions). Add `.fieldstation/` to `.gitignore` (`fst init --gitignore`).
-- **Credentials:** Stored exclusively in macOS Keychain (`/usr/bin/security`), Linux `libsecret` (`secret-tool`), or an external user-presence helper (`FIELDSTATION_SECRET_HELPER`), piped over `stdin` and never written to `.fieldstation.json`, ledgers, or evidence bundles. Optional GitHub token retrieval can also use `FIELDSTATION_GITHUB_TOKEN_HELPER`.
+- **Credentials & signing keys:** Staging credentials are stored exclusively in macOS Keychain (`/usr/bin/security`), Linux `libsecret` (`secret-tool`), or an external user-presence helper (`FIELDSTATION_SECRET_HELPER`), piped over `stdin` and never written to `.fieldstation.json`, ledgers, or evidence bundles. Optional SSH signing (`--sign`) delegates directly to your local `ssh-keygen` / `SSH_AUTH_SOCK` (private keys never leave your hardware key or SSH agent), and ledgers record only non-PII `SHA256:...` fingerprints and governed principal slugs. Optional GitHub token retrieval can also use `FIELDSTATION_GITHUB_TOKEN_HELPER`.
 - **Ephemeral agent config:** Temporary `0o600` MCP config directories (and, for host-run `codex` without an API key, an ephemeral `0o600` copy of `auth.json`) are created per run and recursively deleted when the agent exits.
 
 ---

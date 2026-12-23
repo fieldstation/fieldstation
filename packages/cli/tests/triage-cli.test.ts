@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -705,5 +706,188 @@ describe("fst triage CLI: ephemeral localhost review page and bundle re-sealing"
       },
     );
     assert.equal(skipArtRes.code, 0, skipArtRes.stderr);
+
+    // 6. `fst triage --sign` writes `bundle.sig.json`, and `fst collect --bundle --allowed-signers` verifies it
+    //    (local verification stays `claimed`; CI verification upgrades provenance to `established`; tampered sig refused)
+    const signTenant = join(dir, "triage-sign-tenant");
+    const { runDir: signRunDir } = makeRunFixture(signTenant, "verify-triage-sign");
+    const signKeyPath = join(dir, "triage_ed25519");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", signKeyPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const signAllowedPath = join(dir, "triage_allowed_signers");
+    writeFileSync(signAllowedPath, `qa-operator ${readFileSync(`${signKeyPath}.pub`, "utf8").trim()}\n`);
+
+    const signedTriage = await runCli(
+      ["triage", "verify-triage-sign", "--tenant", signTenant, "--tenant-id", "acme", "--sign", "--signing-key", signKeyPath, "--no-open", "--json"],
+      {
+        cwd: dir,
+        env: { USER: "reviewer", GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        verifyRuntime: {
+          now: () => "2026-12-18T10:40:00Z",
+          onServerReady: async (handle) => {
+            await fetch(`${handle.origin}/api/finish`, {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
+              body: "{}",
+            });
+          },
+        } satisfies TriageRuntime,
+      },
+    );
+    assert.equal(signedTriage.code, 0, signedTriage.stderr);
+    const signedTriageJson = JSON.parse(signedTriage.stdout) as {
+      signature?: { path: string; keyFingerprint: string; payloadSha256: string };
+    };
+    assert.ok(signedTriageJson.signature !== undefined);
+    assert.match(signedTriageJson.signature.keyFingerprint, /^SHA256:[A-Za-z0-9+/]{43}$/);
+    const sigFilePath = join(signRunDir, "bundle.sig.json");
+    assert.equal(existsSync(sigFilePath), true);
+
+    // Local collect with --allowed-signers verifies signature as verifiedBy: "local" (stays claimed)
+    const localCollect = await runCli(
+      [
+        "collect",
+        "acme/shop#9",
+        "--tenant",
+        signTenant,
+        "--tenant-id",
+        "acme",
+        "--bundle",
+        join(signRunDir, "bundle.json"),
+        "--allowed-signers",
+        signAllowedPath,
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: {
+          now: () => "2026-12-18T10:41:00Z",
+          random: () => (++seq).toString(16).padStart(12, "0"),
+          fetchFn: makeFetchFn(),
+        },
+      },
+    );
+    assert.equal(localCollect.code, 0, localCollect.stderr);
+    const localLedgerText = readFileSync(join(signTenant, "ledgers", "github.com", "acme", "shop", "9.jsonl"), "utf8");
+    assert.match(localLedgerText, /"status":"verified"/);
+    assert.match(localLedgerText, /"verifiedBy":"local"/);
+    assert.match(localLedgerText, /"principal":"qa-operator"/);
+
+    // Idempotent re-collect without --allowed-signers does not crash newSteps when attestation metadata differs
+    const recollectNoSigners = await runCli(
+      [
+        "collect",
+        "acme/shop#9",
+        "--tenant",
+        signTenant,
+        "--tenant-id",
+        "acme",
+        "--bundle",
+        join(signRunDir, "bundle.json"),
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: {
+          now: () => "2026-12-18T10:41:30Z",
+          random: () => (++seq).toString(16).padStart(12, "0"),
+          fetchFn: makeFetchFn(),
+        },
+      },
+    );
+    assert.equal(recollectNoSigners.code, 0, recollectNoSigners.stderr);
+
+    // Aborting `fst triage --sign` via close() (Ctrl+C) does NOT write bundle.sig.json
+    const abortTenant = join(dir, "triage-sign-abort-tenant");
+    const { runDir: abortRunDir } = makeRunFixture(abortTenant, "verify-triage-abort");
+    const abortedTriage = await runCli(
+      ["triage", "verify-triage-abort", "--tenant", abortTenant, "--tenant-id", "acme", "--sign", "--signing-key", signKeyPath, "--no-open", "--json"],
+      {
+        cwd: dir,
+        env: { USER: "reviewer", GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        verifyRuntime: {
+          now: () => "2026-12-18T10:41:45Z",
+          onServerReady: async (handle) => {
+            await handle.close();
+          },
+        } satisfies TriageRuntime,
+      },
+    );
+    assert.equal(abortedTriage.code, 0, abortedTriage.stderr);
+    assert.equal(existsSync(join(abortRunDir, "bundle.sig.json")), false, "aborted triage must not sign bundle");
+
+    // CI collect with GITHUB_ACTIONS=true verifies signature as verifiedBy: "ci"
+    const ciTenant = join(dir, "triage-sign-ci-tenant");
+    const ciCollect = await runCli(
+      [
+        "collect",
+        "acme/shop#9",
+        "--tenant",
+        ciTenant,
+        "--tenant-id",
+        "acme",
+        "--bundle",
+        join(signRunDir, "bundle.json"),
+        "--allowed-signers",
+        signAllowedPath,
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: {
+          GITHUB_TOKEN: "tok",
+          GITHUB_ACTIONS: "true",
+          GITHUB_RUN_ID: "99999",
+          GITHUB_REPOSITORY: "acme/shop",
+        },
+        resolveToken: () => "tok",
+        collectDeps: {
+          now: () => "2026-12-18T10:42:00Z",
+          random: () => (++seq).toString(16).padStart(12, "0"),
+          fetchFn: makeFetchFn(),
+        },
+      },
+    );
+    assert.equal(ciCollect.code, 0, ciCollect.stderr);
+    const ciLedgerText = readFileSync(join(ciTenant, "ledgers", "github.com", "acme", "shop", "9.jsonl"), "utf8");
+    assert.match(ciLedgerText, /"verifiedBy":"ci"/);
+
+    // Tampered bundle.sig.json fails closed on collect
+    const tamperedSig = JSON.parse(readFileSync(sigFilePath, "utf8")) as { ssh_signature: string };
+    tamperedSig.ssh_signature = tamperedSig.ssh_signature.replace(/[A-Za-z0-9]/, (c) => (c === "A" ? "B" : "A"));
+    writeFileSync(sigFilePath, `${JSON.stringify(tamperedSig)}\n`);
+    const badCollect = await runCli(
+      [
+        "collect",
+        "acme/shop#9",
+        "--tenant",
+        join(dir, "triage-sign-bad-tenant"),
+        "--tenant-id",
+        "acme",
+        "--bundle",
+        join(signRunDir, "bundle.json"),
+        "--allowed-signers",
+        signAllowedPath,
+      ],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => "tok",
+        collectDeps: {
+          now: () => "2026-12-18T10:43:00Z",
+          random: () => (++seq).toString(16).padStart(12, "0"),
+          fetchFn: makeFetchFn(),
+        },
+      },
+    );
+    assert.equal(badCollect.code, 1);
+    assert.match(badCollect.stderr, /failed verification|Invalid OpenSSH signature/);
   });
 });

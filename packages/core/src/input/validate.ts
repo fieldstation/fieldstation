@@ -1,3 +1,4 @@
+import { SSH_EVIDENCE_NAMESPACE, SSH_JUDGMENT_NAMESPACE, validateOperatorAttestation } from '../attestation/signature.ts';
 import { claimsGrammars } from '../claims/read.ts';
 import { claims } from '../evidence/dimensions.ts';
 import { utcSeconds } from '../time/utc.ts';
@@ -68,6 +69,9 @@ const itemFields: Readonly<Record<string, readonly string[]>> = {
 
 const itemOptionalFields: Readonly<Record<string, readonly string[]>> = {
   commit: ['verification'],
+  evidence: ['attestation'],
+  sufficiency: ['attestation'],
+  'risk-accepted': ['attestation'],
 };
 
 /**
@@ -466,6 +470,22 @@ export function validateCollectedInput(value: unknown, recorded?: RecordedBefore
       const fields = itemFields[type];
       if (fields === undefined) return;
       p.keys(item, fields, ip, itemOptionalFields[type] ?? []);
+      if ('attestation' in item && (itemOptionalFields[type] ?? []).includes('attestation')) {
+        const expectedNs = type === 'evidence' ? SSH_EVIDENCE_NAMESPACE : SSH_JUDGMENT_NAMESPACE;
+        for (const msg of validateOperatorAttestation(item.attestation, `${ip}.attestation`, expectedNs)) {
+          p.list.push(msg);
+        }
+        if (
+          type === 'sufficiency' &&
+          typeof item.attestation === 'object' &&
+          item.attestation !== null &&
+          typeof (item.attestation as { headSha?: unknown }).headSha === 'string' &&
+          typeof item.revision === 'string' &&
+          (item.attestation as { headSha: string }).headSha !== item.revision
+        ) {
+          p.add(`${ip}.attestation.headSha`, 'must match the judged revision SHA');
+        }
+      }
       if (kind === 'operator' && !operatorOnly.includes(type) && !operatorAlso.includes(type)) p.add(ip, `an operator action can't record a ${type}`);
       if (kind === 'collection' && operatorOnly.includes(type)) p.add(ip, `a ${type} comes from an operator action, not a collection run`);
       if ('at' in item) sourceTime(p, item.at, `${ip}.at`);

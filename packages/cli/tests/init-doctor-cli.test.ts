@@ -37,6 +37,7 @@ function createMockDoctorExec(overrides: Partial<{
   keychainLocked: boolean;
   secretToolMissing: boolean;
   secretToolEacces: boolean;
+  sshKeygenMissing: boolean;
   agents: readonly string[];
   containers: readonly string[];
   containerDaemonDown: boolean;
@@ -92,6 +93,11 @@ function createMockDoctorExec(overrides: Partial<{
       return overrides.secretToolMissing
         ? { status: 1, stdout: "", stderr: "ENOENT", errorCode: "ENOENT" }
         : { status: 0, stdout: "secret-tool 0.21.4\n", stderr: "" };
+    }
+    if (command === "ssh-keygen") {
+      return overrides.sshKeygenMissing
+        ? { status: 1, stdout: "", stderr: "ENOENT", errorCode: "ENOENT" }
+        : { status: 1, stdout: "", stderr: "usage: ssh-keygen [-q] ..." };
     }
     if (command === "claude" || command === "codex" || command === "gemini") {
       return agents.has(command)

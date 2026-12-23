@@ -13,6 +13,7 @@ import { existsSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 
 import {
+  ALLOWED_SIGNERS_ENV_VAR,
   containsPersonalData,
   containsSecret,
   GITHUB_TOKEN_HELPER_ENV_VAR,
@@ -394,6 +395,51 @@ function runCoreDoctorChecks(options: {
       required: false,
       detail: "gh-pr-artifact extension not installed (optional; commit statuses still publish)",
       fix: "gh extension install github/gh-pr-artifact",
+    });
+  }
+
+  // 6. Optional SSH signing / verification (`ssh-keygen` + `FIELDSTATION_ALLOWED_SIGNERS`)
+  const sshKeygen = options.exec("ssh-keygen", ["-?"], { env: options.env });
+  const rawAllowedSigners = options.env[ALLOWED_SIGNERS_ENV_VAR]?.trim();
+  if (sshKeygen.errorCode !== undefined) {
+    checks.push({
+      group: "core",
+      id: "ssh-signing",
+      status: "warn",
+      required: false,
+      detail:
+        sshKeygen.errorCode === "ENOENT"
+          ? "`ssh-keygen` not found on PATH (optional for --sign and allowed_signers verification)"
+          : `\`ssh-keygen\` could not be executed (${sshKeygen.errorCode})`,
+      fix: "Install or fix OpenSSH permissions if you plan to sign or verify operator judgments and bundles",
+    });
+  } else if (rawAllowedSigners !== undefined && rawAllowedSigners.length > 0) {
+    const resolvedSigners = resolve(options.cwd, rawAllowedSigners);
+    if (options.fileExists(resolvedSigners)) {
+      checks.push({
+        group: "core",
+        id: "ssh-signing",
+        status: "pass",
+        required: false,
+        detail: `ssh-keygen available and ${ALLOWED_SIGNERS_ENV_VAR} configured`,
+      });
+    } else {
+      checks.push({
+        group: "core",
+        id: "ssh-signing",
+        status: "warn",
+        required: false,
+        detail: `${ALLOWED_SIGNERS_ENV_VAR} target not found`,
+        fix: `Create or fix the path in ${ALLOWED_SIGNERS_ENV_VAR}`,
+      });
+    }
+  } else {
+    checks.push({
+      group: "core",
+      id: "ssh-signing",
+      status: "pass",
+      required: false,
+      detail: "ssh-keygen available (optional --sign / allowed_signers ready)",
     });
   }
 

@@ -1,5 +1,5 @@
 import type { HandoffNotice, HandoffReport } from './handoff-report.ts';
-import { code, entries, formatCommitSignature, markdown, noticeTitle, text } from './markdown.ts';
+import { code, entries, formatCommitSignature, formatOperatorAttestation, markdown, noticeTitle, text } from './markdown.ts';
 import { renderSummary } from './render-summary.ts';
 
 // Renders the handoff report as Markdown (docs/handoff-report.md), with the auditor
@@ -120,9 +120,9 @@ export function renderHandoffReport(report: HandoffReport): string {
       const none = o.riskRetracted.length === 0 ? 'none recorded. Nobody is on record as accepting this risk.' : 'none standing. Every acceptance recorded was retracted, as listed below.';
       if (o.riskAccepted.length === 0) line(`- Risk accepted: ${none}`);
       // Every acceptance that stands at the head, in recording order (ADR 0010, 2026-10-20 amendment).
-      for (const r of o.riskAccepted) line(`- Risk accepted: by ${code(r.actor)} (${code(r.id)})${entries([r.ref])}. Scope: "${text(r.scope)}". Reason: "${text(r.reason)}" ${actedBy(r.actor, r.actorFacts, r.runBy)}`);
+      for (const r of o.riskAccepted) line(`- Risk accepted: by ${code(r.actor)} (${code(r.id)})${entries([r.ref])}. Scope: "${text(r.scope)}". Reason: "${text(r.reason)}" ${actedBy(r.actor, r.actorFacts, r.runBy)}${formatOperatorAttestation(r.attestation)}`);
       for (const x of o.riskRetracted) {
-        line(`- Risk accepted by ${code(x.actor)} (${code(x.id)})${entries([x.ref])}, retracted by ${code(x.retractedBy)} (Retractions recorded, below). It doesn't make the risk accepted. Scope: "${text(x.scope)}". Reason: "${text(x.reason)}" ${actedBy(x.actor, x.actorFacts, x.runBy)}`);
+        line(`- Risk accepted by ${code(x.actor)} (${code(x.id)})${entries([x.ref])}, retracted by ${code(x.retractedBy)} (Retractions recorded, below). It doesn't make the risk accepted. Scope: "${text(x.scope)}". Reason: "${text(x.reason)}" ${actedBy(x.actor, x.actorFacts, x.runBy)}${formatOperatorAttestation(x.attestation)}`);
       }
       line();
     }

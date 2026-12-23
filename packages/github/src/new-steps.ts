@@ -94,6 +94,14 @@ export function newSteps(entries: readonly LedgerEntry[], input: CollectedInput,
       const { verification: _thenV, ...thenCore } = then;
       if (isDeepStrictEqual(nowCore, thenCore)) return true;
     }
+    // Similarly, on a NEW step, re-collecting an already-ingested evidence bundle
+    // with toggled `--allowed-signers` / attestation metadata keeps the recorded entry
+    // as long as the bundle's content hash and non-attestation fields match.
+    if (!replayed && item.type === 'evidence') {
+      const { attestation: _nowA, ...nowCore } = now;
+      const { attestation: _thenA, ...thenCore } = then;
+      if (isDeepStrictEqual(nowCore, thenCore)) return true;
+    }
     const fields = actorFields[item.type].filter((f) => !isDeepStrictEqual(now[f], then[f]));
     if (fields.length > 0 && isDeepStrictEqual({ ...now, ...Object.fromEntries(fields.map((f) => [f, then[f]])) }, then)) {
       actorDiffers.push({ id: keyOf(item), fields });
@@ -178,7 +186,21 @@ function asCollected(e: TypedEntry): CollectedItem | null {
       if (e.actor === null) return null;
       return { type: 'claim', id: e.id, obligation: e.obligation, actor: e.actor, value: e.value, where: e.where, at: e.at };
     case 'evidence':
-      return { type: 'evidence', id: e.id, kind: e.evidenceKind, name: e.name, outcome: e.outcome, asserts: e.asserts, run: e.run, producer: e.producer, poster: e.poster, locator: e.locator, contentHash: e.contentHash, at: e.at };
+      return {
+        type: 'evidence',
+        id: e.id,
+        kind: e.evidenceKind,
+        name: e.name,
+        outcome: e.outcome,
+        asserts: e.asserts,
+        run: e.run,
+        producer: e.producer,
+        poster: e.poster,
+        locator: e.locator,
+        contentHash: e.contentHash,
+        at: e.at,
+        ...(e.attestation !== undefined ? { attestation: e.attestation } : {}),
+      };
     case 'sufficiency':
       return {
         type: 'sufficiency',
@@ -192,11 +214,21 @@ function asCollected(e: TypedEntry): CollectedItem | null {
         evidence: e.evidence.map((r) => r.id),
         coversWholeCriterion: e.coversWholeCriterion,
         at: e.at,
+        ...(e.attestation !== undefined ? { attestation: e.attestation } : {}),
       };
     case 'review':
       return { type: 'review', id: e.id, reviewer: e.reviewer, state: e.state, commit: e.commit, dismisses: e.dismisses, dismissedBy: e.dismissedBy, at: e.at };
     case 'risk-accepted':
-      return { type: 'risk-accepted', id: e.id, obligation: e.obligation, actor: e.actor, scope: e.scope, reason: e.reason, at: e.at };
+      return {
+        type: 'risk-accepted',
+        id: e.id,
+        obligation: e.obligation,
+        actor: e.actor,
+        scope: e.scope,
+        reason: e.reason,
+        at: e.at,
+        ...(e.attestation !== undefined ? { attestation: e.attestation } : {}),
+      };
     case 'correction':
       // A retraction of a derived claim has no actor.
       if (e.actor === null) return null;

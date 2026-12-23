@@ -31,7 +31,7 @@ type Ev = { readonly run: Run; readonly outcome?: EvidenceItem['outcome']; reado
 function scenario(evs: readonly Ev[], claims: readonly Claim[] = []) {
   const input = mutable(workedInput());
   input.steps[0].found.splice(7, 1, ...claims.map((value, i) => ({ type: 'claim', id: `cl-${i + 1}`, obligation: 'ob-1', actor: 'act-7', value, where: 'pr-body', at: gh(`09:41:0${i}`) })));
-  input.steps[1].found = evs.flatMap((e, i) => {
+  input.steps[1].found = evs.flatMap((e, i): readonly unknown[] => {
     const at = gh(`09:5${i}:00`);
     // A commit status's outcome, name, and producer follow from its post (ADR 0007, 2026-10-15 amendment).
     if (e.run.source === 'status') return [status(`ev-${i + 1}`, e.run.sha, at, e.run.state, 'act-7', e.run.context), evidenceLink(`ev-${i + 1}`, at)];

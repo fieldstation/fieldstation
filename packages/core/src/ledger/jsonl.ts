@@ -1,3 +1,4 @@
+import { SSH_EVIDENCE_NAMESPACE, SSH_JUDGMENT_NAMESPACE, validateOperatorAttestation } from '../attestation/signature.ts';
 import { claims, evidenceBases, obligationAuthorities, provenances, revisionApplicabilities, sufficiencies } from '../evidence/dimensions.ts';
 import { COMMIT_VERIFICATION_REASON_RE, runByValues } from '../input/collected.ts';
 import { utcSeconds } from '../time/utc.ts';
@@ -135,17 +136,36 @@ export function readLedger(text: string, deps: { readonly sha256Hex: (text: stri
       // ADR 0011, 2026-10-20 amendment: runBy, only on the entries of an operator step's items, other than its actor.
       const declares = (runByKinds as readonly string[]).includes(kind) && (o.foundIn as { step?: unknown } | undefined)?.step === 'operator';
       const allowsVerification = kind === 'revision';
+      const allowsAttestation = kind === 'evidence' || kind === 'sufficiency' || kind === 'risk-accepted';
       for (const k of Object.keys(o)) {
         if (
           !(envelopeFields as readonly string[]).includes(k) &&
           !bodyFields[kind].includes(k) &&
           !(k === 'runBy' && declares) &&
-          !(k === 'verification' && allowsVerification)
+          !(k === 'verification' && allowsVerification) &&
+          !(k === 'attestation' && allowsAttestation)
         ) {
           fail('unexpected-field', `a ${kind} entry has no field ${k}`);
         }
       }
       if (declares && 'runBy' in o && !(runByValues as readonly unknown[]).includes(o.runBy)) fail('missing-field', `runBy ${JSON.stringify(o.runBy)} is neither ${runByValues.join(' nor ')}`);
+      if (allowsAttestation && 'attestation' in o) {
+        const expectedNs = kind === 'evidence' ? SSH_EVIDENCE_NAMESPACE : SSH_JUDGMENT_NAMESPACE;
+        const attProblems = validateOperatorAttestation(o.attestation, 'attestation', expectedNs);
+        for (const msg of attProblems) {
+          fail(msg.includes('unexpected field') ? 'unexpected-field' : 'missing-field', msg);
+        }
+        if (
+          kind === 'sufficiency' &&
+          typeof o.attestation === 'object' &&
+          o.attestation !== null &&
+          typeof (o.attestation as { headSha?: unknown }).headSha === 'string' &&
+          typeof o.revision === 'string' &&
+          (o.attestation as { headSha: string }).headSha !== o.revision
+        ) {
+          fail('missing-field', 'attestation.headSha must match sufficiency revision');
+        }
+      }
       if (allowsVerification && 'verification' in o) {
         const v = o.verification;
         if (typeof v !== 'object' || v === null || Array.isArray(v)) {
