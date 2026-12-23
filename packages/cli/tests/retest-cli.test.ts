@@ -16,9 +16,11 @@ import {
   REPLAY_MANIFEST_SCHEMA,
   SHOWN_IN_FRAME_EXPR,
   buildRunNotes,
+  resolveRunNotes,
   saveAccessToKeyring,
   type CdpEventListener,
   type CdpTransport,
+  type RunNotesManifest,
 } from "@fieldstationsh/verifier";
 
 import { runCli } from "../src/main.ts";
@@ -315,5 +317,122 @@ describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
     );
     assert.equal(blockedMulti.code, 1);
     assert.match(blockedMulti.stderr, /bound to https:\/\/staging\.example\.com and cannot be used for https:\/\/attacker\.example/);
+
+    // 4. Expired session in OS keyring fails closed as blocked-or-not-assessed with fst creds login hint
+    await saveAccessToKeyring(store, "staging-expired", {
+      allowedOrigins: ["https://staging.example.com"],
+      cookies: [
+        {
+          name: "sid",
+          value: "expired-retest-cookie-1234",
+          url: "https://staging.example.com/",
+          expires: Math.floor(Date.parse("2026-12-18T10:30:00Z") / 1000),
+        },
+      ],
+      session: {
+        capturedAt: "2026-12-18T09:30:00Z",
+        expiresAt: "2026-12-18T10:30:00Z",
+        source: "interactive-login",
+      },
+    });
+    const expiredRetest = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--credential-slot",
+        "staging-expired",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "retest-expired-01",
+          secretStore: store,
+          now: () => "2026-12-18T11:30:00Z",
+        },
+      },
+    );
+    assert.equal(expiredRetest.code, 1);
+    assert.match(expiredRetest.stderr, /fst creds login staging-expired --origin https:\/\/staging\.example\.com/);
+    const expiredParsed = JSON.parse(expiredRetest.stdout) as {
+      retestOutcome: string;
+      grade: { claim: string };
+      sessionBlocked: boolean;
+      sessionHint: string;
+      bundlePath: string;
+    };
+    assert.equal(expiredParsed.retestOutcome, "inconclusive");
+    assert.equal(expiredParsed.grade.claim, "blocked-or-not-assessed");
+    assert.equal(expiredParsed.sessionBlocked, true);
+    assert.match(expiredParsed.sessionHint, /fst creds login staging-expired/);
+    const expiredBundle = JSON.parse(readFileSync(expiredParsed.bundlePath, "utf8")) as VerificationEvidenceBundle;
+    assert.equal(readFileSync(expiredParsed.bundlePath, "utf8").includes("expired-retest-cookie-1234"), false);
+    const expiredNotes = JSON.parse(
+      readFileSync(join(tenantDir, "runs", "retest-expired-01", "notes.json"), "utf8"),
+    ) as RunNotesManifest;
+    const resolvedExpired = resolveRunNotes(expiredBundle, expiredNotes);
+    assert.equal(resolvedExpired.limits.get("lim-session-expired")?.status, "verified");
+    assert.equal(resolvedExpired.findings.get("fnd-1")?.status, "verified");
+
+    // 5. Runtime HTTP 403 session rejection in `fst retest` fails closed with code 1 and fst creds login hint
+    const rejectingTransport = new FakeRetestTransport();
+    const origSend = rejectingTransport.send.bind(rejectingTransport);
+    rejectingTransport.send = async (method, params = {}, sessionId) => {
+      if (method === "Page.navigate") {
+        rejectingTransport.pageUrl = String(params.url ?? "about:blank");
+        rejectingTransport.emit(
+          "Network.responseReceived",
+          {
+            requestId: "req-403",
+            frameId: "frame-1",
+            type: "Document",
+            response: { url: rejectingTransport.pageUrl, status: 403 },
+          },
+          sessionId,
+        );
+        return { frameId: "frame-1" };
+      }
+      return origSend(method, params, sessionId);
+    };
+    const runtimeRejected = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--credential-slot",
+        "staging-bound",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "retest-rejected-403",
+          secretStore: store,
+          transport: rejectingTransport,
+          now: () => "2026-12-18T11:35:00Z",
+        },
+      },
+    );
+    assert.equal(runtimeRejected.code, 1);
+    assert.match(runtimeRejected.stderr, /fst creds login staging-bound --origin https:\/\/staging\.example\.com/);
+    const runtimeParsed = JSON.parse(runtimeRejected.stdout) as {
+      retestOutcome: string;
+      grade: { claim: string };
+      sessionBlocked: boolean;
+      sessionHint: string;
+    };
+    assert.equal(runtimeParsed.retestOutcome, "inconclusive");
+    assert.equal(runtimeParsed.grade.claim, "blocked-or-not-assessed");
+    assert.equal(runtimeParsed.sessionBlocked, true);
+    assert.match(runtimeParsed.sessionHint, /fst creds login staging-bound/);
   });
 });

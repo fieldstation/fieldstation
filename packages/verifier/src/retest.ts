@@ -24,6 +24,7 @@ import {
   DEFAULT_BUILD_META_TAG,
   REDACTED,
   REPLAY_MANIFEST_SCHEMA,
+  detectSessionRejection,
   normalizeOrigin,
   type AccessSettings,
   type CdpTransport,
@@ -61,6 +62,7 @@ export interface DeterministicRetestOptions {
   readonly expectedHeadSha?: string | null | undefined;
   readonly buildMetaTag?: string | undefined;
   readonly access?: AccessSettings | undefined;
+  readonly credentialSlot?: string | undefined;
   readonly capturesDir?: string | undefined;
   readonly actorId: string;
   /** Optional deterministic visible-text assertions that must appear during replay to claim `fixed`. */
@@ -79,6 +81,8 @@ export interface DeterministicRetestResult {
   readonly demotion: RetestDemotion | null;
   readonly captureCount: number;
   readonly withheldCaptureCount: number;
+  readonly sessionRejected: boolean;
+  readonly sessionHint: string | null;
 }
 
 /** Validates an untrusted `replay.json` manifest before executing replay or triage. */
@@ -233,6 +237,8 @@ export async function runDeterministicRetest(
     let hadBlock = false;
     let hadWithheld = false;
     let screenshotAttempted = false;
+    let sessionRejected = false;
+    let sessionHint: string | null = null;
 
     await harness.start();
 
@@ -262,6 +268,27 @@ export async function runDeterministicRetest(
           const target = resolveReplayUrl(frame.url, overrideOrigin);
           const nav = await harness.navigate(target);
           navigatedOnce = true;
+          if (options.access !== undefined) {
+            const rejection = detectSessionRejection(nav);
+            if (rejection.rejected) {
+              hadBlock = true;
+              sessionRejected = true;
+              const hintOrigin = [...allowedOrigins][0] ?? normalizeOrigin(target);
+              const slotArg = options.credentialSlot ?? "<slot>";
+              sessionHint = `Re-run \`fst creds login ${slotArg} --origin ${hintOrigin}\` to capture a fresh session.`;
+              const msg = `${rejection.reason}. ${sessionHint}`;
+              pushLimit("lim-session-rejected", msg);
+              steps.push({
+                seq: frame.seq,
+                action: "navigate",
+                status: "blocked",
+                detail: msg,
+                captureSha256: null,
+                withheldReason: null,
+              });
+              break;
+            }
+          }
           const statusBad = nav.status !== null && nav.status >= 400;
           if (statusBad) hadFailure = true;
           steps.push({
@@ -635,6 +662,8 @@ export async function runDeterministicRetest(
       demotion: evaluation.demotion,
       captureCount: allCaptures.length,
       withheldCaptureCount: allCaptures.length - nonWithheldCaptures.length,
+      sessionRejected,
+      sessionHint,
     };
   } finally {
     if (harness !== null) {

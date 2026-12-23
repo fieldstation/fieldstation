@@ -23,7 +23,7 @@ Fieldstation is open-source (MIT), runs locally or inside your own GitHub Action
 
 ## Credential handling & OS keyring
 
-- Staging credentials (`basicAuth`, custom `headers`, `cookies`) are stored only in macOS Keychain (`/usr/bin/security -i`) or Linux `libsecret` (`secret-tool`), piped over `stdin` so values never appear in process `argv` or shell history.
+- Staging credentials (`basicAuth`, custom `headers`, `cookies`, and origin-scoped web `storage`) are stored only in macOS Keychain (`/usr/bin/security -i`) or Linux `libsecret` (`secret-tool`), piped over `stdin` so values never appear in process `argv` or shell history.
 - Every credential slot is bound to explicit allowed origin(s). `fst verify` and `fst retest` verify every target origin against the slot's allowlist before launching Chrome or injecting credentials.
 - Inside Chrome, `AccessController` intercepts requests via CDP `Fetch` on every hop (including redirects and auto-attached OOPIFs): credentials are injected only on allowlisted origins, and `Cookie` headers are stripped on every cross-origin hop (preventing even same-host different-port RFC 6265 cookie leaks).
 - Session values, basic-auth tokens, header values, URL tokens, and common secret patterns are scrubbed (`[redacted]`) from snapshots, console logs, network summaries, `replay.json`, and `notes.json`.

@@ -95,11 +95,14 @@ fst creds set staging-qa --origin https://staging.example.com <<'EOF'
 }
 EOF
 
-# Confirm metadata without printing secret values
+# Or capture an interactive SSO / MFA / Cloudflare Access session via a visible browser window
+fst creds login staging-sso --origin https://staging.example.com --ttl 4h
+
+# Confirm metadata (origins, counts, expiry) without printing secret values
 fst creds check staging-qa --origin https://staging.example.com
 ```
 
-> **Current auth scope (v0.2):** `fst creds` supports HTTP Basic Auth (`basicAuth`), custom request headers (`headers`), and pre-populated session cookies (`cookies`). Automated form sign-in and interactive SSO/MFA session capture are planned for v0.3.
+> **Auth scope:** `fst creds` supports HTTP Basic Auth (`basicAuth`), custom request headers (`headers`), session cookies (`cookies`), and interactive human SSO/MFA/Cloudflare session capture (`fst creds login` or `fst verify --interactive-login`). Declarative automated HTML form sign-in is tracked in [#31](https://github.com/fieldstation/fieldstation/issues/31).
 
 ### Step 2: Verify the PR or preview URL
 

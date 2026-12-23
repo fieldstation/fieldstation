@@ -108,7 +108,8 @@ EOF
 
 Commands:
 - `fst creds set <slot> --origin <url>...` — reads JSON from `stdin` and writes to the OS keyring.
-- `fst creds check <slot> [--origin <url>...]` — verifies slot presence and origin binding without printing any secret value.
+- `fst creds login <slot> --origin <url>... [--url <start-url>] [--post-login-url <url>] [--post-login-selector <css>] [--ttl <duration>] [--timeout <duration>]` — opens a visible local Chromium window so you can complete SSO/MFA/Cloudflare sign-in directly, captures strictly origin-scoped cookies and web storage into the OS keyring with explicit expiry metadata, and closes the window.
+- `fst creds check <slot> [--origin <url>...]` — verifies slot presence, origin binding, and session expiry without printing any secret value.
 - `fst creds delete <slot>` — removes the slot from the OS keyring.
 
 ---

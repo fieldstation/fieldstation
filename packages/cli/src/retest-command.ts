@@ -11,14 +11,18 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSyn
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 import {
+  EVIDENCE_BUNDLE_SCHEMA,
+  computeGuarantees,
   gradeEvidenceBundle,
   guaranteesLine,
   handoffBrief,
   handoffReport,
   retestWords,
+  sealEvidenceBundle,
   validateEvidenceBundle,
   type ChangeId,
   type Governance,
+  type VerificationEvidenceBundleBody,
 } from "@fieldstationsh/core";
 import {
   collect,
@@ -43,12 +47,18 @@ import {
 import {
   ChromeCdpTransport,
   DEFAULT_BUILD_META_TAG,
+  REPLAY_MANIFEST_SCHEMA,
+  Redactor,
+  SessionExpiredError,
+  buildRunNotes,
   createSecretStore,
   loadAccessFromKeyring,
   normalizeOrigin,
   readOptionalRunNotes,
   replayManifestOrigins,
+  resolveRunNotes,
   runDeterministicRetest,
+  sanitizeNoteText,
   validateReplayManifest,
   writeRunNotesAtomic,
   type AccessSettings,
@@ -97,12 +107,12 @@ function errMessage(e: unknown): string {
 }
 
 function hasEmbeddedUrlCredentials(raw: string): boolean {
+  const secretParam = /(?:^|[?&#])(?:token|access_token|id_token|refresh_token|secret|password|passwd|api_key|apikey|session_id|sid|code|sig|signature|jwt)=/i;
   try {
     const u = new URL(raw);
     if (u.username !== "" || u.password !== "") return true;
-    if (u.hash.length > 1 && /[?&#=](?:token|access_token|secret|password|api_key|apikey)=/i.test(u.hash)) {
-      return true;
-    }
+    if (u.search.length > 1 && secretParam.test(u.search)) return true;
+    if (u.hash.length > 1 && secretParam.test(u.hash)) return true;
     return false;
   } catch {
     return /https?:\/\/[^/\s@]+@/.test(raw);
@@ -223,7 +233,8 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
       forbidText.push(r.value);
       i = r.next;
     } else if (arg.startsWith("-")) {
-      return { error: `Unknown flag for fst retest: ${arg}` };
+      const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+      return { error: `Unknown flag for fst retest: ${flagName} (run \`fst --help\` for usage)` };
     } else if (priorRunId === undefined) {
       priorRunId = arg;
     } else {
@@ -388,12 +399,18 @@ export async function runRetestCommand(
     expectedHeadSha = priorRun.bundle.change.head_sha;
   }
 
-  // 3. Load optional credentials from OS keyring (verifying EVERY origin in targetOrigins!)
+  // Validate newRunId BEFORE launching Chrome or sealing any blocked bundle.
+  const newRunId = retestRuntime.runId ?? `retest-${randomHex12()}`;
+  if (!RUN_ID_PATTERN.test(newRunId)) {
+    return { code: 2, stdout: "", stderr: `Invalid retest run ID ${JSON.stringify(newRunId)}\n` };
+  }
+
+  // 3. Load optional credentials from OS keyring (verifying EVERY origin in targetOrigins and session expiry!)
   let access: AccessSettings | undefined;
   if (args.credentialSlot !== undefined) {
     try {
       const store = retestRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
-      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, targetOrigins);
+      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, targetOrigins, { now });
       if (loaded === null) {
         return {
           code: 1,
@@ -403,14 +420,281 @@ export async function runRetestCommand(
       }
       access = loaded;
     } catch (e) {
+      if (e instanceof SessionExpiredError) {
+        const hint =
+          e.hint ?? `Re-run \`fst creds login ${args.credentialSlot} --origin ${firstOrigin}\` to capture a fresh session.`;
+        const runsRoot = join(tenantRoot, "runs");
+        const runDir = join(runsRoot, newRunId);
+        const capturesDir = join(runDir, "captures");
+        try {
+          mkdirSync(tenantRoot, { recursive: true, mode: 0o700 });
+          mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
+          const tenantReal = realpathSync(tenantRoot);
+          const runsReal = realpathSync(runsRoot);
+          const relRuns = relative(tenantReal, runsReal);
+          if (relRuns === "" || relRuns.startsWith("..") || isAbsolute(relRuns)) {
+            throw new Error(`Runs directory ${runsRoot} escapes tenant directory ${tenantRoot}`);
+          }
+          mkdirSync(runDir, { mode: 0o700 });
+          mkdirSync(capturesDir, { mode: 0o700 });
+        } catch (dirErr) {
+          return {
+            code: 1,
+            stdout: "",
+            stderr: `Could not exclusively create retest directory ${runDir}: ${errMessage(dirErr)}\n`,
+          };
+        }
+
+        const startedAt = now();
+        const endedAt = now();
+        const actorSeed = env.USER ?? env.LOGNAME ?? "local-operator";
+        const actorId = `act-${createHash("sha256").update(actorSeed).digest("hex").slice(0, 12)}`;
+        const replayCheckText = `Deterministic 0-token replay of ${priorRun.bundle.run.id}`;
+        const redactor = new Redactor();
+        const limitMsg = sanitizeNoteText(`${e.message}. ${hint}`, { redactText: (t) => redactor.redact(t) });
+        const carriedFindings = priorRun.bundle.findings.map((f) => ({
+          ...f,
+          evidence_hashes: [] as readonly string[],
+          human_decision: null,
+          retests: [
+            ...f.retests,
+            {
+              run_id: newRunId,
+              kind: "verify" as const,
+              outcome: "inconclusive",
+              checked_sha: null,
+            },
+          ],
+        }));
+        const body: VerificationEvidenceBundleBody = {
+          schema: EVIDENCE_BUNDLE_SCHEMA,
+          exported_at: endedAt,
+          change: {
+            host: priorRun.bundle.change.host,
+            repo: priorRun.bundle.change.repo,
+            pr: priorRun.bundle.change.pr,
+            head_sha: expectedHeadSha,
+            checked_sha: null,
+            build_state: "unverified",
+            pr_head_served: null,
+          },
+          run: {
+            id: newRunId,
+            kind: "retest",
+            follows: priorRun.bundle.run.id,
+            started_at: startedAt,
+            ended_at: endedAt,
+            end: "blocked",
+            change_verified: null,
+          },
+          execution: {
+            executor_kind: "deterministic-retest",
+            model: null,
+            confinement: "none",
+            guarantees: computeGuarantees({
+              confinement: "none",
+              ownAgent: false,
+              harnessCaptures: 0,
+              hiddenCredentialCount: 0,
+            }),
+            initiated_by: {
+              actor_id: actorId,
+              github_login_hash: null,
+              is_pr_author: null,
+            },
+          },
+          risk_and_scope: priorRun.bundle.risk_and_scope,
+          checks: [
+            {
+              id: "chk-retest-replay",
+              text_hash: sha256Hex(replayCheckText),
+              source: "ticket",
+              outcome: "blocked",
+              basis: "seen",
+              evidence_hashes: [],
+            },
+          ],
+          limits: [{ id: "lim-session-expired", summary_hash: sha256Hex(limitMsg) }],
+          findings: carriedFindings,
+          human_post: null,
+        };
+        const bundle = sealEvidenceBundle(body, sha256Hex, true);
+        const replay: ReplayManifest = {
+          schema: REPLAY_MANIFEST_SCHEMA,
+          run_id: newRunId,
+          redaction_enforced: true,
+          frames: [],
+        };
+        const bundleErrors = validateEvidenceBundle(bundle, sha256Hex);
+        const bundleJson = JSON.stringify(bundle, null, 2);
+        const replayJson = JSON.stringify(replay, null, 2);
+        if (
+          bundleErrors.length > 0 ||
+          containsSecret(bundleJson) ||
+          containsPersonalData(bundleJson)
+        ) {
+          rmSync(runDir, { recursive: true, force: true });
+          return {
+            code: 1,
+            stdout: "",
+            stderr: `Refusing to write invalid blocked retest bundle: ${bundleErrors.join("; ")}\n`,
+          };
+        }
+        const resolvedPriorNotes = resolveRunNotes(priorRun.bundle, priorNotes);
+        const carriedFindingNotes: {
+          id: string;
+          title: string;
+          summary: string;
+          check_id: string | null;
+          evidence_hashes: readonly string[];
+        }[] = [];
+        for (const f of carriedFindings) {
+          const priorResolved = resolvedPriorNotes.findings.get(f.id);
+          if (priorResolved?.status === "verified") {
+            carriedFindingNotes.push({
+              id: f.id,
+              title: priorResolved.note.title,
+              summary: priorResolved.note.summary,
+              check_id: f.check_id,
+              evidence_hashes: f.evidence_hashes,
+            });
+          }
+        }
+        const replayPath = join(runDir, "replay.json");
+        const bundlePath = join(runDir, "bundle.json");
+        writeFileSync(replayPath, `${replayJson}\n`, { mode: 0o600 });
+        try {
+          writeRunNotesAtomic(
+            runDir,
+            buildRunNotes({
+              runId: newRunId,
+              checks: [{ id: "chk-retest-replay", text: replayCheckText, reason: limitMsg }],
+              limits: [{ id: "lim-session-expired", summary: limitMsg }],
+              findings: carriedFindingNotes,
+              redactText: (t) => redactor.redact(t),
+            }),
+          );
+        } catch (notesErr) {
+          rmSync(runDir, { recursive: true, force: true });
+          return { code: 1, stdout: "", stderr: `${errMessage(notesErr)}\n` };
+        }
+        writeFileSync(bundlePath, `${bundleJson}\n`, { mode: 0o600 });
+
+        let ingested = false;
+        if (args.ingest && ingestChange !== null && ingestToken !== null) {
+          try {
+            const tenant = openTenant(tenantRoot, args.tenantId);
+            const release = lockTenant(tenant);
+            try {
+              const collectDeps: CollectDeps = runtime.collectDeps ?? {
+                now,
+                random: randomHex12,
+                fetchFn: async (url, init) => {
+                  const res = await fetch(url, { method: init.method, headers: init.headers, redirect: init.redirect });
+                  return { status: res.status, headers: res.headers, text: () => res.text() };
+                },
+              };
+              const collected = await collect(
+                ingestChange,
+                tenant,
+                ingestGoverned,
+                ingestToken,
+                collectDeps,
+                false,
+                true,
+                [bundlePath],
+              );
+              if (collected.ledger.outcome === "refused" || collected.problems.length > 0) {
+                const reason =
+                  collected.problems.length > 0
+                    ? collected.problems.join("; ")
+                    : (collected.ledger.reason ?? "ledger refused the collection");
+                return {
+                  code: 1,
+                  stdout: "",
+                  stderr: `Retest saved to ${runDir}, but ledger ingestion had errors: ${reason}\n`,
+                };
+              }
+              ingested = true;
+            } finally {
+              release();
+            }
+          } catch (ingestErr) {
+            return {
+              code: 1,
+              stdout: "",
+              stderr: `Retest saved to ${runDir}, but ledger ingestion failed: ${errMessage(ingestErr)}\n`,
+            };
+          }
+        }
+
+        const grade = gradeEvidenceBundle(bundle, bundle.change.head_sha);
+        if (args.tier === "full") {
+          return {
+            code: 1,
+            stdout: `${JSON.stringify({ bundle, replay, grade, steps: [], retestOutcome: "inconclusive", demotion: "not-completed", sessionBlocked: true, sessionRejected: true, sessionHint: hint, ingested }, null, 2)}\n`,
+            stderr: `${limitMsg}\n`,
+          };
+        }
+        if (args.tier === "agent") {
+          return {
+            code: 1,
+            stdout: `${JSON.stringify({
+              schema: AGENT_RETEST_SCHEMA,
+              runId: newRunId,
+              follows: args.priorRunId,
+              retestOutcome: "inconclusive",
+              demotion: "not-completed",
+              tokensUsed: 0,
+              build: {
+                headSha: bundle.change.head_sha,
+                checkedSha: null,
+                state: "unverified",
+                prHeadServed: null,
+              },
+              grade,
+              stepsExecuted: 0,
+              captureCount: 0,
+              withheldCaptureCount: 0,
+              sessionBlocked: true,
+              sessionRejected: true,
+              sessionHint: hint,
+              ingested,
+              bundlePath,
+            }, null, 2)}\n`,
+            stderr: `${limitMsg}\n`,
+          };
+        }
+        const prLabel =
+          bundle.change.host === "local"
+            ? firstOrigin
+            : `${bundle.change.repo}#${bundle.change.pr}`;
+        const lines = [
+          `# Deterministic retest (0 tokens): ${prLabel}`,
+          "",
+          `**Run:** \`${newRunId}\` (follows \`${args.priorRunId}\`) · **Outcome:** ${retestWords("inconclusive", "not-completed")}`,
+          `**Build:** unknown (\`unverified\`) · **Provenance:** \`${grade.provenance}\` · **Sufficiency:** \`${grade.sufficiency}\` · **Claim:** \`${grade.claim}\``,
+          "",
+          `- **Blocked:** ${limitMsg}`,
+          `- **Next:** ${hint}`,
+          "",
+          "<details>",
+          "<summary>Details: bundle hash & handoff</summary>",
+          "",
+          `- **Bundle SHA-256:** \`${bundle.integrity.bundle_sha256}\``,
+          `- **Saved run:** \`${runDir}\``,
+          "",
+          "</details>",
+          "",
+        ];
+        return {
+          code: 1,
+          stdout: sanitizeGitHubMentions(lines.join("\n")),
+          stderr: `${limitMsg}\n`,
+        };
+      }
       return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
     }
-  }
-
-  // Validate newRunId and verify runsRoot containment BEFORE launching Chrome.
-  const newRunId = retestRuntime.runId ?? `retest-${randomHex12()}`;
-  if (!RUN_ID_PATTERN.test(newRunId)) {
-    return { code: 2, stdout: "", stderr: `Invalid retest run ID ${JSON.stringify(newRunId)}\n` };
   }
 
   // 4. Launch CDP transport
@@ -464,6 +748,7 @@ export async function runRetestCommand(
       expectedHeadSha,
       buildMetaTag: args.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
       access,
+      credentialSlot: args.credentialSlot,
       capturesDir,
       actorId,
       ...(args.expectText.length > 0 ? { expectText: args.expectText } : {}),
@@ -561,13 +846,19 @@ export async function runRetestCommand(
   }
 
   const grade = gradeEvidenceBundle(result.bundle, result.bundle.change.head_sha);
-  const exitCode = result.retestOutcome === "still-reproduces" || result.retestOutcome === "partly-fixed" ? 1 : 0;
+  const exitCode =
+    result.sessionRejected ||
+    result.retestOutcome === "still-reproduces" ||
+    result.retestOutcome === "partly-fixed"
+      ? 1
+      : 0;
+  const sessionStderr = result.sessionRejected && result.sessionHint !== null ? `${result.sessionHint}\n` : "";
 
   if (args.tier === "full") {
     return {
       code: exitCode,
-      stdout: `${JSON.stringify({ bundle: result.bundle, replay: result.replay, grade, steps: result.steps, retestOutcome: result.retestOutcome, demotion: result.demotion, ingested }, null, 2)}\n`,
-      stderr: "",
+      stdout: `${JSON.stringify({ bundle: result.bundle, replay: result.replay, grade, steps: result.steps, retestOutcome: result.retestOutcome, demotion: result.demotion, ...(result.sessionRejected ? { sessionBlocked: true, sessionRejected: true, sessionHint: result.sessionHint } : {}), ingested }, null, 2)}\n`,
+      stderr: sessionStderr,
     };
   }
 
@@ -591,10 +882,11 @@ export async function runRetestCommand(
         stepsExecuted: result.steps.length,
         captureCount: result.captureCount,
         withheldCaptureCount: result.withheldCaptureCount,
+        ...(result.sessionRejected ? { sessionBlocked: true, sessionRejected: true, sessionHint: result.sessionHint } : {}),
         ingested,
         bundlePath,
       }, null, 2)}\n`,
-      stderr: "",
+      stderr: sessionStderr,
     };
   }
 
@@ -611,11 +903,13 @@ export async function runRetestCommand(
     "",
     `- **Steps replayed:** ${result.steps.length} · **Captures:** ${result.captureCount} (${result.withheldCaptureCount} withheld)`,
     `- **Guarantees:** ${guaranteesLine(result.bundle.execution.guarantees)}`,
-    ...(result.demotion === "no-assertions"
-      ? [
-          `- **Next:** inspect fresh captures in \`fst triage ${newRunId}\` or re-run with \`--expect-text\` / \`--forbid-text\` to verify the fix automatically.`,
-        ]
-      : []),
+    ...(result.sessionRejected && result.sessionHint !== null
+      ? [`- **Next:** ${result.sessionHint}`]
+      : result.demotion === "no-assertions"
+        ? [
+            `- **Next:** inspect fresh captures in \`fst triage ${newRunId}\` or re-run with \`--expect-text\` / \`--forbid-text\` to verify the fix automatically.`,
+          ]
+        : []),
     "",
     "<details>",
     "<summary>Details: bundle hash, steps & handoff</summary>",
@@ -632,6 +926,6 @@ export async function runRetestCommand(
   return {
     code: exitCode,
     stdout: sanitizeGitHubMentions(lines.join("\n")),
-    stderr: "",
+    stderr: sessionStderr,
   };
 }

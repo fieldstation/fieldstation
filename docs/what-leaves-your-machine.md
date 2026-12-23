@@ -14,7 +14,7 @@ Here is everything that does leave your machine, and where it goes.
 - **Headless CI mode (`fst collect`, `fst brief`, `fst publish`, `action.yml`) talks only to GitHub.** It uses zero browser binaries and sends nothing to any AI model provider.
 - **Deterministic retests (`fst retest`) send nothing to a model provider.** Steps replay locally in Chromium against your target URL.
 - **Local verification (`fst verify`) sends what the agent sees to your chosen model provider.** What the agent reads of your preview goes to Anthropic (Claude Code), OpenAI (Codex), Google (Gemini CLI), or whichever provider your `--executor own-agent` uses, under your own account or API key. If the app is your company's, use your company's plan or key.
-- **Fieldstation never hands the agent your staging credentials.** Basic Auth, custom headers, and session cookies stay in your OS Keychain (`security`) or Linux `libsecret` (`secret-tool`), are injected by Fieldstation's browser harness only on allowlisted origins, and are replaced with `[redacted]` in logs, snapshots, replay manifests, and notes. Screenshots displaying a detected secret are withheld from both the agent and GitHub uploads.
+- **Fieldstation never hands the agent your staging credentials.** Basic Auth, custom headers, session cookies, and origin-scoped web storage stay in your OS Keychain (`security`) or Linux `libsecret` (`secret-tool`), are injected by Fieldstation's browser harness only on allowlisted origins, and are replaced with `[redacted]` in logs, snapshots, replay manifests, and notes. Screenshots displaying a detected secret are withheld from both the agent and GitHub uploads.
 - **Nothing publishes to GitHub under your token without explicit confirmation.** Local publishing requires `--run-by person --confirm` (or the confirmation modal in `fst triage`). In CI, `action.yml` publishes only on same-repo PRs when `--ci` is explicitly passed.
 
 ---
@@ -37,7 +37,7 @@ Fieldstation does **not** proxy or inspect your agent's API traffic to Anthropic
 
 Fieldstation launches your locally installed Chrome or Chromium in a fresh temporary profile (no Playwright download, no reuse of your personal browser profile) and navigates only to allowlisted `http(s)` origins:
 
-- Configured `basicAuth`, `headers`, and `cookies` from your OS keyring slot are injected strictly on allowlisted origins.
+- Configured `basicAuth`, `headers`, `cookies`, and origin-scoped web `storage` from your OS keyring slot are injected strictly on allowlisted origins.
 - On any cross-origin redirect, subframe, or navigation outside the allowlist, Fieldstation injects nothing and strips `Cookie` headers so session cookies cannot leak across origins or ports.
 - Interactions (`click`, `type`, `press`) execute inside your target environment just as a human tester would. Point Fieldstation at a preview or staging environment, not production with destructive test flows.
 
