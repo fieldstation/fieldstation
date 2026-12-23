@@ -27,6 +27,11 @@ const CREDENTIAL_WORDS = new Set([
   "xsrf",
   "otp",
   "apikey",
+  "verifier",
+  "nonce",
+  "refresh",
+  "ticket",
+  "clearance",
 ]);
 
 const CREDENTIAL_PAIRS = new Set([
@@ -58,6 +63,12 @@ const SENSITIVE_QUERY_KEYS = new Set([
   "code",
   "signature",
   "sig",
+  "jwt",
+  "login_hint",
+  "email",
+  "user",
+  "username",
+  "account",
 ]);
 
 /** Patterns for baseline scrubbing of unregistered tokens/credentials. */
@@ -181,8 +192,8 @@ function walk(
   if (typeof value === "object" && value !== null) {
     for (const [key, item] of Object.entries(value)) {
       const keyNamed = credentialNamed(key);
-      const direct = named && (typeof item !== "object" || item === null);
-      walk(item, keyNamed || direct, add, depth + 1);
+      const inheritNamed = named || keyNamed;
+      walk(item, inheritNamed, add, depth + 1);
     }
   }
 }
@@ -280,7 +291,8 @@ export class Redactor {
         for (const [key, v] of params.entries()) {
           const lower = key.toLowerCase();
           const keySensitive = SENSITIVE_QUERY_KEYS.has(lower) || credentialNamed(key);
-          if (keySensitive || this.holds(v)) {
+          const looksLikeEmail = /@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(v);
+          if (keySensitive || looksLikeEmail || this.holds(v)) {
             mutated = true;
             next.append(key, REDACTED);
           } else {

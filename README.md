@@ -218,7 +218,7 @@ Brief, collection, verification, and retest commands support three output tiers 
 | `fst brief <pr>` | CI / Local | default, `--json`, `--full` | Render 3-tier verification brief from local ledger |
 | `fst link \| judge \| accept-risk \| retract` | Local / Operator | default, `--json`, `--full` | Record explicit `--run-by person\|agent` judgments & links |
 | `fst publish <pr>` | Human-gated or `--ci` | default, `--json` | Publish commit status, single upserted PR comment, and additive Markdown PR Artifact |
-| `fst creds <set\|check\|delete> <slot>` | Local only | default, `--json` | Manage origin-bound credentials in OS Keychain / `libsecret` |
+| `fst creds <set\|check\|delete\|login> <slot>` | Local only | default, `--json` | Manage origin-bound credentials or capture interactive SSO/MFA/Cloudflare sessions in OS Keychain / `libsecret` |
 | `fst verify <pr-or-url>` | Local only | default, `--json`, `--full` | Run credential-blind browser verification over raw CDP + MCP |
 | `fst retest <run-id>` | Local only | default, `--json`, `--full` | Replay recorded steps at 0 LLM tokens with same-build / unserved-head demotion |
 | `fst triage <run-id>` | Local only | default, `--json` | Open ephemeral `localhost` review UI for screenshots, finding decisions, and confirmation-gated GitHub publishing |

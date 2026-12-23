@@ -21,10 +21,12 @@ import {
 import {
   MemorySecretStore,
   SHOWN_IN_FRAME_EXPR,
+  resolveRunNotes,
   runMcpStdioProxy,
   saveAccessToKeyring,
   type CdpEventListener,
   type CdpTransport,
+  type RunNotesManifest,
 } from "@fieldstationsh/verifier";
 
 import { runCli } from "../src/main.ts";
@@ -522,6 +524,291 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     );
     assert.equal(failRes.code, 1);
     assert.equal(existsSync(join(tenantDir, "runs", "verify-bridge-fail", "bundle.json")), true);
+  });
+
+  test("fails closed as blocked-or-not-assessed on expired or server-rejected sessions, and supports --interactive-login", async () => {
+    const tenantDir = join(dir, "tenant-sso-verify");
+    const store = new MemorySecretStore();
+
+    // 1. Expired keyring session fails closed before launching Chrome or any LLM agent
+    await saveAccessToKeyring(store, "expired-sso", {
+      allowedOrigins: ["https://staging.example.com"],
+      cookies: [
+        {
+          name: "sid",
+          value: "expired-secret-cookie-1234",
+          url: "https://staging.example.com/",
+          expires: Math.floor(Date.parse("2026-12-23T11:00:00Z") / 1000),
+        },
+      ],
+      session: {
+        capturedAt: "2026-12-23T10:00:00Z",
+        expiresAt: "2026-12-23T11:00:00Z",
+        source: "interactive-login",
+      },
+    });
+    let driverCalled = false;
+    let transportCreated = false;
+    const expiredRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "expired-sso",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-expired-01",
+          secretStore: store,
+          now: () => "2026-12-23T12:00:00Z",
+          createTransport: async () => {
+            transportCreated = true;
+            return new FakeTransport();
+          },
+          sessionDriver: async () => {
+            driverCalled = true;
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "ok", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(expiredRes.code, 1);
+    assert.equal(transportCreated, false, "must not launch Chrome when session is already expired");
+    assert.equal(driverCalled, false, "must not invoke agent when session is expired");
+    assert.match(expiredRes.stderr, /fst creds login expired-sso --origin https:\/\/staging\.example\.com/);
+    const expiredOut = JSON.parse(expiredRes.stdout) as {
+      grade: { claim: string };
+      run: { end: string; change_verified: boolean | null };
+      sessionBlocked: boolean;
+      sessionHint: string;
+      bundlePath: string;
+    };
+    assert.equal(expiredOut.grade.claim, "blocked-or-not-assessed");
+    assert.equal(expiredOut.run.end, "blocked");
+    assert.equal(expiredOut.run.change_verified, null);
+    assert.equal(expiredOut.sessionBlocked, true);
+    assert.match(expiredOut.sessionHint, /fst creds login expired-sso/);
+    assert.equal(readFileSync(expiredOut.bundlePath, "utf8").includes("expired-secret-cookie-1234"), false);
+
+    // 2. Server-rejected session (off-origin SSO redirect with PII login_hint) fails closed before invoking agent,
+    //    writes verified notes.json hashes (no trailing-slash mismatch), and keeps PII out of replay.json
+    await saveAccessToKeyring(store, "live-but-rejected", {
+      allowedOrigins: ["https://staging.example.com"],
+      cookies: [
+        {
+          name: "sid",
+          value: "revoked-secret-cookie-5678",
+          url: "https://staging.example.com/",
+          expires: Math.floor(Date.parse("2026-12-23T15:00:00Z") / 1000),
+        },
+      ],
+      session: {
+        capturedAt: "2026-12-23T11:00:00Z",
+        expiresAt: "2026-12-23T15:00:00Z",
+        source: "interactive-login",
+      },
+    });
+    const listeners = new Map<string, ((p: Record<string, unknown>, s?: string) => void)[]>();
+    const rejectingTransport: CdpTransport = {
+      async send(method, _params = {}, sessionId) {
+        if (method === "Target.createBrowserContext") return { browserContextId: "ctx-1" };
+        if (method === "Target.createTarget") return { targetId: "t-1" };
+        if (method === "Target.attachToTarget") return { sessionId: "s-1" };
+        if (method === "Page.navigate") {
+          for (const fn of listeners.get("Network.responseReceived") ?? []) {
+            fn(
+              {
+                requestId: "r-sso",
+                frameId: "f-1",
+                type: "Document",
+                response: { url: "https://acme.okta.com/oauth2/authorize?login_hint=alice@acme.com&code=secret99", status: 200 },
+              },
+              sessionId,
+            );
+          }
+          return { frameId: "f-1" };
+        }
+        return {};
+      },
+      on(method, listener) {
+        const list = listeners.get(method) ?? [];
+        list.push(listener);
+        listeners.set(method, list);
+      },
+      async close() {},
+    };
+    const rejectedRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "live-but-rejected",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-rejected-sso",
+          secretStore: store,
+          transport: rejectingTransport,
+          now: () => "2026-12-23T12:00:00Z",
+          sessionDriver: async () => {
+            driverCalled = true;
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "ok", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(rejectedRes.code, 1);
+    assert.equal(driverCalled, false, "must abort before agent when staging redirects off-origin to IdP");
+    const rejectedOut = JSON.parse(rejectedRes.stdout) as {
+      grade: { claim: string };
+      sessionBlocked: boolean;
+      sessionHint: string;
+      bundlePath: string;
+      replayPath: string;
+      runDir: string;
+    };
+    assert.equal(rejectedOut.grade.claim, "blocked-or-not-assessed");
+    assert.equal(rejectedOut.sessionBlocked, true);
+    assert.match(rejectedOut.sessionHint, /fst creds login live-but-rejected/);
+    const rejectedReplayRaw = readFileSync(rejectedOut.replayPath, "utf8");
+    assert.equal(rejectedReplayRaw.includes("alice@acme.com"), false, "IdP email must not leak into replay.json");
+    assert.equal(rejectedReplayRaw.includes("secret99"), false, "IdP oauth code must not leak into replay.json");
+    const rejectedBundle = JSON.parse(readFileSync(rejectedOut.bundlePath, "utf8")) as VerificationEvidenceBundle;
+    const rejectedNotes = JSON.parse(readFileSync(join(rejectedOut.runDir, "notes.json"), "utf8")) as RunNotesManifest;
+    assert.equal(
+      resolveRunNotes(rejectedBundle, rejectedNotes).limits.get("lim-session-rejected")?.status,
+      "verified",
+      "blocked limit note hash must verify cleanly in fst triage",
+    );
+
+    // 2b. Guard errors: --interactive-login without --credential-slot and invalid slot names fail at parse time
+    const noSlotInteractive = await runCli(["verify", "https://staging.example.com/dashboard", "--interactive-login"]);
+    assert.equal(noSlotInteractive.code, 2);
+    assert.match(noSlotInteractive.stderr, /requires --credential-slot/);
+    const badSlotName = await runCli([
+      "verify",
+      "https://staging.example.com/dashboard",
+      "--credential-slot",
+      "../escape",
+      "--interactive-login",
+    ]);
+    assert.equal(badSlotName.code, 2);
+    assert.match(badSlotName.stderr, /Invalid credential slot/);
+
+    // 3. --interactive-login captures session into keyring, closes visible browser BEFORE launching headless verify
+    const lifecycleOrder: string[] = [];
+    const loginTransport: CdpTransport = {
+      async send(method) {
+        if (method === "Target.getTargets") {
+          return { targetInfos: [{ targetId: "p-1", type: "page", url: "https://staging.example.com/dashboard" }] };
+        }
+        if (method === "Target.attachToTarget") return { sessionId: "login-sid" };
+        if (method === "Network.getCookies") {
+          return {
+            cookies: [
+              {
+                name: "sso_sid",
+                value: "captured-interactive-secret-1234",
+                domain: "staging.example.com",
+                path: "/",
+                httpOnly: true,
+                secure: true,
+                expires: Math.floor(Date.parse("2026-12-23T16:00:00Z") / 1000),
+              },
+            ],
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          return {
+            result: {
+              value: {
+                origin: "https://staging.example.com",
+                href: "https://staging.example.com/dashboard",
+                localStorage: {},
+                sessionStorage: {},
+              },
+            },
+          };
+        }
+        return {};
+      },
+      on() {},
+      async close() {
+        lifecycleOrder.push("visible-closed");
+      },
+    };
+    const interactiveRes = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "fresh-sso",
+        "--interactive-login",
+        "--restricted",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-interactive-01",
+          secretStore: store,
+          loginTransport,
+          waitForUserReady: async () => {},
+          createTransport: async () => {
+            lifecycleOrder.push("headless-launched");
+            return new FakeTransport();
+          },
+          now: () => "2026-12-23T12:00:00Z",
+          sessionDriver: async ({ mcp }) => {
+            const shotResp = await mcp.handleRequest({
+              id: 1,
+              method: "tools/call",
+              params: { name: "screenshot", arguments: { label: "authed" } },
+            });
+            const parsedShot = JSON.parse(
+              ((shotResp?.result as { content: { text: string }[] }).content[0]!).text,
+            ) as { sha256: string };
+            await mcp.handleRequest({
+              id: 2,
+              method: "tools/call",
+              params: {
+                name: "report_check",
+                arguments: {
+                  id: "chk-sso",
+                  text: "Dashboard renders behind SSO",
+                  source: "ticket",
+                  outcome: "passed",
+                  basis: "seen",
+                  evidence_hashes: [parsedShot.sha256],
+                },
+              },
+            });
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "verified", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(interactiveRes.code, 0, interactiveRes.stderr);
+    assert.deepEqual(lifecycleOrder, ["visible-closed", "headless-launched"]);
+    const interactiveOut = JSON.parse(interactiveRes.stdout) as {
+      guarantees: { passwords_hidden_count: number };
+      bundlePath: string;
+    };
+    assert.equal(interactiveOut.guarantees.passwords_hidden_count, 1);
+    assert.equal(readFileSync(interactiveOut.bundlePath, "utf8").includes("captured-interactive-secret-1234"), false);
   });
 
   test("AGENTS.md DAG: only lazy-loaded local CLI commands import @fieldstationsh/verifier", () => {

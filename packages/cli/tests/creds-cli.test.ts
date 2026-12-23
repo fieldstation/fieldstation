@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
 
-import { MemorySecretStore, loadAccessFromKeyring } from "@fieldstationsh/verifier";
+import {
+  MemorySecretStore,
+  loadAccessFromKeyring,
+  type CdpTransport,
+  type RawCdpCookie,
+} from "@fieldstationsh/verifier";
 
 import { AGENT_CREDS_SCHEMA } from "../src/creds-command.ts";
 import { runCli } from "../src/main.ts";
@@ -148,5 +153,184 @@ describe("fst creds CLI: OS keyring credential slots without argv secrets", () =
     ]);
     assert.equal(flagValueSecret.code, 2);
     assert.match(flagValueSecret.stderr, /Refusing/);
+  });
+
+  test("fst creds login captures origin-scoped session into OS keyring and checks expiry without printing secrets", async () => {
+    const store = new MemorySecretStore();
+    const nowIso = "2026-12-23T12:00:00Z";
+    const nowSec = Math.floor(Date.parse(nowIso) / 1000);
+    const cookieSecret = "super-secret-sso-cookie-value-9999";
+    const storageSecret = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzc28ifQ.storageSig12345";
+
+    const makeLoginTransport = (): CdpTransport => {
+      let currentUrl = "about:blank";
+      const cookies: RawCdpCookie[] = [
+        {
+          name: "staging_sid",
+          value: cookieSecret,
+          domain: "staging.example.com",
+          path: "/",
+          httpOnly: true,
+          secure: true,
+          sameSite: "Lax",
+          expires: nowSec + 3600,
+        },
+        {
+          name: "okta_sid",
+          value: "okta-idp-secret-excluded-7777",
+          domain: "acme.okta.com",
+          path: "/",
+          expires: nowSec + 3600,
+        },
+      ];
+      return {
+        async send(method, params = {}) {
+          if (method === "Target.getTargets") {
+            return { targetInfos: [{ targetId: "p1", type: "page", url: currentUrl }] };
+          }
+          if (method === "Target.attachToTarget") return { sessionId: "sid-1" };
+          if (method === "Page.navigate") {
+            currentUrl = String(params.url ?? "about:blank");
+            return { frameId: "f1" };
+          }
+          if (method === "Network.getCookies") return { cookies };
+          if (method === "Runtime.evaluate") {
+            return {
+              result: {
+                value: {
+                  origin: "https://staging.example.com",
+                  href: "https://staging.example.com/dashboard",
+                  localStorage: { access_token: storageSecret },
+                  sessionStorage: {},
+                },
+              },
+            };
+          }
+          return {};
+        },
+        on() {},
+        async close() {},
+      };
+    };
+
+    // 1. Missing --origin, mismatched --url origin, and overflowing --timeout fail closed before launching Chrome
+    const missingOrigin = await runCli(["creds", "login", "staging-sso"]);
+    assert.equal(missingOrigin.code, 2);
+    assert.match(missingOrigin.stderr, /requires at least one --origin/);
+
+    let launchedForBadUrl = false;
+    const badStartUrl = await runCli(
+      ["creds", "login", "staging-sso", "--origin", "https://staging.example.com", "--url", "https://other.example.com/login"],
+      {
+        verifyRuntime: {
+          secretStore: store,
+          createLoginTransport: async () => {
+            launchedForBadUrl = true;
+            return makeLoginTransport();
+          },
+        },
+      },
+    );
+    assert.equal(badStartUrl.code, 2);
+    assert.equal(launchedForBadUrl, false, "must reject mismatched --url origin before launching Chrome");
+    assert.match(badStartUrl.stderr, /outside allowed origins/);
+
+    const badTimeout = await runCli([
+      "creds",
+      "login",
+      "staging-sso",
+      "--origin",
+      "https://staging.example.com",
+      "--timeout",
+      "25d",
+    ]);
+    assert.equal(badTimeout.code, 2);
+    assert.match(badTimeout.stderr, /between 10s and 1h/);
+
+    // 2. Non-TTY stdin without --post-login-url / --post-login-selector fails closed
+    const nonTty = await runCli(["creds", "login", "staging-sso", "--origin", "https://staging.example.com"], {
+      verifyRuntime: { secretStore: store, stdin: new PassThrough() },
+    });
+    assert.equal(nonTty.code, 2);
+    assert.match(nonTty.stderr, /interactive TTY/i);
+
+    // 2b. Real TTY stdin stream pressing Enter succeeds cleanly (regression for synchronous rl.close())
+    const ttyStdin = new PassThrough() as PassThrough & { isTTY?: boolean };
+    ttyStdin.isTTY = true;
+    const promptedMessages: string[] = [];
+    const ttyLoginPromise = runCli(
+      ["creds", "login", "staging-tty", "--origin", "https://staging.example.com"],
+      {
+        verifyRuntime: {
+          secretStore: store,
+          stdin: ttyStdin,
+          loginTransport: makeLoginTransport(),
+          onPrompt: (msg: string) => {
+            promptedMessages.push(msg);
+            ttyStdin.write("\n");
+          },
+          now: () => nowIso,
+        },
+      },
+    );
+    const ttyRes = await ttyLoginPromise;
+    assert.equal(ttyRes.code, 0, ttyRes.stderr);
+    assert.equal(promptedMessages.length, 1);
+    assert.match(ttyRes.stdout, /Saved interactive session for slot `staging-tty`/);
+    assert.equal(ttyRes.stdout.includes(cookieSecret), false);
+
+    // 3. Interactive login (--json) captures strictly origin-scoped state & never prints secret values
+    const loginJson = await runCli(
+      ["creds", "login", "staging-sso", "--origin", "https://staging.example.com", "--ttl", "30m", "--json"],
+      {
+        verifyRuntime: {
+          secretStore: store,
+          loginTransport: makeLoginTransport(),
+          waitForUserReady: async () => {},
+          now: () => nowIso,
+        },
+      },
+    );
+    assert.equal(loginJson.code, 0, loginJson.stderr);
+    const parsedLogin = JSON.parse(loginJson.stdout) as {
+      schema: string;
+      action: string;
+      saved: boolean;
+      slot: string;
+      allowedOrigins: string[];
+      cookieCount: number;
+      storageOriginCount: number;
+      storageKeyCount: number;
+      expiresAt: string | null;
+      expired: boolean;
+    };
+    assert.equal(parsedLogin.schema, AGENT_CREDS_SCHEMA);
+    assert.equal(parsedLogin.action, "login");
+    assert.equal(parsedLogin.saved, true);
+    assert.deepEqual(parsedLogin.allowedOrigins, ["https://staging.example.com"]);
+    assert.equal(parsedLogin.cookieCount, 1);
+    assert.equal(parsedLogin.storageOriginCount, 1);
+    assert.equal(parsedLogin.storageKeyCount, 1);
+    assert.equal(parsedLogin.expiresAt, "2026-12-23T12:30:00Z");
+    assert.equal(parsedLogin.expired, false);
+    assert.equal(loginJson.stdout.includes(cookieSecret), false);
+    assert.equal(loginJson.stdout.includes(storageSecret), false);
+    assert.equal(loginJson.stdout.includes("okta-idp-secret"), false);
+    assert.equal(loginJson.stderr.includes(cookieSecret), false);
+
+    // 4. `fst creds check` reports expiry and fails closed with hint once expired
+    const checkExpired = await runCli(
+      ["creds", "check", "staging-sso", "--origin", "https://staging.example.com"],
+      {
+        verifyRuntime: {
+          secretStore: store,
+          now: () => "2026-12-23T13:00:00Z",
+        },
+      },
+    );
+    assert.equal(checkExpired.code, 1);
+    assert.match(checkExpired.stdout, /EXPIRED/);
+    assert.match(checkExpired.stderr, /fst creds login staging-sso --origin https:\/\/staging\.example\.com/);
+    assert.equal(checkExpired.stdout.includes(cookieSecret), false);
   });
 });

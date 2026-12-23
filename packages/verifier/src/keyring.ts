@@ -7,11 +7,18 @@
 // - Tests / ephemeral runs: `MemorySecretStore` or injectable `CommandRunner`.
 
 import { spawn } from "node:child_process";
-import { countHiddenCredentials, normalizeOrigin, type AccessSettings } from "./harness/access.ts";
+import {
+  countHiddenCredentials,
+  normalizeOrigin,
+  type AccessSettings,
+  type OriginStorageEntry,
+} from "./harness/access.ts";
 
 const SLOT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const KEYCHAIN_NOT_FOUND = 44;
 const KEYRING_TIMEOUT_MS = 15_000;
+/** Hard payload cap keeping JSON well inside OS Keychain / libsecret limits. */
+export const MAX_KEYRING_PAYLOAD_BYTES = 128 * 1024;
 
 export class SecretStoreError extends Error {
   readonly hint: string | undefined;
@@ -19,6 +26,28 @@ export class SecretStoreError extends Error {
     super(message);
     this.name = "SecretStoreError";
     this.hint = hint;
+  }
+}
+
+/** Raised when a keyring session slot has passed its recorded expiry time. */
+export class SessionExpiredError extends SecretStoreError {
+  readonly slot: string;
+  readonly expiredAt: string;
+  readonly allowedOrigins: readonly string[] | null;
+
+  constructor(slot: string, expiredAt: string, allowedOrigins: readonly string[] | null) {
+    const originArg =
+      allowedOrigins !== null && allowedOrigins.length > 0
+        ? ` --origin ${allowedOrigins[0]}`
+        : " --origin <url>";
+    super(
+      `Session in credential slot ${JSON.stringify(slot)} expired at ${expiredAt}`,
+      `Re-run \`fst creds login ${slot}${originArg}\` to capture a fresh session.`,
+    );
+    this.name = "SessionExpiredError";
+    this.slot = slot;
+    this.expiredAt = expiredAt;
+    this.allowedOrigins = allowedOrigins;
   }
 }
 
@@ -112,8 +141,9 @@ export class KeychainSecretStore implements SecretStore {
     const cmd = `add-generic-password -U -s ${quoteSecurityField(this.#service)} -a ${quoteSecurityField(key)} -l ${quoteSecurityField(`Fieldstation: ${key}`)} -w ${quoteSecurityField(encoded)}\n`;
     const { code, stderr } = await this.#run("/usr/bin/security", ["-i"], { stdin: cmd });
     if (code !== 0) {
+      const safeErr = firstLine(stderr).replaceAll(encoded, "[REDACTED]");
       throw new SecretStoreError(
-        `macOS Keychain refused storing ${key} (${firstLine(stderr)})`,
+        `macOS Keychain refused storing ${key} (${safeErr})`,
         "Unlock your login keychain and try again.",
       );
     }
@@ -302,9 +332,17 @@ export function validateCredentialSlotName(slot: string): string {
   return slot;
 }
 
+/** Non-secret capture and expiry metadata for an interactive or manual session slot. */
+export interface KeyringSessionMetadata {
+  readonly capturedAt: string;
+  readonly expiresAt: string | null;
+  readonly source: "interactive-login" | "manual";
+}
+
 /** Optional origin-bound access settings stored in the OS keyring. */
 export interface KeyringAccessSettings extends AccessSettings {
   readonly allowedOrigins?: readonly string[];
+  readonly session?: KeyringSessionMetadata;
 }
 
 /** Non-secret metadata summary for an OS keyring credential slot. */
@@ -315,7 +353,46 @@ export interface KeyringSlotSummary {
   readonly hasBasicAuth: boolean;
   readonly headerNames: readonly string[];
   readonly cookieCount: number;
+  readonly storageOriginCount: number;
+  readonly storageKeyCount: number;
   readonly hiddenCredentialCount: number;
+  readonly session: {
+    readonly capturedAt: string;
+    readonly expiresAt: string | null;
+    readonly expired: boolean;
+    readonly source: "interactive-login" | "manual";
+  } | null;
+  readonly expiresAt: string | null;
+  readonly expired: boolean;
+}
+
+function toUtcIsoSeconds(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
+function parseIsoTimestampMs(raw: unknown, fieldName: string): number {
+  if (typeof raw !== "string" || raw.trim() === "") {
+    throw new SecretStoreError(`${fieldName} must be an ISO-8601 timestamp string`);
+  }
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) {
+    throw new SecretStoreError(`${fieldName} must be a valid ISO-8601 timestamp string`);
+  }
+  return ms;
+}
+
+function validateStorageMap(raw: unknown, label: string): Record<string, string> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new SecretStoreError(`${label} must be a string-to-string object`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== "string") {
+      throw new SecretStoreError(`${label}[${JSON.stringify(k)}] must be a string`);
+    }
+    out[k] = v;
+  }
+  return out;
 }
 
 /** Validates untrusted `KeyringAccessSettings` before storing in OS keyring. */
@@ -324,7 +401,7 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
     throw new SecretStoreError("Credential payload must be a JSON object");
   }
   const rec = raw as Record<string, unknown>;
-  const allowedKeys = new Set(["basicAuth", "headers", "cookies", "allowedOrigins"]);
+  const allowedKeys = new Set(["basicAuth", "headers", "cookies", "storage", "allowedOrigins", "session"]);
   for (const k of Object.keys(rec)) {
     if (!allowedKeys.has(k)) {
       throw new SecretStoreError(`Unknown credential field ${JSON.stringify(k)}`);
@@ -389,13 +466,14 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
     }
   }
 
+  const allowedSet = allowedOrigins !== undefined && allowedOrigins.length > 0 ? new Set(allowedOrigins) : null;
+
   let cookies: AccessSettings["cookies"];
   if (rec.cookies !== undefined) {
     if (!Array.isArray(rec.cookies)) {
       throw new SecretStoreError("cookies must be an array");
     }
     const validatedCookies: NonNullable<AccessSettings["cookies"]>[number][] = [];
-    const allowedSet = allowedOrigins !== undefined && allowedOrigins.length > 0 ? new Set(allowedOrigins) : null;
     for (const item of rec.cookies) {
       if (typeof item !== "object" || item === null || Array.isArray(item)) {
         throw new SecretStoreError("Each cookie entry must be an object");
@@ -403,6 +481,12 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
       const c = item as Record<string, unknown>;
       if (typeof c.name !== "string" || c.name === "" || typeof c.value !== "string" || c.value === "") {
         throw new SecretStoreError("Each cookie requires non-empty name and value strings");
+      }
+      if (/[\x00-\x1f\x7f;]/.test(c.name)) {
+        throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} contains invalid control characters or ';'`);
+      }
+      if (/[\x00-\x1f\x7f]/.test(c.value)) {
+        throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} value contains invalid control characters`);
       }
       if (typeof c.url !== "string" || normalizeOrigin(c.url) === "null") {
         throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} requires a valid http(s) url`);
@@ -421,6 +505,13 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
       if (c.sameSite !== undefined && c.sameSite !== "Strict" && c.sameSite !== "Lax" && c.sameSite !== "None") {
         throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} has invalid sameSite`);
       }
+      const effectiveSecure = typeof c.secure === "boolean" ? c.secure : parsedCookieUrl.protocol === "https:";
+      if (c.sameSite === "None" && !effectiveSecure) {
+        throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} with sameSite="None" requires secure: true`);
+      }
+      if (c.expires !== undefined && (typeof c.expires !== "number" || !Number.isFinite(c.expires) || c.expires <= 0)) {
+        throw new SecretStoreError(`Cookie ${JSON.stringify(c.name)} expires must be a positive Unix timestamp in seconds`);
+      }
       validatedCookies.push({
         name: c.name,
         value: c.value,
@@ -428,25 +519,103 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
         ...(typeof c.httpOnly === "boolean" ? { httpOnly: c.httpOnly } : {}),
         ...(typeof c.secure === "boolean" ? { secure: c.secure } : {}),
         ...(c.sameSite !== undefined ? { sameSite: c.sameSite } : {}),
+        ...(typeof c.expires === "number" ? { expires: c.expires } : {}),
       });
     }
     cookies = validatedCookies;
   }
 
+  let storage: OriginStorageEntry[] | undefined;
+  if (rec.storage !== undefined) {
+    if (!Array.isArray(rec.storage)) {
+      throw new SecretStoreError("storage must be an array of origin-scoped storage entries");
+    }
+    const validatedStorage: OriginStorageEntry[] = [];
+    const seenStorageOrigins = new Set<string>();
+    for (const item of rec.storage) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        throw new SecretStoreError("Each storage entry must be an object");
+      }
+      const s = item as Record<string, unknown>;
+      if (typeof s.origin !== "string" || normalizeOrigin(s.origin) === "null") {
+        throw new SecretStoreError("Each storage entry requires a valid http(s) origin");
+      }
+      const parsedStorageOrigin = new URL(s.origin);
+      if (parsedStorageOrigin.username !== "" || parsedStorageOrigin.password !== "") {
+        throw new SecretStoreError("Storage origin must not contain embedded URL credentials");
+      }
+      const normOrigin = parsedStorageOrigin.origin;
+      if (allowedSet !== null && !allowedSet.has(normOrigin)) {
+        throw new SecretStoreError(`Storage origin ${normOrigin} is not in allowedOrigins`);
+      }
+      if (seenStorageOrigins.has(normOrigin)) {
+        throw new SecretStoreError(`Duplicate storage entry for origin ${normOrigin}`);
+      }
+      seenStorageOrigins.add(normOrigin);
+
+      const localStorage =
+        s.localStorage !== undefined ? validateStorageMap(s.localStorage, `storage[${normOrigin}].localStorage`) : undefined;
+      const sessionStorage =
+        s.sessionStorage !== undefined ? validateStorageMap(s.sessionStorage, `storage[${normOrigin}].sessionStorage`) : undefined;
+      const hasLocal = localStorage !== undefined && Object.keys(localStorage).length > 0;
+      const hasSession = sessionStorage !== undefined && Object.keys(sessionStorage).length > 0;
+      if (!hasLocal && !hasSession) {
+        throw new SecretStoreError(`Storage entry for ${normOrigin} must include non-empty localStorage or sessionStorage`);
+      }
+      validatedStorage.push({
+        origin: normOrigin,
+        ...(hasLocal ? { localStorage } : {}),
+        ...(hasSession ? { sessionStorage } : {}),
+      });
+    }
+    storage = validatedStorage;
+  }
+
+  let session: KeyringSessionMetadata | undefined;
+  if (rec.session !== undefined) {
+    if (typeof rec.session !== "object" || rec.session === null || Array.isArray(rec.session)) {
+      throw new SecretStoreError("session metadata must be an object");
+    }
+    const sm = rec.session as Record<string, unknown>;
+    const capturedMs = parseIsoTimestampMs(sm.capturedAt, "session.capturedAt");
+    let expiresAt: string | null = null;
+    if (sm.expiresAt !== null && sm.expiresAt !== undefined) {
+      const expMs = parseIsoTimestampMs(sm.expiresAt, "session.expiresAt");
+      expiresAt = toUtcIsoSeconds(expMs);
+    }
+    if (sm.source !== "interactive-login" && sm.source !== "manual") {
+      throw new SecretStoreError('session.source must be "interactive-login" or "manual"');
+    }
+    session = {
+      capturedAt: toUtcIsoSeconds(capturedMs),
+      expiresAt,
+      source: sm.source,
+    };
+  }
+
   if (
     basicAuth === undefined &&
     (headers === undefined || Object.keys(headers).length === 0) &&
-    (cookies === undefined || cookies.length === 0)
+    (cookies === undefined || cookies.length === 0) &&
+    (storage === undefined || storage.length === 0)
   ) {
-    throw new SecretStoreError("Credential payload must include at least one of basicAuth, headers, or cookies");
+    throw new SecretStoreError("Credential payload must include at least one of basicAuth, headers, cookies, or storage");
   }
 
-  return {
+  const result: KeyringAccessSettings = {
     ...(basicAuth !== undefined ? { basicAuth } : {}),
     ...(headers !== undefined ? { headers } : {}),
     ...(cookies !== undefined ? { cookies } : {}),
+    ...(storage !== undefined && storage.length > 0 ? { storage } : {}),
     ...(allowedOrigins !== undefined && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
+    ...(session !== undefined ? { session } : {}),
   };
+  if (Buffer.byteLength(JSON.stringify(result), "utf8") > MAX_KEYRING_PAYLOAD_BYTES) {
+    throw new SecretStoreError(
+      `Credential payload exceeds OS keyring limit (${MAX_KEYRING_PAYLOAD_BYTES} bytes)`,
+    );
+  }
+  return result;
 }
 
 /** Saves per-profile/origin `AccessSettings` into the OS keyring under `slot:<name>`. */
@@ -466,6 +635,73 @@ export async function deleteAccessFromKeyring(store: SecretStore, slot: string):
   await store.delete(`slot:${safe}`);
 }
 
+function evaluateSlotExpiry(
+  access: AccessSettings,
+  session: KeyringSessionMetadata | null,
+  nowMs: number,
+): { readonly expiresAt: string | null; readonly expired: boolean; readonly expiredAt: string | null } {
+  const finiteCookieExpiriesMs = (access.cookies ?? [])
+    .map((c) => c.expires)
+    .filter((e): e is number => typeof e === "number" && Number.isFinite(e) && e > 0)
+    .map((sec) => Math.floor(sec * 1000));
+  const earliestCookieMs = finiteCookieExpiriesMs.length > 0 ? Math.min(...finiteCookieExpiriesMs) : null;
+  const sessionExpiryMs =
+    session !== null && session.expiresAt !== null ? parseIsoTimestampMs(session.expiresAt, "session.expiresAt") : null;
+  const hasNonCookieAuth =
+    access.basicAuth !== undefined ||
+    Object.keys(access.headers ?? {}).length > 0 ||
+    (access.storage?.length ?? 0) > 0;
+
+  if (sessionExpiryMs !== null && sessionExpiryMs <= nowMs) {
+    const expiredIso = toUtcIsoSeconds(sessionExpiryMs);
+    return { expiresAt: expiredIso, expired: true, expiredAt: expiredIso };
+  }
+  if (session?.source === "interactive-login" && earliestCookieMs !== null && earliestCookieMs <= nowMs) {
+    const expiredIso = toUtcIsoSeconds(earliestCookieMs);
+    return { expiresAt: expiredIso, expired: true, expiredAt: expiredIso };
+  }
+  if (
+    !hasNonCookieAuth &&
+    access.cookies !== undefined &&
+    access.cookies.length > 0 &&
+    finiteCookieExpiriesMs.length === access.cookies.length &&
+    finiteCookieExpiriesMs.every((ms) => ms <= nowMs)
+  ) {
+    const latestMs = Math.max(...finiteCookieExpiriesMs);
+    const expiredIso = toUtcIsoSeconds(latestMs);
+    return { expiresAt: expiredIso, expired: true, expiredAt: expiredIso };
+  }
+
+  // Slot is currently live: compute the next relevant expiry timestamp consistently.
+  let effectiveExpiryMs: number | null = sessionExpiryMs;
+  if (session?.source === "interactive-login" && earliestCookieMs !== null) {
+    effectiveExpiryMs = effectiveExpiryMs !== null ? Math.min(effectiveExpiryMs, earliestCookieMs) : earliestCookieMs;
+  } else if (
+    !hasNonCookieAuth &&
+    access.cookies !== undefined &&
+    access.cookies.length > 0 &&
+    finiteCookieExpiriesMs.length === access.cookies.length
+  ) {
+    const latestLiveMs = Math.max(...finiteCookieExpiriesMs);
+    effectiveExpiryMs = effectiveExpiryMs !== null ? Math.min(effectiveExpiryMs, latestLiveMs) : latestLiveMs;
+  }
+
+  return {
+    expiresAt: effectiveExpiryMs !== null ? toUtcIsoSeconds(effectiveExpiryMs) : null,
+    expired: false,
+    expiredAt: null,
+  };
+}
+
+function countStorageKeys(storage: readonly OriginStorageEntry[] | undefined): number {
+  let count = 0;
+  for (const entry of storage ?? []) {
+    count += Object.keys(entry.localStorage ?? {}).length;
+    count += Object.keys(entry.sessionStorage ?? {}).length;
+  }
+  return count;
+}
+
 /**
  * Inspects a stored keyring slot and returns non-secret metadata only (or null if absent).
  * Enforces `expectedOrigin` binding if provided.
@@ -474,11 +710,14 @@ export async function inspectAccessInKeyring(
   store: SecretStore,
   slot: string,
   expectedOrigin?: string,
+  options: { readonly now?: () => string } = {},
 ): Promise<KeyringSlotSummary | null> {
   const safe = validateCredentialSlotName(slot);
   const raw = await store.get(`slot:${safe}`);
   if (raw === null) return null;
   const loaded = parseKeyringSlotPayload(safe, raw, expectedOrigin);
+  const nowMs = options.now !== undefined ? Date.parse(options.now()) : Date.now();
+  const expiry = evaluateSlotExpiry(loaded.access, loaded.session, nowMs);
   return {
     slot: safe,
     backend: store.backend,
@@ -486,7 +725,20 @@ export async function inspectAccessInKeyring(
     hasBasicAuth: loaded.access.basicAuth !== undefined,
     headerNames: Object.keys(loaded.access.headers ?? {}).sort(),
     cookieCount: loaded.access.cookies?.length ?? 0,
+    storageOriginCount: loaded.access.storage?.length ?? 0,
+    storageKeyCount: countStorageKeys(loaded.access.storage),
     hiddenCredentialCount: countHiddenCredentials(loaded.access),
+    session:
+      loaded.session !== null
+        ? {
+            capturedAt: loaded.session.capturedAt,
+            expiresAt: expiry.expiresAt,
+            expired: expiry.expired,
+            source: loaded.session.source,
+          }
+        : null,
+    expiresAt: expiry.expiresAt,
+    expired: expiry.expired,
   };
 }
 
@@ -494,7 +746,11 @@ function parseKeyringSlotPayload(
   safeSlot: string,
   raw: string,
   expectedOrigins?: string | readonly string[],
-): { readonly access: AccessSettings; readonly allowedOrigins: readonly string[] | null } {
+): {
+  readonly access: AccessSettings;
+  readonly allowedOrigins: readonly string[] | null;
+  readonly session: KeyringSessionMetadata | null;
+} {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw) as unknown;
@@ -527,21 +783,61 @@ function parseKeyringSlotPayload(
       }
     }
   }
-  const { allowedOrigins: _origins, ...access } = rec;
-  return { access: access as AccessSettings, allowedOrigins };
+  const { allowedOrigins: _origins, session: rawSession, ...access } = rec;
+  let session: KeyringSessionMetadata | null = null;
+  if (rawSession !== undefined && rawSession !== null) {
+    if (typeof rawSession !== "object" || Array.isArray(rawSession)) {
+      throw new SecretStoreError(`Keyring slot ${safeSlot} has invalid session metadata`);
+    }
+    const sm = rawSession as Record<string, unknown>;
+    const capturedMs = parseIsoTimestampMs(sm.capturedAt, `Keyring slot ${safeSlot} session.capturedAt`);
+    let expiresAt: string | null = null;
+    if (sm.expiresAt !== null && sm.expiresAt !== undefined) {
+      const expMs = parseIsoTimestampMs(sm.expiresAt, `Keyring slot ${safeSlot} session.expiresAt`);
+      expiresAt = toUtcIsoSeconds(expMs);
+    }
+    if (sm.source !== "interactive-login" && sm.source !== "manual") {
+      throw new SecretStoreError(`Keyring slot ${safeSlot} has invalid session.source`);
+    }
+    session = {
+      capturedAt: toUtcIsoSeconds(capturedMs),
+      expiresAt,
+      source: sm.source,
+    };
+  }
+  return { access: access as AccessSettings, allowedOrigins, session };
 }
 
 /**
  * Loads per-profile `AccessSettings` from the OS keyring under `slot:<name>`, or null if absent.
  * When `expectedOrigins` is passed and the stored slot binds `allowedOrigins`, refuses any mismatch.
+ * Fails closed with `SessionExpiredError` when the stored session has expired (unless `allowExpired: true`).
  */
 export async function loadAccessFromKeyring(
   store: SecretStore,
   slot: string,
   expectedOrigins?: string | readonly string[],
+  options: { readonly now?: () => string; readonly allowExpired?: boolean } = {},
 ): Promise<AccessSettings | null> {
   const safe = validateCredentialSlotName(slot);
   const raw = await store.get(`slot:${safe}`);
   if (raw === null) return null;
-  return parseKeyringSlotPayload(safe, raw, expectedOrigins).access;
+  const loaded = parseKeyringSlotPayload(safe, raw, expectedOrigins);
+  if (options.allowExpired !== true) {
+    const nowMs = options.now !== undefined ? Date.parse(options.now()) : Date.now();
+    const expiry = evaluateSlotExpiry(loaded.access, loaded.session, nowMs);
+    if (expiry.expired) {
+      throw new SessionExpiredError(safe, expiry.expiredAt ?? expiry.expiresAt ?? "unknown time", loaded.allowedOrigins);
+    }
+    if (loaded.access.cookies !== undefined) {
+      const liveCookies = loaded.access.cookies.filter(
+        (c) => c.expires === undefined || Math.floor(c.expires * 1000) > nowMs,
+      );
+      if (liveCookies.length !== loaded.access.cookies.length) {
+        const { cookies: _dropped, ...rest } = loaded.access;
+        return liveCookies.length > 0 ? { ...rest, cookies: liveCookies } : rest;
+      }
+    }
+  }
+  return loaded.access;
 }

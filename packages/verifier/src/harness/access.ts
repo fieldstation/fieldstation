@@ -14,13 +14,23 @@ export interface SessionCookie {
   readonly httpOnly?: boolean;
   readonly secure?: boolean;
   readonly sameSite?: "Strict" | "Lax" | "None";
+  /** Optional UTC Unix timestamp (seconds) when this cookie expires (omitted for session cookies). */
+  readonly expires?: number;
 }
 
-/** Basic auth, custom headers, and session cookies for allowlisted origins. */
+/** Origin-scoped browser web storage (localStorage / sessionStorage) captured for an allowlisted origin. */
+export interface OriginStorageEntry {
+  readonly origin: string;
+  readonly localStorage?: Readonly<Record<string, string>>;
+  readonly sessionStorage?: Readonly<Record<string, string>>;
+}
+
+/** Basic auth, custom headers, session cookies, and origin-scoped web storage for allowlisted origins. */
 export interface AccessSettings {
   readonly basicAuth?: { readonly username: string; readonly password: string };
   readonly headers?: Readonly<Record<string, string>>;
   readonly cookies?: readonly SessionCookie[];
+  readonly storage?: readonly OriginStorageEntry[];
 }
 
 export interface HeaderEntry {
@@ -38,7 +48,7 @@ export interface FetchCdpClient {
   ): void;
 }
 
-import { tokenPieces } from "./secrets.ts";
+import { sessionSecrets, tokenPieces } from "./secrets.ts";
 
 /** Returns all secret values carried by `access` so the `Redactor` scrubs them everywhere. */
 export function accessSecrets(access: AccessSettings): string[] {
@@ -55,16 +65,68 @@ export function accessSecrets(access: AccessSettings): string[] {
   for (const c of access.cookies ?? []) {
     if (c.value !== "") out.push(c.value);
   }
+  if (access.storage !== undefined && access.storage.length > 0) {
+    const origins = access.storage.map((entry) => ({
+      localStorage: [
+        ...Object.entries(entry.localStorage ?? {}).map(([name, value]) => ({ name, value })),
+        ...Object.entries(entry.sessionStorage ?? {}).map(([name, value]) => ({ name, value })),
+      ],
+    }));
+    for (const secret of sessionSecrets({ cookies: [], origins })) {
+      out.push(secret);
+    }
+    // Also harvest opaque high-entropy token strings (e.g. PKCE verifiers, base64url refresh tokens)
+    // stored directly or nested inside JSON in captured web storage.
+    const collectOpaqueTokens = (val: unknown, depth = 0): void => {
+      if (depth > 16) return;
+      if (typeof val === "string") {
+        const trimmed = val.trim();
+        if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && trimmed.length <= 65_536) {
+          try {
+            collectOpaqueTokens(JSON.parse(trimmed), depth + 1);
+            return;
+          } catch {
+            // not JSON
+          }
+        }
+        if (
+          trimmed.length >= 20 &&
+          !/\s/.test(trimmed) &&
+          !/^https?:\/\//i.test(trimmed) &&
+          /[A-Za-z]/.test(trimmed) &&
+          /[0-9]/.test(trimmed)
+        ) {
+          out.push(trimmed);
+        }
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) collectOpaqueTokens(item, depth + 1);
+      } else if (typeof val === "object" && val !== null) {
+        for (const item of Object.values(val)) collectOpaqueTokens(item, depth + 1);
+      }
+    };
+    for (const entry of access.storage) {
+      for (const v of Object.values(entry.localStorage ?? {})) collectOpaqueTokens(v);
+      for (const v of Object.values(entry.sessionStorage ?? {})) collectOpaqueTokens(v);
+    }
+  }
   return out;
 }
 
-/** Counts distinct hidden credential items (basic auth, secret headers, cookies) configured. */
+/** Counts distinct hidden credential items (basic auth, secret headers, cookies, storage) configured. */
 export function countHiddenCredentials(access: AccessSettings | undefined): number {
   if (access === undefined) return 0;
   let count = 0;
   if (access.basicAuth !== undefined) count += 1;
   count += Object.keys(access.headers ?? {}).length;
   if ((access.cookies?.length ?? 0) > 0) count += 1;
+  const hasStorage = (access.storage ?? []).some(
+    (s) =>
+      Object.keys(s.localStorage ?? {}).length > 0 ||
+      Object.keys(s.sessionStorage ?? {}).length > 0,
+  );
+  if (hasStorage) count += 1;
   return count;
 }
 

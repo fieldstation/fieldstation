@@ -11,13 +11,16 @@
 // - Allocates `<tenant>/runs/<run-id>/` exclusively with restrictive permissions.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
 import {
+  EVIDENCE_BUNDLE_SCHEMA,
   checksReached,
+  computeGuarantees,
   depthRunOverrides,
   gradeEvidenceBundle,
   guaranteesLine,
@@ -26,6 +29,7 @@ import {
   isReviewDepth,
   resolveReviewDepth,
   riskGuidancePrompt,
+  sealEvidenceBundle,
   unverifiedOf,
   validateEvidenceBundle,
   type ChangeId,
@@ -34,6 +38,7 @@ import {
   type ReviewDepthPlan,
   type RiskPolicy,
   type VerificationEvidenceBundle,
+  type VerificationEvidenceBundleBody,
 } from "@fieldstationsh/core";
 import {
   collect,
@@ -60,10 +65,15 @@ import {
   CredentialBlindHarness,
   DEFAULT_BUILD_META_TAG,
   FieldstationMcpServer,
+  REPLAY_MANIFEST_SCHEMA,
   Redactor,
   SAFE_MODEL_SLUG,
+  SessionExpiredError,
+  buildRunNotes,
+  captureInteractiveLoginSession,
   createDefaultExecutorRegistry,
   createSecretStore,
+  detectSessionRejection,
   isContainerRuntimeKind,
   loadAccessFromKeyring,
   normalizeOrigin,
@@ -71,12 +81,17 @@ import {
   runContainerizedExecutor,
   runExecutorAdapter,
   runMcpStdioProxy,
+  sanitizeNoteText,
+  saveAccessToKeyring,
   startMcpLoopbackBridge,
   startMcpUnixSocketBridge,
   validateContainerImageRef,
+  validateCredentialSlotName,
+  waitForInteractiveLine,
   writeRunNotesAtomic,
   type AccessSettings,
   type AgentOutcome,
+  type BuildStateSummary,
   type CdpTransport,
   type ContainerBridgeInfo,
   type ContainerCleanupFn,
@@ -84,6 +99,7 @@ import {
   type ContainerRuntimeKind,
   type ExecutorRegistry,
   type ProcessLauncher,
+  type ReplayManifest,
   type SecretStore,
 } from "@fieldstationsh/verifier";
 
@@ -117,6 +133,7 @@ export interface VerifyCommandArgs {
   readonly containerImage: string | undefined;
   readonly buildMeta: string | undefined;
   readonly credentialSlot: string | undefined;
+  readonly interactiveLogin: boolean;
   readonly ingest: boolean;
   readonly tier: OutputTier;
 }
@@ -124,6 +141,11 @@ export interface VerifyCommandArgs {
 export interface VerifyRuntime {
   readonly transport?: CdpTransport;
   readonly createTransport?: () => Promise<CdpTransport>;
+  readonly loginTransport?: CdpTransport;
+  readonly createLoginTransport?: () => Promise<CdpTransport>;
+  readonly waitForUserReady?: (signal: AbortSignal) => Promise<void>;
+  readonly stdin?: Readable;
+  readonly onPrompt?: (message: string) => void;
   readonly secretStore?: SecretStore;
   readonly executorRegistry?: ExecutorRegistry;
   readonly processLauncher?: ProcessLauncher;
@@ -230,6 +252,7 @@ export function parseVerifyCommand(
     "--container-image": "one",
     "--build-meta": "one",
     "--credential-slot": "one",
+    "--interactive-login": "switch",
     "--ingest": "switch",
   };
 
@@ -253,7 +276,12 @@ export function parseVerifyCommand(
     }
     const kind = kinds[arg];
     if (kind === undefined) {
-      return { error: `Unknown argument: ${arg}` };
+      const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
+      return {
+        error: flagName.startsWith("-")
+          ? `Unknown flag for fst verify: ${flagName} (run \`fst --help\` for usage)`
+          : "Unexpected positional argument for fst verify (run `fst --help` for usage)",
+      };
     }
     if (kind === "switch") {
       if (values.has(arg)) return { error: `Duplicate flag: ${arg}` };
@@ -348,6 +376,21 @@ export function parseVerifyCommand(
     return { error: `Invalid --model value; expected a safe model slug (letters, digits, '.', '_', ':', '/', '-')` };
   }
 
+  const interactiveLogin = has("--interactive-login");
+  const credentialSlot = one("--credential-slot");
+  if (credentialSlot !== undefined) {
+    try {
+      validateCredentialSlotName(credentialSlot);
+    } catch (e) {
+      return { error: errMessage(e) };
+    }
+  }
+  if (interactiveLogin && credentialSlot === undefined) {
+    return {
+      error: "--interactive-login requires --credential-slot <name> so captured session state is stored in your OS keyring",
+    };
+  }
+
   const tier: OutputTier = hasJson ? "agent" : hasFull ? "full" : "human";
   return {
     targetKind,
@@ -369,7 +412,8 @@ export function parseVerifyCommand(
     containerRuntime,
     containerImage,
     buildMeta: one("--build-meta"),
-    credentialSlot: one("--credential-slot"),
+    credentialSlot,
+    interactiveLogin,
     ingest: has("--ingest"),
     tier,
   };
@@ -469,6 +513,7 @@ function formatVerifyHuman(
   capturesCount: number,
   withheldCount: number,
   ingested: boolean,
+  sessionHint: string | null = null,
 ): string {
   const grade = gradeEvidenceBundle(bundle);
   const { reached, of } = checksReached(bundle.checks);
@@ -500,9 +545,11 @@ function formatVerifyHuman(
     `**Captures:** ${capturesCount} saved (${withheldCount} withheld from agent) · **Findings:** ${bundle.findings.length} · **Limits:** ${bundle.limits.length}`,
     ...(ingested ? ["**Ledger:** Ingested as `claimed` evidence (never auto-confirmed)."] : []),
     "",
-    bundle.change.repo !== "local/url"
-      ? `Next: review captures in \`${runDir}\`, confirm with \`fst judge\`, then publish via \`fst publish ${bundle.change.repo}#${bundle.change.pr} --run ${bundle.run.id} --run-by person --confirm\`.`
-      : `Run saved to \`${runDir}\`.`,
+    sessionHint !== null
+      ? `Next: ${sessionHint}`
+      : bundle.change.repo !== "local/url"
+        ? `Next: review captures in \`${runDir}\`, confirm with \`fst judge\`, then publish via \`fst publish ${bundle.change.repo}#${bundle.change.pr} --run ${bundle.run.id} --run-by person --confirm\`.`
+        : `Run saved to \`${runDir}\`.`,
     "",
     "<details>",
     "<summary>Hashes & metadata</summary>",
@@ -619,12 +666,283 @@ export async function runVerifyCommand(
     };
   }
 
-  // 4. Load optional credentials strictly from OS keyring (bound to target origin when configured)
+  const sealBlockedSessionResult = async (opts: {
+    readonly existingRunId?: string;
+    readonly existingRunDir?: string;
+    readonly limitId: string;
+    readonly limitSummary: string;
+    readonly sessionHint: string;
+    readonly buildSummary: BuildStateSummary;
+    readonly replayManifest: ReplayManifest;
+    readonly hiddenCredentialCount?: number;
+    readonly startedAt: string;
+  }): Promise<CliResult> => {
+    const blockedRunId = opts.existingRunId ?? verifyRuntime.runId ?? `verify-${randomHex12()}`;
+    const blockedRunsRoot = join(tenantRoot, "runs");
+    const blockedRunDir = opts.existingRunDir ?? join(blockedRunsRoot, blockedRunId);
+    const blockedCapturesDir = join(blockedRunDir, "captures");
+    const createdRunDir = opts.existingRunDir === undefined;
+    if (createdRunDir) {
+      try {
+        mkdirSync(tenantRoot, { recursive: true, mode: 0o700 });
+        mkdirSync(blockedRunsRoot, { recursive: true, mode: 0o700 });
+        const tenantReal = realpathSync(tenantRoot);
+        const runsReal = realpathSync(blockedRunsRoot);
+        const relRuns = relative(tenantReal, runsReal);
+        if (relRuns === "" || relRuns.startsWith("..") || isAbsolute(relRuns)) {
+          throw new Error(`Runs directory ${blockedRunsRoot} escapes tenant directory ${tenantRoot}`);
+        }
+        mkdirSync(blockedRunDir, { mode: 0o700 });
+        mkdirSync(blockedCapturesDir, { mode: 0o700 });
+      } catch (e) {
+        return {
+          code: 1,
+          stdout: "",
+          stderr: `Could not exclusively create run directory ${blockedRunDir}: ${errMessage(e)}\n`,
+        };
+      }
+    }
+    const endedAt = now();
+    const actorSeed = env.USER ?? env.LOGNAME ?? "local-operator";
+    const actorId = `act-${createHash("sha256").update(actorSeed).digest("hex").slice(0, 12)}`;
+    const redactor = new Redactor();
+    const cleanSummary = sanitizeNoteText(opts.limitSummary, { redactText: (t) => redactor.redact(t) });
+    const body: VerificationEvidenceBundleBody = {
+      schema: EVIDENCE_BUNDLE_SCHEMA,
+      exported_at: endedAt,
+      change:
+        args.change !== null
+          ? {
+              host: args.change.host,
+              repo: `${args.change.owner}/${args.change.repo}`,
+              pr: args.change.number,
+              head_sha: expectedHeadSha,
+              checked_sha: opts.buildSummary.checked_sha,
+              build_state: opts.buildSummary.build_state,
+              pr_head_served: opts.buildSummary.pr_head_served,
+            }
+          : {
+              host: "local",
+              repo: "local/url",
+              pr: 1,
+              head_sha: expectedHeadSha,
+              checked_sha: opts.buildSummary.checked_sha,
+              build_state: opts.buildSummary.build_state,
+              pr_head_served: opts.buildSummary.pr_head_served,
+            },
+      run: {
+        id: blockedRunId,
+        kind: "review",
+        follows: null,
+        started_at: opts.startedAt,
+        ended_at: endedAt,
+        end: "blocked",
+        change_verified: null,
+      },
+      execution: {
+        executor_kind: args.executor,
+        model: null,
+        confinement: "none",
+        guarantees: computeGuarantees({
+          confinement: "none",
+          ownAgent: args.executor === "own-agent",
+          harnessCaptures: 0,
+          hiddenCredentialCount: opts.hiddenCredentialCount ?? 0,
+        }),
+        initiated_by: {
+          actor_id: actorId,
+          github_login_hash: null,
+          is_pr_author: null,
+        },
+      },
+      risk_and_scope: {
+        depth: plan.depth,
+        tier: plan.tier,
+        matched_areas: plan.matched.map((a) => ({ name: a.name, risk: a.risk })),
+        skipped_reason: null,
+      },
+      checks: [],
+      limits: [{ id: opts.limitId, summary_hash: sha256Hex(cleanSummary) }],
+      findings: [],
+      human_post: null,
+    };
+
+    const bundle = sealEvidenceBundle(body, sha256Hex, true);
+    const validationErrors = validateEvidenceBundle(bundle, sha256Hex);
+    const secretProblems: string[] = [];
+    scanObjectForSecretsAndPii(bundle, "bundle", secretProblems);
+    scanObjectForSecretsAndPii(opts.replayManifest, "replay", secretProblems);
+    if (validationErrors.length > 0 || secretProblems.length > 0) {
+      if (createdRunDir) rmSync(blockedRunDir, { recursive: true, force: true });
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `Refusing to write invalid evidence bundle:\n${[...validationErrors, ...secretProblems].join("\n")}\n`,
+      };
+    }
+
+    const replayPath = join(blockedRunDir, "replay.json");
+    const bundlePath = join(blockedRunDir, "bundle.json");
+    writeFileSync(replayPath, `${JSON.stringify(opts.replayManifest, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    const notes = buildRunNotes({
+      runId: blockedRunId,
+      checks: [],
+      limits: [{ id: opts.limitId, summary: cleanSummary }],
+      findings: [],
+      redactText: (t) => redactor.redact(t),
+    });
+    writeRunNotesAtomic(blockedRunDir, notes);
+    writeFileSync(bundlePath, `${JSON.stringify(bundle, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+
+    let ingested = false;
+    if (args.ingest) {
+      if (args.change === null) {
+        warn("Skipped --ingest: target is a direct URL without a PR reference.");
+      } else {
+        try {
+          const governedInput = resolveGovernanceForVerify(config, args.governed, cwd);
+          const token = (runtime.resolveToken ?? resolveGitHubToken)(env);
+          const tenantId = existsSync(join(tenantRoot, "tenant.json"))
+            ? args.tenantId
+            : (args.tenantId ?? (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(args.change.owner) ? args.change.owner : "default"));
+          const tenant = openTenant(tenantRoot, tenantId);
+          const release = lockTenant(tenant);
+          try {
+            const deps: CollectDeps = runtime.collectDeps ?? { now, random: randomHex12 };
+            const collected = await collect(
+              args.change,
+              tenant,
+              governedInput,
+              token,
+              deps,
+              false,
+              true,
+              [bundlePath],
+            );
+            for (const p of collected.problems) warn(p);
+            if (collected.note !== null) warn(collected.note);
+            if (collected.ledger.outcome === "refused") {
+              return {
+                code: 1,
+                stdout: "",
+                stderr: `Run saved at ${bundlePath}, but ledger ingestion was refused: ${collected.problems.join("; ")}\n`,
+              };
+            }
+            ingested = true;
+          } finally {
+            release();
+          }
+        } catch (ingestErr) {
+          return {
+            code: 1,
+            stdout: "",
+            stderr: `Run saved at ${bundlePath}, but ledger ingestion failed: ${errMessage(ingestErr)}\n`,
+          };
+        }
+      }
+    }
+
+    warn(`${cleanSummary}`);
+    const grade = gradeEvidenceBundle(bundle);
+    if (args.tier === "agent") {
+      return {
+        code: 1,
+        stdout: `${JSON.stringify({
+          schema: AGENT_VERIFY_SCHEMA,
+          runId: bundle.run.id,
+          runDir: blockedRunDir,
+          bundlePath,
+          replayPath,
+          ingested,
+          grade,
+          change: bundle.change,
+          run: bundle.run,
+          guarantees: bundle.execution.guarantees,
+          checks: checksReached(bundle.checks),
+          captures: [],
+          sessionBlocked: true,
+          sessionHint: opts.sessionHint,
+          bundleSha256: bundle.integrity.bundle_sha256,
+        }, null, 2)}\n`,
+        stderr: `${errLines.join("\n")}\n`,
+      };
+    }
+    if (args.tier === "full") {
+      return {
+        code: 1,
+        stdout: `${JSON.stringify({
+          bundle,
+          grade,
+          replay: opts.replayManifest,
+          sessionBlocked: true,
+          sessionHint: opts.sessionHint,
+        }, null, 2)}\n`,
+        stderr: `${errLines.join("\n")}\n`,
+      };
+    }
+    return {
+      code: 1,
+      stdout: formatVerifyHuman(bundle, blockedRunDir, bundlePath, 0, 0, ingested, opts.sessionHint),
+      stderr: `${errLines.join("\n")}\n`,
+    };
+  };
+
+  // 4. Optional interactive human login (`--interactive-login`) + OS keyring credential load
   let access: AccessSettings | undefined;
   if (args.credentialSlot !== undefined) {
+    const store = verifyRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
+    if (args.interactiveLogin) {
+      const stdinStream = verifyRuntime.stdin ?? process.stdin;
+      const isTty = "isTTY" in stdinStream && (stdinStream as NodeJS.ReadStream).isTTY === true;
+      if (verifyRuntime.waitForUserReady === undefined && !isTty) {
+        return {
+          code: 2,
+          stdout: "",
+          stderr:
+            "--interactive-login requires an interactive TTY to confirm sign-in completion (or run `fst creds login` with --post-login-url first).\n",
+        };
+      }
+      const waitForUserReady =
+        verifyRuntime.waitForUserReady ??
+        ((signal: AbortSignal) => waitForInteractiveLine(stdinStream, signal));
+      let loginTransport: CdpTransport;
+      try {
+        loginTransport =
+          verifyRuntime.loginTransport ??
+          (verifyRuntime.createLoginTransport !== undefined
+            ? await verifyRuntime.createLoginTransport()
+            : await ChromeCdpTransport.launch({ headless: false }));
+      } catch (e) {
+        return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+      }
+      const promptMsg = `Opened visible browser window for ${new Redactor().redactUrl(targetUrl)}. Complete SSO/MFA sign-in, then press Enter here to capture the session into slot \`${args.credentialSlot}\` (Ctrl+C to cancel)...\n`;
+      if (verifyRuntime.onPrompt !== undefined) {
+        verifyRuntime.onPrompt(promptMsg);
+      } else {
+        process.stderr.write(promptMsg);
+      }
+      try {
+        const captured = await captureInteractiveLoginSession({
+          transport: loginTransport,
+          allowedOrigins: [origin],
+          startUrl: targetUrl,
+          waitForUserReady,
+          now,
+        });
+        await saveAccessToKeyring(store, args.credentialSlot, captured.access);
+      } catch (e) {
+        return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+      }
+    }
+
     try {
-      const store = verifyRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
-      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, origin);
+      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, origin, { now });
       if (loaded === null) {
         return {
           code: 1,
@@ -634,6 +952,31 @@ export async function runVerifyCommand(
       }
       access = loaded;
     } catch (e) {
+      if (e instanceof SessionExpiredError) {
+        const hint =
+          e.hint ?? `Re-run \`fst creds login ${args.credentialSlot} --origin ${origin}\` to capture a fresh session.`;
+        const preflightRunId = verifyRuntime.runId ?? `verify-${randomHex12()}`;
+        return sealBlockedSessionResult({
+          existingRunId: preflightRunId,
+          limitId: "lim-session-expired",
+          limitSummary: `${e.message}. ${hint}`,
+          sessionHint: hint,
+          buildSummary: {
+            build_state: "unverified",
+            checked_sha: null,
+            pr_head_served: null,
+            observed_values: [],
+            last_reason: e.message,
+          },
+          replayManifest: {
+            schema: REPLAY_MANIFEST_SCHEMA,
+            run_id: preflightRunId,
+            redaction_enforced: true,
+            frames: [],
+          },
+          startedAt: now(),
+        });
+      }
       return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
     }
   }
@@ -723,7 +1066,24 @@ export async function runVerifyCommand(
 
   try {
     await harness.start();
-    await harness.navigate(targetUrl);
+    const initialNav = await harness.navigate(targetUrl);
+    if (args.credentialSlot !== undefined) {
+      const rejection = detectSessionRejection(initialNav);
+      if (rejection.rejected) {
+        const hint = `Re-run \`fst creds login ${args.credentialSlot} --origin ${origin}\` to capture a fresh session.`;
+        return await sealBlockedSessionResult({
+          existingRunId: runId,
+          existingRunDir: runDir,
+          limitId: "lim-session-rejected",
+          limitSummary: `${rejection.reason}. ${hint}`,
+          sessionHint: hint,
+          buildSummary: harness.buildSummary(),
+          replayManifest: harness.replayManifest(),
+          hiddenCredentialCount: harness.hiddenCredentialCount,
+          startedAt,
+        });
+      }
+    }
     const mcp = new FieldstationMcpServer(harness);
 
     if (verifyRuntime.sessionDriver !== undefined) {
@@ -870,9 +1230,11 @@ export async function runVerifyCommand(
       },
     });
 
+    const replayManifest = harness.replayManifest();
     const validationErrors = validateEvidenceBundle(bundle, sha256Hex);
     const secretProblems: string[] = [];
     scanObjectForSecretsAndPii(bundle, "bundle", secretProblems);
+    scanObjectForSecretsAndPii(replayManifest, "replay", secretProblems);
     if (validationErrors.length > 0 || secretProblems.length > 0) {
       return {
         code: 1,
@@ -885,7 +1247,7 @@ export async function runVerifyCommand(
     // so `bundle.json` only exists after the complete run is persisted.
     const replayPath = join(runDir, "replay.json");
     const bundlePath = join(runDir, "bundle.json");
-    writeFileSync(replayPath, `${JSON.stringify(harness.replayManifest(), null, 2)}\n`, {
+    writeFileSync(replayPath, `${JSON.stringify(replayManifest, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });

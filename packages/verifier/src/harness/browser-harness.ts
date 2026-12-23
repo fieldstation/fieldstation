@@ -151,12 +151,20 @@ export interface RedactedNetworkEntry {
   readonly at: string;
 }
 
+export interface NavigateResult {
+  readonly url: string;
+  readonly status: number | null;
+  readonly build: BuildReading;
+  /** Whether the final document origin after redirects belongs to `allowedOrigins`. */
+  readonly finalOriginAllowed?: boolean;
+}
+
 export interface BrowserDriver {
   readonly runId: string;
   readonly allowedOrigins: readonly string[];
   readonly hiddenCredentialCount: number;
   start(): Promise<void>;
-  navigate(url: string): Promise<{ readonly url: string; readonly status: number | null; readonly build: BuildReading }>;
+  navigate(url: string): Promise<NavigateResult>;
   snapshot(): Promise<AgentSnapshot>;
   click(selector: string): Promise<{ readonly ok: true; readonly url: string }>;
   type(selector: string, text: string): Promise<{ readonly ok: true; readonly url: string }>;
@@ -207,6 +215,52 @@ export function assertAgentCdpMethodAllowed(method: string): void {
   }
 }
 
+/** Builds an origin-guarded top-frame document script to seed captured localStorage / sessionStorage. */
+function buildStorageSeedScript(
+  expectedOrigin: string,
+  localEntries: Readonly<Record<string, string>>,
+  sessionEntries: Readonly<Record<string, string>>,
+): string {
+  const originLit = JSON.stringify(expectedOrigin);
+  const localLit = JSON.stringify(Object.entries(localEntries));
+  const sessionLit = JSON.stringify(Object.entries(sessionEntries));
+  return `(() => {
+  if (typeof window === "undefined" || window !== window.top) return;
+  if (typeof location === "undefined" || location.origin !== ${originLit}) return;
+  try {
+    if (typeof localStorage !== "undefined") {
+      for (const [k, v] of ${localLit}) localStorage.setItem(k, v);
+    }
+  } catch {}
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      for (const [k, v] of ${sessionLit}) sessionStorage.setItem(k, v);
+    }
+  } catch {}
+})();`;
+}
+
+/** Detects whether a credentialed navigation was rejected by the server (401/403 or off-origin SSO redirect). */
+export function detectSessionRejection(
+  nav: Pick<NavigateResult, "url" | "status" | "finalOriginAllowed">,
+): { readonly rejected: boolean; readonly reason: string | null } {
+  if (nav.status === 401 || nav.status === 403) {
+    return {
+      rejected: true,
+      reason: `Session rejected by target origin (HTTP ${nav.status})`,
+    };
+  }
+  if (nav.finalOriginAllowed === false) {
+    const offOrigin = normalizeOrigin(nav.url);
+    const label = offOrigin !== "null" ? offOrigin : "a non-allowlisted origin";
+    return {
+      rejected: true,
+      reason: `Session rejected: redirected to ${label} (outside allowlisted origins)`,
+    };
+  }
+  return { rejected: false, reason: null };
+}
+
 /**
  * Credential-blind Chromium harness over `CdpTransport`.
  * Never exposes the underlying CDP transport, cookies, auth headers, or withheld screenshots.
@@ -236,6 +290,7 @@ export class CredentialBlindHarness implements BrowserDriver {
   readonly #captures: HarnessCapture[] = [];
   readonly #consoleLogs: RedactedConsoleEntry[] = [];
   readonly #networkMap = new Map<string, RedactedNetworkEntry>();
+  readonly #pendingStorageScripts = new Map<string, string>();
 
   constructor(options: CredentialBlindHarnessOptions) {
     this.runId = options.runId;
@@ -299,7 +354,7 @@ export class CredentialBlindHarness implements BrowserDriver {
           `Refusing to inject session cookie ${JSON.stringify(cookie.name)} for non-allowlisted origin ${origin}`,
         );
       }
-      await this.#transport.send(
+      const setRes = await this.#transport.send(
         "Network.setCookie",
         {
           name: cookie.name,
@@ -308,9 +363,39 @@ export class CredentialBlindHarness implements BrowserDriver {
           httpOnly: cookie.httpOnly ?? true,
           secure: cookie.secure ?? cookie.url.startsWith("https://"),
           sameSite: cookie.sameSite ?? "Lax",
+          ...(cookie.expires !== undefined ? { expires: cookie.expires } : {}),
         },
         this.#sessionId,
       );
+      if (setRes.success === false) {
+        throw new Error(
+          `Chromium rejected setting session cookie ${JSON.stringify(cookie.name)} for ${origin}`,
+        );
+      }
+    }
+
+    // Seed configured origin-scoped web storage via one-shot isolated-world top-frame scripts
+    // (removed right after first navigation attempt so live app updates are never clobbered).
+    for (const entry of this.#accessSettings.storage ?? []) {
+      const storageOrigin = normalizeOrigin(entry.origin);
+      if (!this.#access.isAllowedOrigin(storageOrigin)) {
+        throw new Error(
+          `Refusing to inject web storage for non-allowlisted origin ${storageOrigin}`,
+        );
+      }
+      const source = buildStorageSeedScript(
+        storageOrigin,
+        entry.localStorage ?? {},
+        entry.sessionStorage ?? {},
+      );
+      const res = await this.#transport.send(
+        "Page.addScriptToEvaluateOnNewDocument",
+        { source, worldName: "fieldstation-seed" },
+        this.#sessionId,
+      );
+      if (typeof res.identifier === "string" && res.identifier !== "") {
+        this.#pendingStorageScripts.set(storageOrigin, res.identifier);
+      }
     }
 
     // Observe redacted console & network metadata (strictly stripping Cookie/Set-Cookie/Authorization).
@@ -397,9 +482,7 @@ export class CredentialBlindHarness implements BrowserDriver {
     this.#started = true;
   }
 
-  async navigate(
-    rawUrl: string,
-  ): Promise<{ readonly url: string; readonly status: number | null; readonly build: BuildReading }> {
+  async navigate(rawUrl: string): Promise<NavigateResult> {
     this.#assertReady();
     let parsed: URL;
     try {
@@ -472,22 +555,64 @@ export class CredentialBlindHarness implements BrowserDriver {
       }
     } finally {
       removeWaiter();
+      // Remove the one-shot storage seed script for the requested target origin regardless of
+      // whether navigation succeeded, redirected off-origin, or timed out.
+      const requestedOrigin = parsed.origin;
+      const pendingScriptId = this.#pendingStorageScripts.get(requestedOrigin);
+      if (pendingScriptId !== undefined && this.#sessionId !== null) {
+        this.#pendingStorageScripts.delete(requestedOrigin);
+        await this.#transport
+          .send(
+            "Page.removeScriptToEvaluateOnNewDocument",
+            { identifier: pendingScriptId },
+            this.#sessionId,
+          )
+          .catch(() => {});
+      }
     }
 
-    await this.#refreshSessionSecrets();
-    const build = await this.checkBuild();
+    let build: BuildReading;
+    if (this.#access.isAllowedOrigin(this.#currentUrl)) {
+      await this.#refreshSessionSecrets();
+      try {
+        build = await this.checkBuild();
+      } catch (err) {
+        if (!this.#access.isAllowedOrigin(this.#currentUrl)) {
+          build = this.#buildTracker.record({
+            url: normalizeOrigin(this.#currentUrl),
+            status: this.#lastNavStatus,
+            metaContents: [],
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      // Off-origin redirect (e.g. SSO IdP / Cloudflare Access): do not evaluate scripts on third-party origin.
+      build = this.#buildTracker.record({
+        url: normalizeOrigin(this.#currentUrl),
+        status: this.#lastNavStatus,
+        metaContents: [],
+      });
+    }
+
+    const finalOriginAllowed = this.#access.isAllowedOrigin(this.#currentUrl);
+    const safeReturnedUrl = finalOriginAllowed
+      ? this.#redactor.redactUrl(this.#currentUrl)
+      : normalizeOrigin(this.#currentUrl);
     const bSummary = this.#buildTracker.summary();
     this.#replay.record({
       action: "navigate",
-      url: this.#currentUrl,
+      url: safeReturnedUrl,
       detail: `status=${String(this.#lastNavStatus ?? "unknown")}`,
       buildSha: bSummary.checked_sha,
       buildState: bSummary.build_state,
     });
     return {
-      url: this.#redactor.redactUrl(this.#currentUrl),
+      url: safeReturnedUrl,
       status: this.#lastNavStatus,
       build,
+      finalOriginAllowed,
     };
   }
 
@@ -754,6 +879,7 @@ export class CredentialBlindHarness implements BrowserDriver {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#pendingStorageScripts.clear();
     if (this.#browserContextId !== null) {
       await this.#transport
         .send("Target.disposeBrowserContext", { browserContextId: this.#browserContextId })

@@ -1,9 +1,10 @@
-// Local-only `fst creds <set|check|delete> <slot>` OS keyring management CLI.
+// Local-only `fst creds <set|check|delete|login> <slot>` OS keyring management CLI.
 //
 // Lazy-loaded by `main.ts` only when `fst creds` is invoked (AGENTS.md DAG).
 // Security invariants:
 // - Never accepts raw secrets, passwords, cookies, headers, or URL credentials on argv.
 // - Reads JSON credential payloads strictly from stdin (never plaintext config files).
+// - Interactive `login` captures strictly origin-scoped session cookies/storage into the OS keyring.
 // - Never echoes secret values to stdout or stderr.
 
 import { resolve } from "node:path";
@@ -11,14 +12,21 @@ import type { Readable } from "node:stream";
 
 import { containsSecret } from "@fieldstationsh/github";
 import {
+  ChromeCdpTransport,
+  Redactor,
+  captureInteractiveLoginSession,
   countHiddenCredentials,
   createSecretStore,
   deleteAccessFromKeyring,
   inspectAccessInKeyring,
   normalizeOrigin,
+  parseDurationSeconds,
+  parseLoginTimeoutSeconds,
   saveAccessToKeyring,
   validateCredentialSlotName,
   validateKeyringAccessSettings,
+  waitForInteractiveLine,
+  type CdpTransport,
   type KeyringAccessSettings,
   type SecretStore,
 } from "@fieldstationsh/verifier";
@@ -44,9 +52,14 @@ const FORBIDDEN_SECRET_FLAGS = new Set([
 ]);
 
 export interface CredsCommandArgs {
-  readonly action: "set" | "check" | "delete";
+  readonly action: "set" | "check" | "delete" | "login";
   readonly slot: string;
   readonly origins: readonly string[];
+  readonly startUrl: string | undefined;
+  readonly postLoginUrl: string | undefined;
+  readonly postLoginSelector: string | undefined;
+  readonly ttlSeconds: number | undefined;
+  readonly timeoutMs: number | undefined;
   readonly tenantDir: string | undefined;
   readonly json: boolean;
 }
@@ -55,6 +68,12 @@ export interface CredsRuntime {
   readonly secretStore?: SecretStore;
   readonly stdinText?: string;
   readonly stdin?: Readable;
+  readonly loginTransport?: CdpTransport;
+  readonly createLoginTransport?: () => Promise<CdpTransport>;
+  readonly waitForUserReady?: (signal: AbortSignal) => Promise<void>;
+  readonly pollIntervalMs?: number;
+  readonly now?: () => string;
+  readonly onPrompt?: (message: string) => void;
 }
 
 function errMessage(e: unknown): string {
@@ -62,12 +81,12 @@ function errMessage(e: unknown): string {
 }
 
 function hasEmbeddedUrlCredentials(raw: string): boolean {
+  const secretParam = /(?:^|[?&#])(?:token|access_token|id_token|refresh_token|secret|password|passwd|api_key|apikey|session_id|sid|code|sig|signature|jwt)=/i;
   try {
     const u = new URL(raw);
     if (u.username !== "" || u.password !== "") return true;
-    if (u.hash.length > 1 && /[?&#=](?:token|access_token|secret|password|api_key|apikey)=/i.test(u.hash)) {
-      return true;
-    }
+    if (u.search.length > 1 && secretParam.test(u.search)) return true;
+    if (u.hash.length > 1 && secretParam.test(u.hash)) return true;
     return false;
   } catch {
     return /https?:\/\/[^/\s@]+@/.test(raw);
@@ -76,9 +95,10 @@ function hasEmbeddedUrlCredentials(raw: string): boolean {
 
 export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | { readonly error: string } {
   const [action, ...rest] = argv;
-  if (action !== "set" && action !== "check" && action !== "delete") {
+  if (action !== "set" && action !== "check" && action !== "delete" && action !== "login") {
     return {
-      error: "Usage: fst creds <set|check|delete> <slot> [--origin <url>]... [--tenant <dir>] [--json]",
+      error:
+        "Usage: fst creds <set|check|delete|login> <slot> [--origin <url>]... [--url <start-url>] [--post-login-url <url>] [--post-login-selector <css>] [--ttl <duration>] [--timeout <duration>] [--tenant <dir>] [--json]",
     };
   }
 
@@ -99,6 +119,11 @@ export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | {
 
   let slot: string | undefined;
   const origins: string[] = [];
+  let startUrl: string | undefined;
+  let postLoginUrl: string | undefined;
+  let postLoginSelector: string | undefined;
+  let ttlSeconds: number | undefined;
+  let timeoutMs: number | undefined;
   let tenantDir: string | undefined;
   let json = false;
 
@@ -129,6 +154,56 @@ export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | {
       }
       if (!origins.includes(normalized)) origins.push(normalized);
       i = r.next;
+    } else if (arg === "--url") {
+      if (startUrl !== undefined) return { error: "Duplicate flag: --url" };
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (normalizeOrigin(r.value) === "null") {
+        return { error: "Invalid --url: expected http:// or https:// URL" };
+      }
+      startUrl = r.value;
+      i = r.next;
+    } else if (arg === "--post-login-url") {
+      if (postLoginUrl !== undefined) return { error: "Duplicate flag: --post-login-url" };
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (normalizeOrigin(r.value) === "null") {
+        return { error: "Invalid --post-login-url: expected http:// or https:// URL" };
+      }
+      postLoginUrl = r.value;
+      i = r.next;
+    } else if (arg === "--post-login-selector") {
+      if (postLoginSelector !== undefined) return { error: "Duplicate flag: --post-login-selector" };
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (r.value.trim() === "" || r.value.includes("[") || r.value.includes("]")) {
+        return {
+          error:
+            "Invalid --post-login-selector: expected a non-empty id, tag, or class CSS selector without attribute brackets ([...])",
+        };
+      }
+      postLoginSelector = r.value.trim();
+      i = r.next;
+    } else if (arg === "--ttl") {
+      if (ttlSeconds !== undefined) return { error: "Duplicate flag: --ttl" };
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      try {
+        ttlSeconds = parseDurationSeconds(r.value, "--ttl");
+      } catch (e) {
+        return { error: errMessage(e) };
+      }
+      i = r.next;
+    } else if (arg === "--timeout") {
+      if (timeoutMs !== undefined) return { error: "Duplicate flag: --timeout" };
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      try {
+        timeoutMs = parseLoginTimeoutSeconds(r.value) * 1000;
+      } catch (e) {
+        return { error: errMessage(e) };
+      }
+      i = r.next;
     } else if (arg.startsWith("-")) {
       return { error: "Unknown flag for fst creds (run `fst --help` for usage)" };
     } else if (slot === undefined) {
@@ -146,6 +221,31 @@ export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | {
   } catch (e) {
     return { error: errMessage(e) };
   }
+  const hasLoginOnlyFlag =
+    startUrl !== undefined ||
+    postLoginUrl !== undefined ||
+    postLoginSelector !== undefined ||
+    ttlSeconds !== undefined ||
+    timeoutMs !== undefined;
+  if (action !== "login" && hasLoginOnlyFlag) {
+    return { error: "--url, --post-login-url, --post-login-selector, --ttl, and --timeout are only supported on `fst creds login`" };
+  }
+  if (action === "login" && origins.length === 0) {
+    return { error: "`fst creds login` requires at least one --origin <url>" };
+  }
+  if (action === "login") {
+    const originSet = new Set(origins);
+    if (startUrl !== undefined && !originSet.has(normalizeOrigin(startUrl))) {
+      return {
+        error: `--url origin ${normalizeOrigin(startUrl)} is outside allowed origins (${origins.join(", ")})`,
+      };
+    }
+    if (postLoginUrl !== undefined && !originSet.has(normalizeOrigin(postLoginUrl))) {
+      return {
+        error: `--post-login-url origin ${normalizeOrigin(postLoginUrl)} is outside allowed origins (${origins.join(", ")})`,
+      };
+    }
+  }
   if (action === "delete" && origins.length > 0) {
     return { error: "--origin is not supported on `fst creds delete`" };
   }
@@ -153,7 +253,18 @@ export function parseCredsCommand(argv: readonly string[]): CredsCommandArgs | {
     return { error: "`fst creds check` accepts at most one --origin" };
   }
 
-  return { action, slot, origins, tenantDir, json };
+  return {
+    action,
+    slot,
+    origins,
+    startUrl,
+    postLoginUrl,
+    postLoginSelector,
+    ttlSeconds,
+    timeoutMs,
+    tenantDir,
+    json,
+  };
 }
 
 async function readStdinPayload(credsRuntime: CredsRuntime): Promise<string> {
@@ -218,9 +329,107 @@ export async function runCredsCommand(
     };
   }
 
+  if (args.action === "login") {
+    const stdinStream = credsRuntime.stdin ?? process.stdin;
+    const isTty = "isTTY" in stdinStream && (stdinStream as NodeJS.ReadStream).isTTY === true;
+    const hasAutoComplete = args.postLoginUrl !== undefined || args.postLoginSelector !== undefined;
+    if (credsRuntime.waitForUserReady === undefined && !hasAutoComplete && !isTty) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr:
+          "fst creds login requires an interactive TTY to confirm sign-in completion, or pass --post-login-url / --post-login-selector.\n",
+      };
+    }
+
+    const waitForUserReady =
+      credsRuntime.waitForUserReady ??
+      (isTty ? (signal: AbortSignal) => waitForInteractiveLine(stdinStream, signal) : undefined);
+
+    let transport: CdpTransport;
+    try {
+      transport =
+        credsRuntime.loginTransport ??
+        (credsRuntime.createLoginTransport !== undefined
+          ? await credsRuntime.createLoginTransport()
+          : await ChromeCdpTransport.launch({ headless: false }));
+    } catch (e) {
+      return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+    }
+
+    const safeStartDisplay = new Redactor().redactUrl(args.startUrl ?? args.origins[0]!);
+    const promptText = `Opened visible browser window for ${safeStartDisplay}. Complete SSO/MFA sign-in, then press Enter here to capture the session (Ctrl+C to cancel)...\n`;
+    if (credsRuntime.onPrompt !== undefined) {
+      credsRuntime.onPrompt(promptText);
+    } else if (waitForUserReady !== undefined) {
+      process.stderr.write(promptText);
+    }
+
+    try {
+      const captured = await captureInteractiveLoginSession({
+        transport,
+        allowedOrigins: args.origins,
+        ...(args.startUrl !== undefined ? { startUrl: args.startUrl } : {}),
+        ...(args.postLoginUrl !== undefined ? { postLoginUrl: args.postLoginUrl } : {}),
+        ...(args.postLoginSelector !== undefined ? { postLoginSelector: args.postLoginSelector } : {}),
+        ...(args.ttlSeconds !== undefined ? { ttlSeconds: args.ttlSeconds } : {}),
+        ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+        ...(credsRuntime.pollIntervalMs !== undefined ? { pollIntervalMs: credsRuntime.pollIntervalMs } : {}),
+        ...(waitForUserReady !== undefined ? { waitForUserReady } : {}),
+        ...(credsRuntime.now !== undefined ? { now: credsRuntime.now } : {}),
+      });
+      await saveAccessToKeyring(store, args.slot, captured.access);
+
+      if (args.json) {
+        return {
+          code: 0,
+          stdout: `${JSON.stringify({
+            schema: AGENT_CREDS_SCHEMA,
+            action: "login",
+            saved: true,
+            slot: args.slot,
+            backend: store.backend,
+            allowedOrigins: captured.allowedOrigins,
+            cookieCount: captured.cookieCount,
+            storageOriginCount: captured.storageOriginCount,
+            storageKeyCount: captured.storageKeyCount,
+            hiddenCredentialCount: captured.hiddenCredentialCount,
+            capturedAt: captured.capturedAt,
+            expiresAt: captured.expiresAt,
+            expired: false,
+          }, null, 2)}\n`,
+          stderr: "",
+        };
+      }
+
+      const captureParts = [
+        captured.cookieCount > 0 ? `${captured.cookieCount} cookie(s)` : null,
+        captured.storageOriginCount > 0
+          ? `${captured.storageOriginCount} storage origin(s) (${captured.storageKeyCount} key(s))`
+          : null,
+      ].filter((x): x is string => x !== null);
+      const expiryLine = captured.expiresAt ?? "browser session (no fixed expiry)";
+      return {
+        code: 0,
+        stdout: [
+          `Saved interactive session for slot \`${args.slot}\` in ${store.backend} (never written to plaintext config).`,
+          `- **Origins:** ${captured.allowedOrigins.join(", ")}`,
+          `- **Captured:** ${captureParts.join(" · ") || "none"} (${captured.hiddenCredentialCount} hidden credential(s))`,
+          `- **Expires:** ${expiryLine}`,
+          `- **Use with:** \`fst verify <pr-or-url> --credential-slot ${args.slot} --restricted\``,
+        ].join("\n") + "\n",
+        stderr: "",
+      };
+    } catch (e) {
+      return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+    }
+  }
+
   if (args.action === "check") {
     try {
-      const summary = await inspectAccessInKeyring(store, args.slot, args.origins[0]);
+      const summary = await inspectAccessInKeyring(store, args.slot, args.origins[0], {
+        ...(credsRuntime.now !== undefined ? { now: credsRuntime.now } : {}),
+      });
       if (summary === null) {
         if (args.json) {
           return {
@@ -235,11 +444,14 @@ export async function runCredsCommand(
           stderr: `Credential slot ${JSON.stringify(args.slot)} was not found in ${store.backend}.\n`,
         };
       }
+      const refreshHint = summary.expired
+        ? `Session expired at ${summary.expiresAt ?? "unknown time"}. Re-run \`fst creds login ${summary.slot} --origin ${summary.allowedOrigins?.[0] ?? "<url>"}\` to capture a fresh session.`
+        : null;
       if (args.json) {
         return {
-          code: 0,
+          code: summary.expired ? 1 : 0,
           stdout: `${JSON.stringify({ schema: AGENT_CREDS_SCHEMA, action: "check", present: true, ...summary }, null, 2)}\n`,
-          stderr: "",
+          stderr: refreshHint !== null ? `${refreshHint}\n` : "",
         };
       }
       const originsLine =
@@ -250,15 +462,25 @@ export async function runCredsCommand(
         summary.hasBasicAuth ? "basicAuth" : null,
         summary.headerNames.length > 0 ? `headers: ${summary.headerNames.join(", ")}` : null,
         summary.cookieCount > 0 ? `${summary.cookieCount} cookie(s)` : null,
+        summary.storageOriginCount > 0
+          ? `${summary.storageOriginCount} storage origin(s) (${summary.storageKeyCount} key(s))`
+          : null,
       ].filter((x): x is string => x !== null);
+      const expiryLine =
+        summary.expiresAt !== null
+          ? `${summary.expiresAt}${summary.expired ? " (EXPIRED)" : ""}`
+          : summary.session !== null
+            ? "browser session (no fixed expiry)"
+            : null;
       return {
-        code: 0,
+        code: summary.expired ? 1 : 0,
         stdout: [
           `Credential slot \`${summary.slot}\` present in ${summary.backend}.`,
           `- **Origins:** ${originsLine}`,
           `- **Contents:** ${parts.join(" · ") || "none"} (${summary.hiddenCredentialCount} hidden credential(s))`,
+          ...(expiryLine !== null ? [`- **Expires:** ${expiryLine}`] : []),
         ].join("\n") + "\n",
-        stderr: "",
+        stderr: refreshHint !== null ? `${refreshHint}\n` : "",
       };
     } catch (e) {
       return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };

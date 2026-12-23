@@ -6,17 +6,20 @@ export {
   type AccessSettings,
   type FetchCdpClient,
   type HeaderEntry,
+  type OriginStorageEntry,
   type SessionCookie,
 } from "./access.ts";
 export {
   CredentialBlindHarness,
   SHOWN_IN_FRAME_EXPR,
   assertAgentCdpMethodAllowed,
+  detectSessionRejection,
   type AgentScreenshotResult,
   type AgentSnapshot,
   type BrowserDriver,
   type CredentialBlindHarnessOptions,
   type HarnessCapture,
+  type NavigateResult,
   type RedactedConsoleEntry,
   type RedactedNetworkEntry,
 } from "./browser-harness.ts";
