@@ -20,6 +20,7 @@ export {
   type VerificationEvidenceBundle,
   type VerificationEvidenceBundleBody,
 } from "./evidence-bundle.ts";
+export * from "./form-login.ts";
 export * from "./harness/index.ts";
 export * from "./interactive-login.ts";
 export * from "./keyring.ts";

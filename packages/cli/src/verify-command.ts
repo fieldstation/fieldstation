@@ -65,6 +65,7 @@ import {
   CredentialBlindHarness,
   DEFAULT_BUILD_META_TAG,
   FieldstationMcpServer,
+  FormLoginError,
   REPLAY_MANIFEST_SCHEMA,
   Redactor,
   SAFE_MODEL_SLUG,
@@ -146,6 +147,7 @@ export interface VerifyRuntime {
   readonly waitForUserReady?: (signal: AbortSignal) => Promise<void>;
   readonly stdin?: Readable;
   readonly onPrompt?: (message: string) => void;
+  readonly formLoginTimeoutMs?: number;
   readonly secretStore?: SecretStore;
   readonly executorRegistry?: ExecutorRegistry;
   readonly processLauncher?: ProcessLauncher;
@@ -636,6 +638,19 @@ export async function runVerifyCommand(
     return { code: 2, stdout: "", stderr: "Invalid target origin for URL\n" };
   }
 
+  const matchedOriginProfiles =
+    selectedProfile !== undefined
+      ? [selectedProfile]
+      : Object.values(config?.profiles ?? {}).filter(
+          (p) => p.origin === origin && p.formLogin !== undefined,
+        );
+  const formLoginConfig =
+    selectedProfile !== undefined
+      ? selectedProfile.formLogin
+      : matchedOriginProfiles.length === 1
+        ? matchedOriginProfiles[0]!.formLogin
+        : undefined;
+
   // Resolve tenant root ONCE relative to `cwd` and use consistently everywhere.
   const rawRoot =
     args.tenantDir ??
@@ -981,6 +996,74 @@ export async function runVerifyCommand(
     }
   }
 
+  // 4a. Fail closed on formLogin config/credential mismatches:
+  //   - Profile configures formLogin without formLogin creds (and no other explicit auth), OR
+  //   - Keyring slot provides formLogin creds without a resolved formLogin profile config.
+  const hasOtherExplicitAuth =
+    args.interactiveLogin ||
+    access?.cookies !== undefined ||
+    access?.storage !== undefined ||
+    access?.basicAuth !== undefined ||
+    access?.headers !== undefined;
+
+  if (access?.formLogin !== undefined && formLoginConfig === undefined && !hasOtherExplicitAuth) {
+    const hint =
+      matchedOriginProfiles.length > 1
+        ? `Multiple profiles in .fieldstation.json match ${origin}; pass --profile <name> to select the formLogin profile.`
+        : `Configure \`profiles.<name>.formLogin\` in .fieldstation.json (and pass \`--profile <name>\`) for ${origin}.`;
+    const preflightRunId = verifyRuntime.runId ?? `verify-${randomHex12()}`;
+    return sealBlockedSessionResult({
+      existingRunId: preflightRunId,
+      limitId: "lim-form-login-failed",
+      limitSummary: `Credential slot ${JSON.stringify(args.credentialSlot ?? "")} contains formLogin credentials, but no matching formLogin profile was resolved. ${hint}`,
+      sessionHint: hint,
+      buildSummary: {
+        build_state: "unverified",
+        checked_sha: null,
+        pr_head_served: null,
+        observed_values: [],
+        last_reason: "missing or ambiguous formLogin profile in .fieldstation.json",
+      },
+      replayManifest: {
+        schema: REPLAY_MANIFEST_SCHEMA,
+        run_id: preflightRunId,
+        redaction_enforced: true,
+        frames: [],
+      },
+      startedAt: now(),
+    });
+  }
+
+  const shouldRunFormLogin =
+    formLoginConfig !== undefined &&
+    (access?.formLogin !== undefined || !hasOtherExplicitAuth);
+
+  if (shouldRunFormLogin && access?.formLogin === undefined) {
+    const slotArg = args.credentialSlot ?? "<slot>";
+    const hint = `Store formLogin credentials via \`fst creds set ${slotArg} --origin ${origin}\` and pass \`--credential-slot ${slotArg}\`.`;
+    const preflightRunId = verifyRuntime.runId ?? `verify-${randomHex12()}`;
+    return sealBlockedSessionResult({
+      existingRunId: preflightRunId,
+      limitId: "lim-form-login-failed",
+      limitSummary: `Profile requires HTML form sign-in, but no formLogin credentials were found in slot ${JSON.stringify(slotArg)}. ${hint}`,
+      sessionHint: hint,
+      buildSummary: {
+        build_state: "unverified",
+        checked_sha: null,
+        pr_head_served: null,
+        observed_values: [],
+        last_reason: "missing formLogin credentials in OS keyring",
+      },
+      replayManifest: {
+        schema: REPLAY_MANIFEST_SCHEMA,
+        run_id: preflightRunId,
+        redaction_enforced: true,
+        frames: [],
+      },
+      startedAt: now(),
+    });
+  }
+
   // 4b. Fail-closed container runtime & image preflight before launching Chromium or creating a run dir.
   let resolvedContainerEnv: { readonly runtime: ContainerRuntimeKind; readonly image: string } | undefined;
   if (args.container && verifyRuntime.sessionDriver === undefined) {
@@ -1066,6 +1149,35 @@ export async function runVerifyCommand(
 
   try {
     await harness.start();
+    if (shouldRunFormLogin && formLoginConfig !== undefined && access?.formLogin !== undefined) {
+      try {
+        await harness.performFormLogin(
+          formLoginConfig,
+          access.formLogin,
+          verifyRuntime.formLoginTimeoutMs !== undefined
+            ? { timeoutMs: verifyRuntime.formLoginTimeoutMs }
+            : {},
+        );
+      } catch (loginErr) {
+        const slotArg = args.credentialSlot ?? "<slot>";
+        const reason =
+          loginErr instanceof FormLoginError
+            ? loginErr.message
+            : harness.redactText(errMessage(loginErr));
+        const hint = `Verify formLogin selectors in .fieldstation.json and credentials in slot \`${slotArg}\` (\`fst creds set ${slotArg} --origin ${origin}\`).`;
+        return await sealBlockedSessionResult({
+          existingRunId: runId,
+          existingRunDir: runDir,
+          limitId: "lim-form-login-failed",
+          limitSummary: `Form sign-in failed: ${reason}. ${hint}`,
+          sessionHint: hint,
+          buildSummary: harness.buildSummary(),
+          replayManifest: harness.replayManifest(),
+          hiddenCredentialCount: harness.hiddenCredentialCount,
+          startedAt,
+        });
+      }
+    }
     const initialNav = await harness.navigate(targetUrl);
     if (args.credentialSlot !== undefined) {
       const rejection = detectSessionRejection(initialNav);

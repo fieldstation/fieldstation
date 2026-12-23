@@ -31,11 +31,29 @@ export type ConfigPolicy = {
   readonly guidance?: string;
 };
 
-/** Optional non-secret local browser verification profile (URL origin + depth/meta tag only). */
+/** Declarative non-secret HTML form sign-in configuration for a local verification profile. */
+export type FormLoginConfig = {
+  /** Login page path (e.g. "/login") or full http(s) URL strictly on the profile's `origin`. */
+  readonly url: string;
+  readonly usernameSelector: string;
+  readonly passwordSelector: string;
+  readonly submitSelector: string;
+  /** Optional post-login URL prefix (path or full URL on the profile's `origin`). */
+  readonly postLoginUrl?: string;
+  /** Optional CSS selector whose presence confirms sign-in succeeded. */
+  readonly postLoginSelector?: string;
+  /** Optional CSS selector for a TOTP / 2FA code input (secret seed lives in OS keyring `formLogin.totpSecret`). */
+  readonly totpSelector?: string;
+  /** Optional map of logical extra field names to CSS selectors (values live in OS keyring `formLogin.extraFields`). */
+  readonly extraFieldSelectors?: Readonly<Record<string, string>>;
+};
+
+/** Optional non-secret local browser verification profile (URL origin, depth, meta tag, and optional formLogin). */
 export type LocalVerifyProfile = {
   readonly origin: string;
   readonly depth?: ReviewDepth;
   readonly buildMetaTag?: string;
+  readonly formLogin?: FormLoginConfig;
 };
 
 /** Validated `.fieldstation.json` document (zero secrets, zero personal roster PII). */
@@ -111,7 +129,34 @@ const ALLOWED_TOP_KEYS = new Set([
 ]);
 
 const ALLOWED_POLICY_KEYS = new Set(['id', 'version', 'risk', 'paths', 'text', 'depth', 'guidance']);
-const ALLOWED_PROFILE_KEYS = new Set(['origin', 'depth', 'buildMetaTag']);
+const ALLOWED_PROFILE_KEYS = new Set(['origin', 'depth', 'buildMetaTag', 'formLogin']);
+const ALLOWED_FORM_LOGIN_KEYS = new Set([
+  'url',
+  'usernameSelector',
+  'passwordSelector',
+  'submitSelector',
+  'postLoginUrl',
+  'postLoginSelector',
+  'totpSelector',
+  'extraFieldSelectors',
+]);
+const FORBIDDEN_FORM_LOGIN_SECRET_KEYS = new Set([
+  'username',
+  'user',
+  'email',
+  'password',
+  'pass',
+  'passwd',
+  'totpSecret',
+  'totp',
+  'secret',
+  'token',
+  'extraFields',
+  'credentials',
+  'cookies',
+  'headers',
+]);
+const SAFE_EXTRA_FIELD_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null && !Array.isArray(x);
 
@@ -144,6 +189,163 @@ function validateOrigin(raw: unknown, at: string, problems: string[]): string {
 }
 
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function validateProfileUrl(raw: unknown, profileOrigin: string, at: string, problems: string[]): string | null {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    problems.push(`${at}: expected a non-empty path (e.g. "/login") or http(s) URL`);
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (containsSecret(trimmed) || containsPersonalData(trimmed)) {
+    problems.push(`${at}: must not contain credentials, query tokens, or @-mentions`);
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = trimmed.startsWith('/') ? new URL(trimmed, profileOrigin) : new URL(trimmed);
+  } catch {
+    problems.push(`${at}: invalid URL or path`);
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    problems.push(`${at}: protocol must be http: or https:`);
+    return null;
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    problems.push(`${at}: must not embed username or password`);
+    return null;
+  }
+  if (profileOrigin !== '' && parsed.origin !== profileOrigin) {
+    problems.push(`${at}: origin ${parsed.origin} must match profile origin ${profileOrigin}`);
+    return null;
+  }
+  return parsed.href;
+}
+
+function validateFormSelector(raw: unknown, at: string, problems: string[]): string | null {
+  if (typeof raw !== 'string' || raw.trim() === '') {
+    problems.push(`${at}: expected a non-empty CSS selector`);
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length > 256) {
+    problems.push(`${at}: CSS selector exceeds 256 characters`);
+    return null;
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    problems.push(`${at}: CSS selector must not contain control characters`);
+    return null;
+  }
+  if (trimmed.includes('\\') || trimmed.includes('/*')) {
+    problems.push(`${at}: CSS selector must not contain backslash escapes or comments`);
+    return null;
+  }
+  if (/\[\s*(?:[^|\]]*\|)?\s*value\b/i.test(trimmed)) {
+    problems.push(`${at}: CSS selector must not match input [value] attributes`);
+    return null;
+  }
+  return trimmed;
+}
+
+function formUrlMatchesPostLogin(loginHref: string, postLoginHref: string): boolean {
+  const login = new URL(loginHref);
+  const post = new URL(postLoginHref);
+  if (login.origin !== post.origin) return false;
+  if (post.pathname === '/') return login.pathname === '/';
+  const normPost = post.pathname.endsWith('/') ? post.pathname.slice(0, -1) : post.pathname;
+  return login.pathname === normPost || login.pathname.startsWith(`${normPost}/`);
+}
+
+function validateFormLoginConfig(raw: unknown, profileOrigin: string, at: string, problems: string[]): FormLoginConfig | null {
+  if (!isObject(raw)) {
+    problems.push(`${at}: expected an object`);
+    return null;
+  }
+  for (const k of Object.keys(raw)) {
+    if (FORBIDDEN_FORM_LOGIN_SECRET_KEYS.has(k)) {
+      problems.push(
+        `${at}.${k}: credential values must never be stored in .fieldstation.json; store formLogin secrets in the OS keyring via \`fst creds set <slot>\``,
+      );
+    } else if (!ALLOWED_FORM_LOGIN_KEYS.has(k)) {
+      problems.push(`${at}.${k}: unexpected field`);
+    }
+  }
+  const url = validateProfileUrl(raw.url, profileOrigin, `${at}.url`, problems);
+  const usernameSelector = validateFormSelector(raw.usernameSelector, `${at}.usernameSelector`, problems);
+  const passwordSelector = validateFormSelector(raw.passwordSelector, `${at}.passwordSelector`, problems);
+  const submitSelector = validateFormSelector(raw.submitSelector, `${at}.submitSelector`, problems);
+
+  const postLoginUrl =
+    raw.postLoginUrl === undefined
+      ? undefined
+      : validateProfileUrl(raw.postLoginUrl, profileOrigin, `${at}.postLoginUrl`, problems);
+  const postLoginSelector =
+    raw.postLoginSelector === undefined
+      ? undefined
+      : validateFormSelector(raw.postLoginSelector, `${at}.postLoginSelector`, problems);
+  const totpSelector =
+    raw.totpSelector === undefined
+      ? undefined
+      : validateFormSelector(raw.totpSelector, `${at}.totpSelector`, problems);
+
+  if (raw.postLoginUrl === undefined && raw.postLoginSelector === undefined) {
+    problems.push(`${at}: specify at least one of postLoginUrl or postLoginSelector to verify sign-in succeeded`);
+  }
+  if (
+    url !== null &&
+    postLoginUrl !== undefined &&
+    postLoginUrl !== null &&
+    postLoginSelector === undefined &&
+    formUrlMatchesPostLogin(url, postLoginUrl)
+  ) {
+    problems.push(
+      `${at}.postLoginUrl: login url already matches postLoginUrl; also specify postLoginSelector or use a distinct postLoginUrl`,
+    );
+  }
+
+  let extraFieldSelectors: Record<string, string> | undefined;
+  if (raw.extraFieldSelectors !== undefined) {
+    if (!isObject(raw.extraFieldSelectors)) {
+      problems.push(`${at}.extraFieldSelectors: expected an object mapping field names to CSS selectors`);
+    } else {
+      extraFieldSelectors = Object.create(null) as Record<string, string>;
+      for (const [fieldName, selVal] of Object.entries(raw.extraFieldSelectors)) {
+        if (RESERVED_KEYS.has(fieldName) || !SAFE_EXTRA_FIELD_KEY.test(fieldName)) {
+          problems.push(`${at}.extraFieldSelectors.${fieldName}: invalid field name`);
+          continue;
+        }
+        const checkedSel = validateFormSelector(selVal, `${at}.extraFieldSelectors.${fieldName}`, problems);
+        if (checkedSel !== null) extraFieldSelectors[fieldName] = checkedSel;
+      }
+      if (Object.keys(extraFieldSelectors).length === 0) {
+        extraFieldSelectors = undefined;
+      }
+    }
+  }
+
+  if (
+    url === null ||
+    usernameSelector === null ||
+    passwordSelector === null ||
+    submitSelector === null ||
+    postLoginUrl === null ||
+    postLoginSelector === null ||
+    totpSelector === null
+  ) {
+    return null;
+  }
+
+  return {
+    url,
+    usernameSelector,
+    passwordSelector,
+    submitSelector,
+    ...(postLoginUrl !== undefined ? { postLoginUrl } : {}),
+    ...(postLoginSelector !== undefined ? { postLoginSelector } : {}),
+    ...(totpSelector !== undefined ? { totpSelector } : {}),
+    ...(extraFieldSelectors !== undefined ? { extraFieldSelectors } : {}),
+  };
+}
 
 function scanStringsForSecrets(value: unknown, path: string, problems: string[], allowAtPaths = false): void {
   if (typeof value === 'string') {
@@ -271,12 +473,17 @@ export function parseFieldstationConfig(raw: unknown): FieldstationConfig {
               ? p.buildMetaTag.trim()
               : null;
         if (buildMetaTag === null) problems.push(`${at}.buildMetaTag: expected a non-empty string`);
+        const formLogin =
+          p.formLogin === undefined
+            ? undefined
+            : validateFormLoginConfig(p.formLogin, origin, `${at}.formLogin`, problems);
 
-        if (origin !== '' && depth !== null && buildMetaTag !== null) {
+        if (origin !== '' && depth !== null && buildMetaTag !== null && formLogin !== null) {
           profiles[name] = {
             origin,
             ...(depth !== undefined ? { depth } : {}),
             ...(buildMetaTag !== undefined ? { buildMetaTag } : {}),
+            ...(formLogin !== undefined ? { formLogin } : {}),
           };
         }
       }

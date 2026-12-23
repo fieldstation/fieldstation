@@ -43,6 +43,7 @@ export {
   RISK_TIERS,
   type ConfigPolicy,
   type FieldstationConfig,
+  type FormLoginConfig,
   type LocalVerifyProfile,
   type ReviewDepth,
   type RiskTier,

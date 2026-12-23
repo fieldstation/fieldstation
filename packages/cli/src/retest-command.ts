@@ -81,6 +81,7 @@ const DEFAULT_CONFIG_FILE = ".fieldstation.json";
 export interface RetestCommandArgs {
   readonly priorRunId: string;
   readonly targetUrl: string | undefined;
+  readonly profile: string | undefined;
   readonly headSha: string | undefined;
   readonly buildMetaTag: string | undefined;
   readonly credentialSlot: string | undefined;
@@ -98,6 +99,7 @@ export interface RetestRuntime {
   readonly transport?: CdpTransport;
   readonly createTransport?: () => Promise<CdpTransport>;
   readonly secretStore?: SecretStore;
+  readonly formLoginTimeoutMs?: number;
   readonly runId?: string;
   readonly now?: () => string;
 }
@@ -130,6 +132,7 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
 
   let priorRunId: string | undefined;
   let targetUrl: string | undefined;
+  let profile: string | undefined;
   let headSha: string | undefined;
   let buildMetaTag: string | undefined;
   let credentialSlot: string | undefined;
@@ -167,6 +170,12 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
         return { error: "Invalid --url: expected http:// or https:// URL" };
       }
       targetUrl = r.value;
+      i = r.next;
+    } else if (arg === "--profile") {
+      if (profile !== undefined) return { error: "Duplicate flag: --profile" };
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      profile = r.value;
       i = r.next;
     } else if (arg === "--head-sha") {
       if (headSha !== undefined) return { error: "Duplicate flag: --head-sha" };
@@ -252,6 +261,7 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
   return {
     priorRunId,
     targetUrl,
+    profile,
     headSha,
     buildMetaTag,
     credentialSlot,
@@ -336,6 +346,29 @@ export async function runRetestCommand(
     return { code: 1, stdout: "", stderr: "Could not determine valid http(s) origin from prior replay manifest.\n" };
   }
   const firstOrigin = targetOrigins[0]!;
+
+  // Resolve optional formLogin profile config from `.fieldstation.json` (explicit --profile or unique origin match).
+  const selectedProfile =
+    args.profile !== undefined ? config?.profiles?.[args.profile] : undefined;
+  if (args.profile !== undefined && selectedProfile === undefined) {
+    return {
+      code: 2,
+      stdout: "",
+      stderr: `Profile ${JSON.stringify(args.profile)} not found in .fieldstation.json\n`,
+    };
+  }
+  const matchedFormProfiles =
+    selectedProfile !== undefined
+      ? [selectedProfile]
+      : Object.values(config?.profiles ?? {}).filter(
+          (p) => targetOrigins.includes(p.origin) && p.formLogin !== undefined,
+        );
+  const formLoginConfig =
+    selectedProfile !== undefined
+      ? selectedProfile.formLogin
+      : matchedFormProfiles.length === 1
+        ? matchedFormProfiles[0]!.formLogin
+        : undefined;
 
   // Pre-validate --ingest preconditions BEFORE launching Chromium so we never waste a run or leak files.
   let ingestChange: ChangeId | null = null;
@@ -697,6 +730,128 @@ export async function runRetestCommand(
     }
   }
 
+  const hasOtherRetestAuth =
+    access?.cookies !== undefined ||
+    access?.storage !== undefined ||
+    access?.basicAuth !== undefined ||
+    access?.headers !== undefined;
+
+  if (access?.formLogin !== undefined && formLoginConfig === undefined && !hasOtherRetestAuth) {
+    const hint =
+      matchedFormProfiles.length > 1
+        ? `Multiple profiles in .fieldstation.json match target origins; pass --profile <name> to select the formLogin profile.`
+        : `Configure \`profiles.<name>.formLogin\` in .fieldstation.json (and pass \`--profile <name>\`) for ${firstOrigin}.`;
+    const blockedRunId = newRunId;
+    const runsRoot = join(tenantRoot, "runs");
+    const runDir = join(runsRoot, blockedRunId);
+    const capturesDir = join(runDir, "captures");
+    mkdirSync(tenantRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(runsRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(runDir, { mode: 0o700 });
+    mkdirSync(capturesDir, { mode: 0o700 });
+    const startedAt = now();
+    const endedAt = now();
+    const actorSeed = env.USER ?? env.LOGNAME ?? "local-operator";
+    const actorId = `act-${createHash("sha256").update(actorSeed).digest("hex").slice(0, 12)}`;
+    const replayCheckText = `Deterministic 0-token replay of ${priorRun.bundle.run.id}`;
+    const limitMsg = sanitizeNoteText(
+      `Credential slot ${JSON.stringify(args.credentialSlot ?? "")} contains formLogin credentials, but no matching formLogin profile was resolved. ${hint}`,
+    );
+    const body: VerificationEvidenceBundleBody = {
+      schema: EVIDENCE_BUNDLE_SCHEMA,
+      exported_at: endedAt,
+      change: {
+        host: priorRun.bundle.change.host,
+        repo: priorRun.bundle.change.repo,
+        pr: priorRun.bundle.change.pr,
+        head_sha: expectedHeadSha,
+        checked_sha: null,
+        build_state: "unverified",
+        pr_head_served: null,
+      },
+      run: {
+        id: blockedRunId,
+        kind: "retest",
+        follows: priorRun.bundle.run.id,
+        started_at: startedAt,
+        ended_at: endedAt,
+        end: "blocked",
+        change_verified: null,
+      },
+      execution: {
+        executor_kind: "deterministic-retest",
+        model: null,
+        confinement: "none",
+        guarantees: computeGuarantees({
+          confinement: "none",
+          ownAgent: false,
+          harnessCaptures: 0,
+          hiddenCredentialCount: 0,
+        }),
+        initiated_by: { actor_id: actorId, github_login_hash: null, is_pr_author: null },
+      },
+      risk_and_scope: priorRun.bundle.risk_and_scope,
+      checks: [
+        {
+          id: "chk-retest-replay",
+          text_hash: sha256Hex(replayCheckText),
+          source: "ticket",
+          outcome: "blocked",
+          basis: "seen",
+          evidence_hashes: [],
+        },
+      ],
+      limits: [{ id: "lim-form-login-failed", summary_hash: sha256Hex(limitMsg) }],
+      findings: priorRun.bundle.findings.map((f) => ({
+        ...f,
+        evidence_hashes: [] as readonly string[],
+        human_decision: null,
+        retests: [...f.retests, { run_id: blockedRunId, kind: "verify" as const, outcome: "inconclusive", checked_sha: null }],
+      })),
+      human_post: null,
+    };
+    const bundle = sealEvidenceBundle(body, sha256Hex, true);
+    const replay: ReplayManifest = { schema: REPLAY_MANIFEST_SCHEMA, run_id: blockedRunId, redaction_enforced: true, frames: [] };
+    writeFileSync(join(runDir, "replay.json"), `${JSON.stringify(replay, null, 2)}\n`, { mode: 0o600 });
+    writeRunNotesAtomic(
+      runDir,
+      buildRunNotes({
+        runId: blockedRunId,
+        checks: [{ id: "chk-retest-replay", text: replayCheckText, reason: limitMsg }],
+        limits: [{ id: "lim-form-login-failed", summary: limitMsg }],
+        findings: [],
+      }),
+    );
+    const bundlePath = join(runDir, "bundle.json");
+    writeFileSync(bundlePath, `${JSON.stringify(bundle, null, 2)}\n`, { mode: 0o600 });
+    const grade = gradeEvidenceBundle(bundle, bundle.change.head_sha);
+    if (args.tier === "agent") {
+      return {
+        code: 1,
+        stdout: `${JSON.stringify({
+          schema: AGENT_RETEST_SCHEMA,
+          runId: blockedRunId,
+          follows: args.priorRunId,
+          retestOutcome: "inconclusive",
+          demotion: "not-completed",
+          tokensUsed: 0,
+          build: { headSha: bundle.change.head_sha, checkedSha: null, state: "unverified", prHeadServed: null },
+          grade,
+          stepsExecuted: 0,
+          captureCount: 0,
+          withheldCaptureCount: 0,
+          sessionBlocked: true,
+          sessionRejected: true,
+          sessionHint: hint,
+          ingested: false,
+          bundlePath,
+        }, null, 2)}\n`,
+        stderr: `${limitMsg}\n`,
+      };
+    }
+    return { code: 1, stdout: "", stderr: `${limitMsg}\n` };
+  }
+
   // 4. Launch CDP transport
   let transport: CdpTransport;
   try {
@@ -746,9 +901,15 @@ export async function runRetestCommand(
       transport,
       targetUrlOverride: args.targetUrl,
       expectedHeadSha,
-      buildMetaTag: args.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
+      buildMetaTag: args.buildMetaTag ?? selectedProfile?.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
       access,
       credentialSlot: args.credentialSlot,
+      ...(formLoginConfig !== undefined && (access?.formLogin !== undefined || !hasOtherRetestAuth)
+        ? { formLogin: formLoginConfig }
+        : {}),
+      ...(retestRuntime.formLoginTimeoutMs !== undefined
+        ? { formLoginTimeoutMs: retestRuntime.formLoginTimeoutMs }
+        : {}),
       capturesDir,
       actorId,
       ...(args.expectText.length > 0 ? { expectText: args.expectText } : {}),

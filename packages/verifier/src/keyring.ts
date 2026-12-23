@@ -11,6 +11,7 @@ import {
   countHiddenCredentials,
   normalizeOrigin,
   type AccessSettings,
+  type FormLoginCredentials,
   type OriginStorageEntry,
 } from "./harness/access.ts";
 
@@ -351,6 +352,7 @@ export interface KeyringSlotSummary {
   readonly backend: string;
   readonly allowedOrigins: readonly string[] | null;
   readonly hasBasicAuth: boolean;
+  readonly hasFormLogin: boolean;
   readonly headerNames: readonly string[];
   readonly cookieCount: number;
   readonly storageOriginCount: number;
@@ -401,7 +403,7 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
     throw new SecretStoreError("Credential payload must be a JSON object");
   }
   const rec = raw as Record<string, unknown>;
-  const allowedKeys = new Set(["basicAuth", "headers", "cookies", "storage", "allowedOrigins", "session"]);
+  const allowedKeys = new Set(["basicAuth", "headers", "cookies", "storage", "formLogin", "allowedOrigins", "session"]);
   for (const k of Object.keys(rec)) {
     if (!allowedKeys.has(k)) {
       throw new SecretStoreError(`Unknown credential field ${JSON.stringify(k)}`);
@@ -571,6 +573,58 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
     storage = validatedStorage;
   }
 
+  let formLogin: FormLoginCredentials | undefined;
+  if (rec.formLogin !== undefined) {
+    if (typeof rec.formLogin !== "object" || rec.formLogin === null || Array.isArray(rec.formLogin)) {
+      throw new SecretStoreError("formLogin must be an object with username and password");
+    }
+    const fl = rec.formLogin as Record<string, unknown>;
+    const allowedFormKeys = new Set(["username", "password", "totpSecret", "extraFields"]);
+    for (const k of Object.keys(fl)) {
+      if (!allowedFormKeys.has(k)) {
+        throw new SecretStoreError(`Unknown formLogin field ${JSON.stringify(k)}`);
+      }
+    }
+    if (typeof fl.username !== "string" || fl.username === "" || typeof fl.password !== "string" || fl.password === "") {
+      throw new SecretStoreError("formLogin requires non-empty username and password strings");
+    }
+    if (/[\x00-\x1f\x7f]/.test(fl.username) || /[\x00-\x1f\x7f]/.test(fl.password)) {
+      throw new SecretStoreError("formLogin username and password must not contain control characters");
+    }
+    let totpSecret: string | undefined;
+    if (fl.totpSecret !== undefined) {
+      if (typeof fl.totpSecret !== "string") {
+        throw new SecretStoreError("formLogin.totpSecret must be a Base32 string");
+      }
+      const cleaned = fl.totpSecret.replace(/[\s-]+/g, "").toUpperCase();
+      const unpadded = cleaned.replace(/=+$/, "");
+      if (unpadded.length < 16 || !/^[A-Z2-7]+=*$/.test(cleaned)) {
+        throw new SecretStoreError("formLogin.totpSecret must be a valid Base32 secret (at least 16 unpadded characters)");
+      }
+      totpSecret = cleaned;
+    }
+    let extraFields: Record<string, string> | undefined;
+    if (fl.extraFields !== undefined) {
+      if (typeof fl.extraFields !== "object" || fl.extraFields === null || Array.isArray(fl.extraFields)) {
+        throw new SecretStoreError("formLogin.extraFields must be a string-to-string object");
+      }
+      extraFields = {};
+      for (const [k, v] of Object.entries(fl.extraFields as Record<string, unknown>)) {
+        if (!SLOT_NAME_PATTERN.test(k) || typeof v !== "string" || v === "" || /[\x00-\x1f\x7f]/.test(v)) {
+          throw new SecretStoreError(`formLogin.extraFields[${JSON.stringify(k)}] must be a non-empty string without control characters`);
+        }
+        extraFields[k] = v;
+      }
+      if (Object.keys(extraFields).length === 0) extraFields = undefined;
+    }
+    formLogin = {
+      username: fl.username,
+      password: fl.password,
+      ...(totpSecret !== undefined ? { totpSecret } : {}),
+      ...(extraFields !== undefined ? { extraFields } : {}),
+    };
+  }
+
   let session: KeyringSessionMetadata | undefined;
   if (rec.session !== undefined) {
     if (typeof rec.session !== "object" || rec.session === null || Array.isArray(rec.session)) {
@@ -597,9 +651,10 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
     basicAuth === undefined &&
     (headers === undefined || Object.keys(headers).length === 0) &&
     (cookies === undefined || cookies.length === 0) &&
-    (storage === undefined || storage.length === 0)
+    (storage === undefined || storage.length === 0) &&
+    formLogin === undefined
   ) {
-    throw new SecretStoreError("Credential payload must include at least one of basicAuth, headers, cookies, or storage");
+    throw new SecretStoreError("Credential payload must include at least one of basicAuth, headers, cookies, storage, or formLogin");
   }
 
   const result: KeyringAccessSettings = {
@@ -607,6 +662,7 @@ export function validateKeyringAccessSettings(raw: unknown): KeyringAccessSettin
     ...(headers !== undefined ? { headers } : {}),
     ...(cookies !== undefined ? { cookies } : {}),
     ...(storage !== undefined && storage.length > 0 ? { storage } : {}),
+    ...(formLogin !== undefined ? { formLogin } : {}),
     ...(allowedOrigins !== undefined && allowedOrigins.length > 0 ? { allowedOrigins } : {}),
     ...(session !== undefined ? { session } : {}),
   };
@@ -650,7 +706,8 @@ function evaluateSlotExpiry(
   const hasNonCookieAuth =
     access.basicAuth !== undefined ||
     Object.keys(access.headers ?? {}).length > 0 ||
-    (access.storage?.length ?? 0) > 0;
+    (access.storage?.length ?? 0) > 0 ||
+    access.formLogin !== undefined;
 
   if (sessionExpiryMs !== null && sessionExpiryMs <= nowMs) {
     const expiredIso = toUtcIsoSeconds(sessionExpiryMs);
@@ -723,6 +780,7 @@ export async function inspectAccessInKeyring(
     backend: store.backend,
     allowedOrigins: loaded.allowedOrigins,
     hasBasicAuth: loaded.access.basicAuth !== undefined,
+    hasFormLogin: loaded.access.formLogin !== undefined,
     headerNames: Object.keys(loaded.access.headers ?? {}).sort(),
     cookieCount: loaded.access.cookies?.length ?? 0,
     storageOriginCount: loaded.access.storage?.length ?? 0,
