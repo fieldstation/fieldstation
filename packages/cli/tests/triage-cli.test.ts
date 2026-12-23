@@ -453,12 +453,17 @@ describe("fst triage CLI: ephemeral localhost review page and bundle re-sealing"
       return { status: 404, text: async () => "{}" };
     };
 
+    let tokenResolutionCalls = 0;
+    const fakeHelperPath = join(pubTenant, "runs", "verify-pub-ok", "bundle.json"); // existing file for non-destructive preview check
     const okRes = await runCli(
       ["triage", "verify-pub-ok", "--tenant", pubTenant, "--tenant-id", "acme", "--no-open", "--json"],
       {
         cwd: dir,
-        env: { USER: "reviewer", GITHUB_TOKEN: "tok" },
-        resolveToken: () => "tok",
+        env: { USER: "reviewer", FIELDSTATION_GITHUB_TOKEN_HELPER: fakeHelperPath },
+        resolveToken: () => {
+          tokenResolutionCalls++;
+          return "tok";
+        },
         collectDeps: {
           now: () => "2026-12-18T10:20:00Z",
           random: () => (++seq).toString(16).padStart(12, "0"),
@@ -473,8 +478,12 @@ describe("fst triage CLI: ephemeral localhost review page and bundle re-sealing"
           now: () => "2026-12-18T10:19:00Z",
           onServerReady: async (handle) => {
             const html = await (await fetch(handle.url)).text();
+            assert.equal(tokenResolutionCalls, 0, "GET / must never invoke FIELDSTATION_GITHUB_TOKEN_HELPER");
             assert.match(html, /id="publish-open-btn" class="primary" type="button">Post to GitHub/);
-            assert.match(html, /1 screenshot \(1 withheld &amp; notes\.json excluded\)/);
+            assert.match(html, /<dt>1\. Produced by<\/dt>/);
+            assert.match(html, /id="pub-dlg-source"/);
+            assert.match(html, /id="pub-dlg-surfaces"/);
+            assert.match(html, /1 verified screenshot · 1 withheld excluded · notes\.json excluded · zero secrets \/ zero PII/);
             assert.match(html, /Will record this run in the local PR ledger first, then publish/);
 
             // Save a decision first (re-seals bundle.json)
@@ -486,17 +495,19 @@ describe("fst triage CLI: ephemeral localhost review page and bundle re-sealing"
               }),
             });
             assert.equal(saveRes.status, 200);
+            assert.equal(tokenResolutionCalls, 0, "POST /api/decision must never invoke FIELDSTATION_GITHUB_TOKEN_HELPER");
             const saved = (await saveRes.json()) as { bundleSha256: string; publishPreview: { statusState: string; eligible: boolean } };
             assert.equal(saved.publishPreview.eligible, true);
             assert.equal(saved.publishPreview.statusState, "failure");
 
-            // Confirm publish in modal
+            // Confirm publish in modal — resolves token ONCE across ingest + publish
             const pubRes = await fetch(`${handle.origin}/api/publish`, {
               method: "POST",
               headers: { "content-type": "application/json", "x-fieldstation-token": handle.token },
               body: JSON.stringify({ confirmed: true, runBy: "person", bundleSha256: saved.bundleSha256 }),
             });
             assert.equal(pubRes.status, 200);
+            assert.equal(tokenResolutionCalls, 1, "POST /api/publish must invoke token helper at most once");
             const pubJson = (await pubRes.json()) as {
               ok: boolean;
               published: {

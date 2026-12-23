@@ -8,13 +8,18 @@ import { buildLedger, type CollectedInput } from "@fieldstationsh/core";
 
 import {
   assertPublishGate,
+  buildPublishApprovalSummary,
   commentMarker,
   computeCommitStatus,
   fitStatusDescription,
+  formatPublishApprovalSummary,
+  GITHUB_TOKEN_HELPER_ENV_VAR,
+  GITHUB_TOKEN_HELPER_SCHEMA,
   noGovernedInputs,
   PR_STATUS_CONTEXT,
   PR_STATUS_MAX_LENGTH,
   publishPrBrief,
+  resolveGitHubToken,
   sha256Hex,
   upsertPrComment,
   type PublishFetch,
@@ -535,6 +540,175 @@ describe("PR comment upsert and full publishPrBrief orchestration", () => {
         fetchFn: partialFetch,
       }),
       /issuecomment-321/,
+    );
+  });
+
+  test("buildPublishApprovalSummary and formatPublishApprovalSummary render all 3 parts cleanly", () => {
+    const withRun = buildPublishApprovalSummary({
+      change: CHANGE,
+      commitSha: HEAD_SHA,
+      status: { state: "success", description: "Verified on 3333333" },
+      source: {
+        runId: "verify-123",
+        executorKind: "claude-code",
+        model: "claude-sonnet-4-6",
+        confinement: "container",
+      },
+      attachedCaptureCount: 2,
+      extraAttachmentCount: 1,
+      withheldCaptureCount: 1,
+    });
+    assert.equal(withRun.source.kind, "local-run");
+    assert.equal(withRun.action.commitSha, HEAD_SHA);
+    assert.equal(withRun.dataLeaving.totalAttachmentCount, 3);
+    assert.equal(withRun.dataLeaving.withheldCaptureCount, 1);
+
+    const rendered = formatPublishApprovalSummary(withRun);
+    assert.match(rendered, /1\. Source:\s+claude-code \(model: claude-sonnet-4-6, confinement: container\) · run verify-123/);
+    assert.match(rendered, new RegExp(`2\\. Action:\\s+acme/shop#12 @ ${HEAD_SHA}`));
+    assert.match(rendered, /commit status \(Fieldstation = success: Verified on 3333333\)/);
+    assert.match(rendered, /PR comment \(upserted\)/);
+    assert.match(rendered, /Markdown PR Artifact \(verification-brief\)/);
+    assert.match(rendered, /3\. Data leaving:\s+2 verified captures \+ 1 --attach file · 1 withheld capture excluded · notes\.json excluded · zero secrets \/ zero PII/);
+
+    const ledgerOnly = buildPublishApprovalSummary({
+      change: CHANGE,
+      commitSha: HEAD_SHA,
+      status: { state: "pending", description: "Needs attention" },
+      attachedCaptureCount: 2,
+      extraAttachmentCount: 1,
+      skipArtifact: true,
+    });
+    assert.equal(ledgerOnly.source.kind, "ledger-only");
+    assert.equal(ledgerOnly.dataLeaving.attachedCaptureCount, 0);
+    assert.equal(ledgerOnly.dataLeaving.extraAttachmentCount, 0);
+    assert.equal(ledgerOnly.dataLeaving.totalAttachmentCount, 0);
+    const renderedLedgerOnly = formatPublishApprovalSummary(ledgerOnly);
+    assert.match(renderedLedgerOnly, /local PR ledger \(no local verification run attached\)/);
+    assert.match(renderedLedgerOnly, /0 attachments \(PR Artifact disabled\)/);
+  });
+
+  test("resolveGitHubToken supports FIELDSTATION_GITHUB_TOKEN_HELPER and fails closed without falling back", () => {
+    let seenPath = "";
+    let seenStdin = "";
+    const jsonTok = resolveGitHubToken(
+      {
+        [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token",
+        GITHUB_TOKEN: "ambient-should-not-be-used",
+      },
+      () => "gh-should-not-be-used",
+      (helperPath, stdin) => {
+        seenPath = helperPath;
+        seenStdin = stdin;
+        return `${JSON.stringify({ schema: GITHUB_TOKEN_HELPER_SCHEMA, token: "ghp_fromHelper1234567890" })}\n`;
+      },
+    );
+    assert.equal(jsonTok, "ghp_fromHelper1234567890");
+    assert.equal(seenPath, "/usr/local/bin/fst-gh-token");
+    assert.deepEqual(JSON.parse(seenStdin), {
+      schema: GITHUB_TOKEN_HELPER_SCHEMA,
+      action: "get-github-token",
+    });
+
+    const plainTok = resolveGitHubToken(
+      { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token" },
+      () => "unused",
+      () => "ghp_plainToken1234567890\n",
+    );
+    assert.equal(plainTok, "ghp_plainToken1234567890");
+
+    // Relative path fails closed (never falls back to GITHUB_TOKEN)
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "./relative-helper", GITHUB_TOKEN: "ambient-tok" },
+          () => "gh-tok",
+        ),
+      /must be an absolute path/,
+    );
+
+    // Helper failure fails closed without leaking stderr or falling back to ambient token
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token", GITHUB_TOKEN: "ambient-tok" },
+          () => "gh-tok",
+          () => {
+            throw new Error("Touch ID cancelled");
+          },
+        ),
+      /GitHub token helper fst-gh-token failed/,
+    );
+
+    // Empty stdout fails closed
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token", GITHUB_TOKEN: "ambient-tok" },
+          () => "gh-tok",
+          () => "   \n",
+        ),
+      /returned an empty token/,
+    );
+
+    // Malformed schema payload, non-matching JSON object, multi-line output, whitespace/CRLF, and ETIMEDOUT all fail closed
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token" },
+          () => "gh-tok",
+          () => JSON.stringify({ schema: GITHUB_TOKEN_HELPER_SCHEMA, token: "" }),
+        ),
+      /malformed fieldstation-token-helper\/1/,
+    );
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token" },
+          () => "gh-tok",
+          () => JSON.stringify({ error: "denied" }),
+        ),
+      /malformed fieldstation-token-helper\/1/,
+    );
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token" },
+          () => "gh-tok",
+          () => "{not-json",
+        ),
+      /malformed JSON/,
+    );
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token" },
+          () => "gh-tok",
+          () => "warning: touch id\nghp_validlookingtoken1234567890",
+        ),
+      /whitespace or control characters/,
+    );
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token" },
+          () => "gh-tok",
+          () => JSON.stringify({ schema: GITHUB_TOKEN_HELPER_SCHEMA, token: "ghp_abc\r\nX-Injected: 1" }),
+        ),
+      /whitespace or control characters/,
+    );
+    assert.throws(
+      () =>
+        resolveGitHubToken(
+          { [GITHUB_TOKEN_HELPER_ENV_VAR]: "/usr/local/bin/fst-gh-token" },
+          () => "gh-tok",
+          () => {
+            const err = new Error("timed out") as NodeJS.ErrnoException;
+            err.code = "ETIMEDOUT";
+            throw err;
+          },
+        ),
+      /failed \(ETIMEDOUT\)/,
     );
   });
 });

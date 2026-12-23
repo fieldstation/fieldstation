@@ -95,9 +95,12 @@ export {
   type Unrecorded,
 } from './collection-log.ts';
 export {
+  GITHUB_TOKEN_HELPER_ENV_VAR,
+  GITHUB_TOKEN_HELPER_SCHEMA,
   parsePrRef,
   resolveGitHubToken,
   type GhTokenReader,
+  type TokenHelperRunner,
 } from './github-auth.ts';
 export {
   accountItem,
@@ -168,9 +171,12 @@ export {
 export { diffFiles, patchId } from './patch-id.ts';
 export {
   assertPublishGate,
+  buildPublishApprovalSummary,
   commentMarker,
   computeCommitStatus,
+  DEFAULT_PR_ARTIFACT_NAME,
   fitStatusDescription,
+  formatPublishApprovalSummary,
   PR_COMMENT_MARKER_PREFIX,
   PR_STATUS_CONTEXT,
   PR_STATUS_MAX_LENGTH,
@@ -180,6 +186,9 @@ export {
   type CommentAuthorMatch,
   type ComputedCommitStatus,
   type PrStatusState,
+  type PublishApprovalSourceInput,
+  type PublishApprovalSummary,
+  type PublishApprovalSummaryInput,
   type PublishBriefInput,
   type PublishBriefResult,
   type PublishFetch,

@@ -392,6 +392,7 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
         cwd: dir,
         env: { GITHUB_TOKEN: "tok" },
         resolveToken: () => "tok",
+        publishConfirm: () => true,
         collectDeps: { now: () => "2026-12-18T10:05:00Z", random: () => (++rand).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
         execGh: (args) => {

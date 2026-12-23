@@ -125,6 +125,15 @@ Commands:
 - `fst creds check <slot> [--origin <url>...]` — verifies slot presence, origin binding, and session expiry without printing any secret value.
 - `fst creds delete <slot>` — removes the slot from the OS keyring.
 
+### Pluggable User-Presence Secret & Token Helpers
+
+To require biometric / hardware user presence (for example Touch ID, 1Password CLI `op`, or a custom vault wrapper) before releasing staging credentials or a GitHub publish token:
+
+- **`FIELDSTATION_SECRET_HELPER=/abs/path/to/helper`** — overrides the OS keyring backend with an external executable (`shell: false`, zero arguments, 60 s timeout). Fieldstation sends a single JSON line on `stdin`:
+  `{"schema":"fieldstation-secret-helper/1","action":"get"|"set"|"delete","scope":"<scope>","key":"<key>","value":"..."}`
+  On `get`, exit `44` or empty `stdout` means not found; exit `0` returns either `{"schema":"fieldstation-secret-helper/1","found":true,"value":"..."}` or plain text on `stdout`. Relative paths or helper errors fail closed without falling back to the OS keyring.
+- **`FIELDSTATION_GITHUB_TOKEN_HELPER=/abs/path/to/helper`** — gates local GitHub token resolution (`fst collect`, `fst publish --run-by person`, `fst triage`) behind an external executable (`shell: false`, zero arguments, 60 s timeout) that receives `{"schema":"fieldstation-token-helper/1","action":"get-github-token"}` on `stdin` and prints either a raw token or `{"schema":"fieldstation-token-helper/1","token":"..."}` on `stdout`. Relative paths or failures fail closed without falling back to `GITHUB_TOKEN` or `gh auth token`. (`--ci` always reads `GITHUB_TOKEN` directly.)
+
 ---
 
 ## PR Claims Table (`claims-table-1`)

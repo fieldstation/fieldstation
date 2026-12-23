@@ -13,8 +13,10 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { gradeEvidenceBundle } from "@fieldstationsh/core";
 import {
   assertBundleMatchesChange,
+  buildPublishApprovalSummary,
   bundleMatchesPublishHead,
   computeCommitStatus,
+  GITHUB_TOKEN_HELPER_ENV_VAR,
   ledgerFile,
   openTenant,
   parsePrRef,
@@ -166,15 +168,30 @@ function readIngestedBundleSha(
   }
 }
 
-function hasGitHubAuth(
+function checkGitHubAuthForPreview(
   env: Readonly<Record<string, string | undefined>>,
   runtime: CliRuntime,
-): boolean {
+): string | null {
+  // Never invoke a user-presence token helper (`FIELDSTATION_GITHUB_TOKEN_HELPER`)
+  // just to render preview eligibility — validate its path non-destructively instead.
+  const rawHelper = env[GITHUB_TOKEN_HELPER_ENV_VAR];
+  if (rawHelper !== undefined && rawHelper.trim().length > 0) {
+    const helperPath = rawHelper.trim();
+    if (/[\x00-\x1f\x7f]/.test(helperPath) || !isAbsolute(helperPath)) {
+      return `${GITHUB_TOKEN_HELPER_ENV_VAR} is invalid (must be an absolute executable path).`;
+    }
+    if (!existsSync(helperPath)) {
+      return `${GITHUB_TOKEN_HELPER_ENV_VAR} target not found; fix the path or use the copyable CLI command below.`;
+    }
+    return null;
+  }
   try {
     const token = (runtime.resolveToken ?? resolveGitHubToken)(env);
-    return typeof token === "string" && token.trim().length > 0;
+    return typeof token === "string" && token.trim().length > 0
+      ? null
+      : "GitHub authentication not found. Set GITHUB_TOKEN or run `gh auth login`, or use the copyable CLI command below.";
   } catch {
-    return false;
+    return "GitHub authentication not found. Set GITHUB_TOKEN or run `gh auth login`, or use the copyable CLI command below.";
   }
 }
 
@@ -234,9 +251,8 @@ function createTriagePublishHandler(
       }
     }
 
-    if (blockedReason === null && !hasGitHubAuth(env, runtime)) {
-      blockedReason =
-        "GitHub authentication not found. Set GITHUB_TOKEN or run `gh auth login`, or use the copyable CLI command below.";
+    if (blockedReason === null) {
+      blockedReason = checkGitHubAuthForPreview(env, runtime);
     }
 
     const shortSha = (computedLedger?.sha ?? targetSha)?.slice(0, 7) ?? "head";
@@ -270,17 +286,44 @@ function createTriagePublishHandler(
       statusSummary = "Incomplete run (full PR status computed on collect)";
     }
 
+    const effectiveSha = computedLedger?.sha ?? targetSha;
+    let approvalSummary: ReturnType<typeof buildPublishApprovalSummary> | null = null;
+    try {
+      const summaryChange = parsePrRef(pr, bundle.change.host);
+      approvalSummary = buildPublishApprovalSummary({
+        change: summaryChange,
+        commitSha: effectiveSha ?? "unknown",
+        status: { state: statusState, description: statusSummary },
+        source: {
+          runId: bundle.run.id,
+          executorKind: bundle.execution.executor_kind,
+          model: bundle.execution.model,
+          confinement: bundle.execution.confinement,
+        },
+        attachedCaptureCount: attachmentCount,
+        withheldCaptureCount: withheldCount,
+      });
+    } catch {
+      approvalSummary = null;
+    }
+
     return {
       eligible: blockedReason === null,
       blockedReason,
       pr,
-      targetSha: computedLedger?.sha ?? targetSha,
+      targetSha: effectiveSha,
       statusState,
       statusSummary,
       attachmentCount,
       withheldCount,
       willIngest,
       ingested,
+      ...(approvalSummary !== null
+        ? {
+            sourceSummary: approvalSummary.source.summary,
+            surfaces: approvalSummary.action.surfaces,
+          }
+        : {}),
     };
   };
 
@@ -316,6 +359,14 @@ function createTriagePublishHandler(
       );
     }
 
+    // Resolve the GitHub token ONCE after the human clicked Confirm so a user-presence
+    // token helper (Touch ID / 1Password) prompts only once across ingest + publish.
+    const resolvedToken = (runtime.resolveToken ?? resolveGitHubToken)(env);
+    const publishRuntime: CliRuntime = {
+      ...runtime,
+      resolveToken: () => resolvedToken,
+    };
+
     let didIngest = false;
     if (ingestedSha === null) {
       const collectRes = await runCollectCommand(
@@ -328,7 +379,7 @@ function createTriagePublishHandler(
           bundles: [freshRun.bundlePath],
           tier: "agent",
         },
-        runtime,
+        publishRuntime,
       );
       if (collectRes.code !== 0) {
         throw new Error(collectRes.stderr.trim() || "Failed to ingest run into local PR ledger before publishing.");
@@ -351,7 +402,9 @@ function createTriagePublishHandler(
         skipStatus: false,
         json: true,
       },
-      runtime,
+      // Human already confirmed the 3-part approval summary in the localhost triage modal
+      // (authenticated with per-session 256-bit CSRF token + exact bundleSha256).
+      { ...publishRuntime, publishConfirm: async () => true },
     );
     if (publishRes.code !== 0) {
       throw new Error(publishRes.stderr.trim() || "Failed to publish to GitHub.");
@@ -418,7 +471,7 @@ export async function runTriageCommand(
   const actorId = `act-${createHash("sha256").update(actorSeed).digest("hex").slice(0, 12)}`;
   const ingestedBundleSha256 = readIngestedBundleSha(tenantRoot, localRun.bundle);
   const bundleDisplayPath = displayBundlePath(cwd, localRun.bundlePath);
-  const withheldCount = (replay?.frames ?? []).filter((f) => f.withheld_reason !== null).length;
+  const withheldCount = localRun.withheldCount;
   const publishHandler =
     localRun.bundle.change.host === "local"
       ? undefined

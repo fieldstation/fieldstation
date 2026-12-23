@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { after, describe, test } from "node:test";
 
 import { EVIDENCE_BUNDLE_SCHEMA, sealEvidenceBundle } from "@fieldstationsh/core";
@@ -124,6 +125,21 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     });
     assert.equal(noCiToken.code, 2);
     assert.match(noCiToken.stderr, /GITHUB_TOKEN/);
+
+    // Local --run-by person --confirm MUST fail closed on non-TTY stdin before resolving token or calling GitHub
+    let tokenResolved = false;
+    const nonTtyInput = new PassThrough();
+    const nonTty = await runCli(["publish", "acme/shop#9", "--run-by", "person", "--confirm"], {
+      env: { GITHUB_TOKEN: "tok" },
+      stdin: nonTtyInput,
+      resolveToken: () => {
+        tokenResolved = true;
+        return "tok";
+      },
+    });
+    assert.equal(nonTty.code, 2);
+    assert.equal(tokenResolved, false, "non-TTY refusal must fail before resolving GitHub token");
+    assert.match(nonTty.stderr, /interactive TTY confirmation prompt/);
   });
 
   test("publishes SHA-bound commit status, sanitized upserted comment, and Markdown PR Artifact (with graceful fallback)", async () => {
@@ -162,14 +178,23 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       return { status: 404, text: async () => "{}" };
     };
 
-    // 1. Human-confirmed local publish with missing gh-pr-artifact -> degrades gracefully and succeeds!
+    // 1. Human-confirmed local publish via interactive TTY prompt renders 3-part summary & degrades gracefully when gh-pr-artifact is missing
     let capturedLocalGhArgs: readonly string[] = [];
+    const ttyIn = Object.assign(new PassThrough(), { isTTY: true as const });
+    const promptOut = new PassThrough();
+    let promptText = "";
+    promptOut.setEncoding("utf8").on("data", (chunk: string) => {
+      promptText += chunk;
+    });
+    ttyIn.end("y\n");
     const localPub = await runCli(
       ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--attach", "./shot.png#Login screen", "--json"],
       {
         cwd: dir,
         env: { GITHUB_TOKEN: "tok" },
         resolveToken: () => "tok",
+        stdin: ttyIn,
+        promptOutput: promptOut,
         collectDeps: { now: () => "2026-12-17T10:05:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
         execGh: (args) => {
@@ -179,6 +204,10 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       },
     );
     assert.equal(localPub.code, 0, localPub.stderr);
+    assert.match(promptText, /1\. Source:\s+local PR ledger/);
+    assert.match(promptText, new RegExp(`2\\. Action:\\s+acme/shop#9 @ ${HEAD_SHA}`));
+    assert.match(promptText, /3\. Data leaving:\s+1 --attach file · 0 withheld captures excluded · notes\.json excluded · zero secrets \/ zero PII/);
+    assert.match(promptText, /Confirm publish to GitHub\? \[y\/N\]:/);
     assert.ok(capturedLocalGhArgs.includes("--attach"));
     assert.ok(capturedLocalGhArgs.includes("./shot.png#Login screen"));
     assert.match(localPub.stderr, /Notice:.*gh-pr-artifact/);
@@ -193,7 +222,66 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     assert.equal(/(?<![A-Za-z0-9_`])@[A-Za-z0-9]/.test(postedComments[0]!), false, "published comment must have zero bare @mentions");
     assert.match(postedComments[0]!, /<!-- fieldstation:brief:user-101 -->/);
 
-    // 2. CI publish with PR Artifact enabled succeeds and deep-links commit status to artifact URL
+    // 1b. Declining, EOF, or an already-ended TTY stream aborts cleanly with zero token resolutions and zero GitHub calls
+    let networkCallsAfterDecline = 0;
+    let tokenCallsAfterDecline = 0;
+    const trackingFetch: Fetch = async (url, init) => {
+      networkCallsAfterDecline++;
+      return fetchFn(url, init);
+    };
+    const trackingPublishFetch: PublishFetch = async (url, init) => {
+      networkCallsAfterDecline++;
+      return publishFetch(url, init);
+    };
+    for (const inputPayload of ["n\n", "\n", ""]) {
+      const declineIn = Object.assign(new PassThrough(), { isTTY: true as const });
+      const declineOut = new PassThrough();
+      declineIn.end(inputPayload);
+      const declined = await runCli(
+        ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm"],
+        {
+          cwd: dir,
+          env: { GITHUB_TOKEN: "tok" },
+          resolveToken: () => {
+            tokenCallsAfterDecline++;
+            return "tok";
+          },
+          stdin: declineIn,
+          promptOutput: declineOut,
+          collectDeps: { now: () => "2026-12-17T10:05:30Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: trackingFetch },
+          publishFetch: trackingPublishFetch,
+        },
+      );
+      assert.equal(declined.code, 1);
+      assert.match(declined.stderr, /Publish cancelled; nothing was sent to GitHub/);
+    }
+    const alreadyEndedIn = Object.assign(new PassThrough(), { isTTY: true as const });
+    alreadyEndedIn.resume();
+    await new Promise<void>((resolveEnd) => {
+      alreadyEndedIn.once("end", resolveEnd);
+      alreadyEndedIn.end();
+    });
+    const endedRes = await runCli(
+      ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm"],
+      {
+        cwd: dir,
+        env: { GITHUB_TOKEN: "tok" },
+        resolveToken: () => {
+          tokenCallsAfterDecline++;
+          return "tok";
+        },
+        stdin: alreadyEndedIn,
+        promptOutput: new PassThrough(),
+        collectDeps: { now: () => "2026-12-17T10:05:35Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: trackingFetch },
+        publishFetch: trackingPublishFetch,
+      },
+    );
+    assert.equal(endedRes.code, 1);
+    assert.match(endedRes.stderr, /Publish cancelled; nothing was sent to GitHub/);
+    assert.equal(tokenCallsAfterDecline, 0, "declining TTY confirmation must never invoke user-presence token helper");
+    assert.equal(networkCallsAfterDecline, 0, "declining TTY confirmation must never issue GitHub API calls");
+
+    // 2. CI publish with PR Artifact enabled succeeds (headless non-TTY stdin) and deep-links commit status to artifact URL
     const ciPub = await runCli(["publish", "acme/shop#9", "--tenant", tenantDir, "--ci"], {
       cwd: dir,
       env: {
@@ -225,6 +313,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
         cwd: dir,
         env: { GITHUB_TOKEN: "tok" },
         resolveToken: () => "tok",
+        publishConfirm: () => true,
         collectDeps: { now: () => "2026-12-17T10:07:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
       },
@@ -250,6 +339,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       cwd: dir,
       env: { GITHUB_TOKEN: "tok" },
       resolveToken: () => "tok",
+      publishConfirm: () => true,
       collectDeps: { now: () => "2026-12-17T10:08:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: staleHeadFetch },
       publishFetch,
     });
@@ -274,6 +364,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       cwd: dir,
       env: { GITHUB_TOKEN: "tok" },
       resolveToken: () => "tok",
+      publishConfirm: () => true,
       collectDeps: { now: () => "2026-12-17T10:08:30Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: mergedLiveFetch },
       publishFetch,
     });
@@ -291,6 +382,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       cwd: dir,
       env: { GITHUB_TOKEN: "tok" },
       resolveToken: () => "tok",
+      publishConfirm: () => true,
       collectDeps: { now: () => "2026-12-17T10:09:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn: badUserFetch },
       publishFetch,
     });
@@ -304,6 +396,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       cwd: dir,
       env: { GITHUB_TOKEN: "tok" },
       resolveToken: () => "tok",
+      publishConfirm: () => true,
       collectDeps: { now: () => "2026-12-17T10:10:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
       publishFetch,
     });
@@ -317,6 +410,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       cwd: dir,
       env: { GITHUB_TOKEN: "tok" },
       resolveToken: () => "tok",
+      publishConfirm: () => true,
       collectDeps: { now: () => "2026-12-17T10:11:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
       publishFetch,
     });
@@ -396,6 +490,17 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     const freshBundlePath = join(freshDir, "bundle.json");
     writeFileSync(freshBundlePath, JSON.stringify(makeBundle("verify-fresh", HEAD_SHA)));
     writeFileSync(join(freshDir, "captures", "01-pass.png"), pngBytes);
+    writeFileSync(
+      join(freshDir, "replay.json"),
+      JSON.stringify({
+        schema: "fieldstation-replay/1",
+        run_id: "verify-fresh",
+        frames: [
+          { seq: 1, capture_sha256: pngHash, withheld_reason: null },
+          { seq: 2, capture_sha256: sha256Hex("secret-png"), withheld_reason: "credential_visible" },
+        ],
+      }),
+    );
 
     const staleDir = join(tenantDir, "runs", "verify-stale");
     mkdirSync(staleDir, { recursive: true });
@@ -425,12 +530,21 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
     };
 
     let ghArgs: readonly string[] = [];
+    const runTtyIn = Object.assign(new PassThrough(), { isTTY: true as const });
+    const runPromptOut = new PassThrough();
+    let runPromptText = "";
+    runPromptOut.setEncoding("utf8").on("data", (chunk: string) => {
+      runPromptText += chunk;
+    });
+    runTtyIn.end("yes\n");
     const pubFresh = await runCli(
       ["publish", "acme/shop#9", "--tenant", tenantDir, "--run-by", "person", "--confirm", "--run", "verify-fresh"],
       {
         cwd: dir,
         env: { GITHUB_TOKEN: "tok" },
         resolveToken: () => "tok",
+        stdin: runTtyIn,
+        promptOutput: runPromptOut,
         collectDeps: { now: () => "2026-12-17T10:05:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
         execGh: (args) => {
@@ -440,6 +554,9 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
       },
     );
     assert.equal(pubFresh.code, 0, pubFresh.stderr);
+    assert.match(runPromptText, /1\. Source:\s+claude-code \(model: claude-sonnet-4-6, confinement: agent-settings\) · run verify-fresh/);
+    assert.match(runPromptText, new RegExp(`2\\. Action:\\s+acme/shop#9 @ ${HEAD_SHA}`));
+    assert.match(runPromptText, /3\. Data leaving:\s+1 verified capture · 1 withheld capture excluded · notes\.json excluded · zero secrets \/ zero PII/);
     assert.ok(ghArgs.some((a) => a.includes("01-pass.png")));
     assert.match(postedComments[0]!, /Local behavioral verification \(`claimed`\)/);
     assert.match(postedComments[0]!, /verify-fresh/);
@@ -450,6 +567,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
         cwd: dir,
         env: { GITHUB_TOKEN: "tok" },
         resolveToken: () => "tok",
+        publishConfirm: () => true,
         collectDeps: { now: () => "2026-12-17T10:06:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
       },
@@ -499,6 +617,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
         cwd: dir,
         env: { GITHUB_TOKEN: "tok" },
         resolveToken: () => "tok",
+        publishConfirm: () => true,
         collectDeps: { now: () => "2026-12-17T10:08:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
       },
@@ -523,6 +642,7 @@ describe("fst publish CLI: human-gating, commit status, PR comment, and graceful
         cwd: dir,
         env: { GITHUB_TOKEN: "tok" },
         resolveToken: () => "tok",
+        publishConfirm: () => true,
         collectDeps: { now: () => "2026-12-17T10:09:00Z", random: () => (++n).toString(16).padStart(12, "0"), fetchFn },
         publishFetch,
       },

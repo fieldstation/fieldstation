@@ -7,6 +7,7 @@
 // - Tests / ephemeral runs: `MemorySecretStore` or injectable `CommandRunner`.
 
 import { spawn } from "node:child_process";
+import { basename, isAbsolute } from "node:path";
 import {
   countHiddenCredentials,
   normalizeOrigin,
@@ -14,10 +15,14 @@ import {
   type FormLoginCredentials,
   type OriginStorageEntry,
 } from "./harness/access.ts";
+import { REDACTED, Redactor } from "./harness/secrets.ts";
 
 const SLOT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const KEYCHAIN_NOT_FOUND = 44;
 const KEYRING_TIMEOUT_MS = 15_000;
+const HELPER_TIMEOUT_MS = 60_000;
+export const SECRET_HELPER_ENV_VAR = "FIELDSTATION_SECRET_HELPER" as const;
+export const SECRET_HELPER_SCHEMA = "fieldstation-secret-helper/1" as const;
 /** Hard payload cap keeping JSON well inside OS Keychain / libsecret limits. */
 export const MAX_KEYRING_PAYLOAD_BYTES = 128 * 1024;
 
@@ -68,17 +73,19 @@ export interface CommandResult {
 export type CommandRunner = (
   command: string,
   args: readonly string[],
-  options?: { readonly stdin?: string },
+  options?: { readonly stdin?: string; readonly timeoutMs?: number },
 ) => Promise<CommandResult>;
 
 function defaultRunner(
   command: string,
   args: readonly string[],
-  options: { readonly stdin?: string } = {},
+  options: { readonly stdin?: string; readonly timeoutMs?: number } = {},
 ): Promise<CommandResult> {
+  const timeoutMs = options.timeoutMs ?? KEYRING_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
+      shell: false,
       env: process.env,
     });
     let stdout = "";
@@ -92,8 +99,8 @@ function defaultRunner(
       } catch {
         // ignore
       }
-      reject(new SecretStoreError(`Keyring command ${command} timed out after ${KEYRING_TIMEOUT_MS}ms`));
-    }, KEYRING_TIMEOUT_MS);
+      reject(new SecretStoreError(`Keyring command ${basename(command)} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
     child.stdout.setEncoding("utf8").on("data", (d: string) => (stdout += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (stderr += d));
     child.on("error", (err) => {
@@ -256,6 +263,188 @@ export class LibsecretStore implements SecretStore {
   }
 }
 
+function collectStringValues(raw: unknown, out: string[]): void {
+  if (typeof raw === "string") {
+    if (raw.length >= 4) out.push(raw);
+    return;
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) collectStringValues(item, out);
+    return;
+  }
+  if (typeof raw === "object" && raw !== null) {
+    for (const v of Object.values(raw as Record<string, unknown>)) {
+      collectStringValues(v, out);
+    }
+  }
+}
+
+function redactHelperError(stderr: string, secretValue?: string): string {
+  const line = firstLine(stderr);
+  const secretsToRedact: string[] = [];
+  if (secretValue !== undefined && secretValue.length > 0) {
+    secretsToRedact.push(secretValue);
+    const b64 = Buffer.from(secretValue, "utf8").toString("base64");
+    if (b64.length > 0) secretsToRedact.push(b64);
+    try {
+      const parsed = JSON.parse(secretValue) as unknown;
+      collectStringValues(parsed, secretsToRedact);
+    } catch {
+      // Not JSON; raw and base64 values are already registered above.
+    }
+  }
+  const redactor = new Redactor(secretsToRedact);
+  return redactor.redact(line);
+}
+
+/** Validates an external secret helper executable path (must be absolute, no control chars). */
+export function validateHelperExecutablePath(
+  rawPath: string,
+  envVarName = SECRET_HELPER_ENV_VAR,
+): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "" || /[\x00-\x1f\x7f]/.test(trimmed) || !isAbsolute(trimmed)) {
+    throw new SecretStoreError(
+      `${envVarName} must be an absolute path to an executable helper (got ${JSON.stringify(rawPath)})`,
+      `Set ${envVarName} to an absolute executable path (for example /usr/local/bin/fst-secret-helper) or unset it to use the default OS keyring.`,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Pluggable external-command SecretStore for user-presence-gated secret retrieval
+ * (e.g., Touch ID / biometric keychain helper, 1Password CLI `op` wrapper, or hardware-key prompt).
+ *
+ * Protocol:
+ * - Invokes the configured absolute executable directly (`shell: false`, zero arguments).
+ * - Never passes secrets or keys over process `argv`; writes a single JSON request to `stdin`:
+ *   `{ "schema": "fieldstation-secret-helper/1", "action": "get"|"set"|"delete", "scope": "...", "key": "...", "value"?: "..." }`
+ * - On `get`, exit 44 or empty stdout means not found (`null`). Exit 0 may return either
+ *   `{ "schema": "fieldstation-secret-helper/1", "found": boolean, "value"?: string }`
+ *   or raw secret text on stdout (single trailing newline stripped).
+ */
+export class CommandSecretStore implements SecretStore {
+  readonly backend: string;
+  readonly #scope: string;
+  readonly #helperPath: string;
+  readonly #run: CommandRunner;
+  readonly #timeoutMs: number;
+
+  constructor(
+    scope: string,
+    helperPath: string,
+    options: {
+      readonly runner?: CommandRunner;
+      readonly timeoutMs?: number;
+    } = {},
+  ) {
+    this.#scope = scope;
+    this.#helperPath = validateHelperExecutablePath(helperPath, SECRET_HELPER_ENV_VAR);
+    this.#run = options.runner ?? defaultRunner;
+    this.#timeoutMs = options.timeoutMs ?? HELPER_TIMEOUT_MS;
+    this.backend = `external helper (${basename(this.#helperPath)})`;
+  }
+
+  async set(key: string, value: string): Promise<void> {
+    const payload = `${JSON.stringify({
+      schema: SECRET_HELPER_SCHEMA,
+      action: "set",
+      scope: this.#scope,
+      key,
+      value,
+    })}\n`;
+    const { code, stderr } = await this.#exec(payload, value);
+    if (code !== 0) {
+      throw new SecretStoreError(
+        `Secret helper ${basename(this.#helperPath)} refused storing ${key} (${redactHelperError(stderr, value)})`,
+        `Approve the user-presence prompt or verify ${SECRET_HELPER_ENV_VAR} supports action "set".`,
+      );
+    }
+  }
+
+  async get(key: string): Promise<string | null> {
+    const payload = `${JSON.stringify({
+      schema: SECRET_HELPER_SCHEMA,
+      action: "get",
+      scope: this.#scope,
+      key,
+    })}\n`;
+    const { code, stdout, stderr } = await this.#exec(payload);
+    if (code === KEYCHAIN_NOT_FOUND) return null;
+    if (code !== 0) {
+      throw new SecretStoreError(
+        `Secret helper ${basename(this.#helperPath)} refused reading ${key} (${redactHelperError(stderr)})`,
+        `Approve the user-presence prompt in your secret helper or verify ${SECRET_HELPER_ENV_VAR}.`,
+      );
+    }
+    if (stdout.length === 0) return null;
+    const trimmed = stdout.trim();
+    if (trimmed.startsWith("{")) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed) as unknown;
+      } catch {
+        parsed = null;
+      }
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed) &&
+        (parsed as { schema?: unknown }).schema === SECRET_HELPER_SCHEMA
+      ) {
+        const envObj = parsed as { found?: unknown; value?: unknown };
+        if (envObj.found === false) return null;
+        if (envObj.found === true && typeof envObj.value === "string") {
+          return envObj.value;
+        }
+        throw new SecretStoreError(
+          `Secret helper ${basename(this.#helperPath)} returned a malformed ${SECRET_HELPER_SCHEMA} response for ${key}`,
+          `Return {"schema":"${SECRET_HELPER_SCHEMA}","found":true,"value":"..."} or {"schema":"${SECRET_HELPER_SCHEMA}","found":false}.`,
+        );
+      }
+    }
+    const plain = stdout.replace(/\r?\n$/, "");
+    return plain.length === 0 ? null : plain;
+  }
+
+  async delete(key: string): Promise<void> {
+    const payload = `${JSON.stringify({
+      schema: SECRET_HELPER_SCHEMA,
+      action: "delete",
+      scope: this.#scope,
+      key,
+    })}\n`;
+    const { code, stderr } = await this.#exec(payload);
+    if (code !== 0 && code !== KEYCHAIN_NOT_FOUND) {
+      throw new SecretStoreError(
+        `Secret helper ${basename(this.#helperPath)} refused deleting ${key} (${redactHelperError(stderr)})`,
+        `Approve the user-presence prompt or verify ${SECRET_HELPER_ENV_VAR} supports action "delete".`,
+      );
+    }
+  }
+
+  async #exec(stdin: string, secretValue?: string): Promise<CommandResult> {
+    try {
+      return await this.#run(this.#helperPath, [], { stdin, timeoutMs: this.#timeoutMs });
+    } catch (err) {
+      if (err instanceof SecretStoreError) throw err;
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "EACCES") {
+        throw new SecretStoreError(
+          `Secret helper ${basename(this.#helperPath)} could not be executed (${code})`,
+          `Ensure the executable configured in ${SECRET_HELPER_ENV_VAR} exists and is executable (chmod +x).`,
+        );
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new SecretStoreError(
+        `Secret helper ${basename(this.#helperPath)} failed (${redactHelperError(msg, secretValue)})`,
+        `Check ${SECRET_HELPER_ENV_VAR} and try again.`,
+      );
+    }
+  }
+}
+
 /** Unsupported platform store: fails closed without writing plaintext to disk. */
 class UnsupportedSecretStore implements SecretStore {
   readonly backend: string;
@@ -302,16 +491,24 @@ export class MemorySecretStore implements SecretStore {
   }
 }
 
-/** Selects the appropriate OS keyring backend for the current platform. */
+/** Selects the appropriate secret store backend (pluggable helper or OS keyring). */
 export function createSecretStore(
   scope: string,
   options: {
     readonly env?: Readonly<Record<string, string | undefined>>;
     readonly platform?: string;
     readonly runner?: CommandRunner;
+    readonly timeoutMs?: number;
   } = {},
 ): SecretStore {
   const env = options.env ?? process.env;
+  const helperPath = env[SECRET_HELPER_ENV_VAR];
+  if (helperPath !== undefined && helperPath.trim().length > 0) {
+    return new CommandSecretStore(scope, helperPath, {
+      ...(options.runner !== undefined ? { runner: options.runner } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    });
+  }
   const platform = options.platform ?? process.platform;
   if (platform === "darwin") {
     return new KeychainSecretStore(scope, options.runner);

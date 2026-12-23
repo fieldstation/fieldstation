@@ -14,8 +14,8 @@ Here is everything that does leave your machine, and where it goes.
 - **Headless CI mode (`fst collect`, `fst brief`, `fst publish`, `action.yml`) talks only to GitHub.** It uses zero browser binaries and sends nothing to any AI model provider.
 - **Deterministic retests (`fst retest`) send nothing to a model provider.** Steps replay locally in Chromium against your target URL.
 - **Local verification (`fst verify`) sends what the agent sees to your chosen model provider.** What the agent reads of your preview goes to Anthropic (Claude Code), OpenAI (Codex), Google (Gemini CLI), or whichever provider your `--executor own-agent` uses, under your own account or API key. If the app is your company's, use your company's plan or key.
-- **Fieldstation never hands the agent your staging credentials.** Basic Auth, custom headers, session cookies, and origin-scoped web storage stay in your OS Keychain (`security`) or Linux `libsecret` (`secret-tool`), are injected by Fieldstation's browser harness only on allowlisted origins, and are replaced with `[redacted]` in logs, snapshots, replay manifests, and notes. Screenshots displaying a detected secret are withheld from both the agent and GitHub uploads.
-- **Nothing publishes to GitHub under your token without explicit confirmation.** Local publishing requires `--run-by person --confirm` (or the confirmation modal in `fst triage`). In CI, `action.yml` publishes only on same-repo PRs when `--ci` is explicitly passed.
+- **Fieldstation never hands the agent your staging credentials.** Basic Auth, custom headers, session cookies, origin-scoped web storage, and form login secrets stay in your OS Keychain (`security`), Linux `libsecret` (`secret-tool`), or a pluggable user-presence helper (`FIELDSTATION_SECRET_HELPER`), are injected by Fieldstation's browser harness only on allowlisted origins, and are replaced with `[redacted]` in logs, snapshots, replay manifests, and notes. Screenshots displaying a detected secret are withheld from both the agent and GitHub uploads.
+- **Nothing publishes to GitHub under your token without explicit interactive confirmation.** Local `fst publish --run-by person --confirm` refuses non-TTY `stdin` and requires typing `y`/`yes` after reviewing the 3-part approval summary (source/confinement, target PR + 40-char commit SHA + surfaces, and exact attached/withheld data). `fst triage` renders the same 3-part summary in its confirmation modal. In CI, `action.yml` publishes only on same-repo PRs when `--ci` is explicitly passed.
 
 ---
 
@@ -56,7 +56,7 @@ Fieldstation launches your locally installed Chrome or Chromium in a fresh tempo
 ## What stays on your machine
 
 - **Ledger and run store (`.fieldstation/` by default, or `--tenant <dir>`):** Append-only hash-chained PR ledgers (`*.jsonl`), local `identity-map.json`, verification runs (`bundle.json`, `replay.json`, local-only redacted `notes.json`, and `captures/*.png` written with `0o600` permissions). Add `.fieldstation/` to `.gitignore` (`fst init --gitignore`).
-- **Credentials:** Stored exclusively in macOS Keychain (`/usr/bin/security`) or Linux `libsecret` (`secret-tool`), piped over `stdin` and never written to `.fieldstation.json`, ledgers, or evidence bundles.
+- **Credentials:** Stored exclusively in macOS Keychain (`/usr/bin/security`), Linux `libsecret` (`secret-tool`), or an external user-presence helper (`FIELDSTATION_SECRET_HELPER`), piped over `stdin` and never written to `.fieldstation.json`, ledgers, or evidence bundles. Optional GitHub token retrieval can also use `FIELDSTATION_GITHUB_TOKEN_HELPER`.
 - **Ephemeral agent config:** Temporary `0o600` MCP config directories (and, for host-run `codex` without an API key, an ephemeral `0o600` copy of `auth.json`) are created per run and recursively deleted when the agent exits.
 
 ---

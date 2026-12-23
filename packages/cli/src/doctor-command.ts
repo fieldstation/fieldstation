@@ -10,9 +10,14 @@
 
 import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
-import { containsPersonalData, containsSecret, readFieldstationConfig } from "@fieldstationsh/github";
+import {
+  containsPersonalData,
+  containsSecret,
+  GITHUB_TOKEN_HELPER_ENV_VAR,
+  readFieldstationConfig,
+} from "@fieldstationsh/github";
 
 import type { CliResult, CliRuntime } from "./commands.ts";
 
@@ -169,6 +174,7 @@ function sanitizeConfigError(message: string): string {
 }
 
 function runCoreDoctorChecks(options: {
+  readonly ci: boolean;
   readonly cwd: string;
   readonly configFlag: string | undefined;
   readonly env: Readonly<Record<string, string | undefined>>;
@@ -289,9 +295,40 @@ function runCoreDoctorChecks(options: {
     }
   }
 
-  // 4. GitHub token / `gh auth` presence (NEVER reads or prints token values or account PII)
+  // 4. GitHub token / helper / `gh auth` presence (NEVER reads or prints token values or account PII,
+  // and never invokes external user-presence token helpers during `fst doctor`).
+  const rawTokenHelper = options.env[GITHUB_TOKEN_HELPER_ENV_VAR];
   const hasEnvToken = typeof options.env.GITHUB_TOKEN === "string" && options.env.GITHUB_TOKEN.trim().length > 0;
-  if (hasEnvToken) {
+  if (!options.ci && rawTokenHelper !== undefined && rawTokenHelper.trim().length > 0) {
+    const helperPath = rawTokenHelper.trim();
+    if (/[\x00-\x1f\x7f]/.test(helperPath) || !isAbsolute(helperPath)) {
+      checks.push({
+        group: "core",
+        id: "github-auth",
+        status: "warn",
+        required: false,
+        detail: `${GITHUB_TOKEN_HELPER_ENV_VAR} is invalid (must be an absolute executable path)`,
+        fix: `Set ${GITHUB_TOKEN_HELPER_ENV_VAR} to an absolute executable path or unset it to use GITHUB_TOKEN / gh auth`,
+      });
+    } else if (options.fileExists(helperPath)) {
+      checks.push({
+        group: "core",
+        id: "github-auth",
+        status: "pass",
+        required: false,
+        detail: `${GITHUB_TOKEN_HELPER_ENV_VAR} is configured (${containsSecret(helperPath) || containsPersonalData(helperPath) ? "<redacted-path>" : helperPath})`,
+      });
+    } else {
+      checks.push({
+        group: "core",
+        id: "github-auth",
+        status: "warn",
+        required: false,
+        detail: `${GITHUB_TOKEN_HELPER_ENV_VAR} target not found`,
+        fix: `Install the executable configured in ${GITHUB_TOKEN_HELPER_ENV_VAR} or unset it`,
+      });
+    }
+  } else if (hasEnvToken) {
     checks.push({
       group: "core",
       id: "github-auth",
@@ -405,6 +442,7 @@ export async function runDoctorCommand(args: DoctorCommandArgs, runtime: CliRunt
 
   const checks: DoctorCheck[] = [
     ...runCoreDoctorChecks({
+      ci: args.ci,
       cwd,
       configFlag: args.config,
       env,

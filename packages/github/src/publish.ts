@@ -32,6 +32,7 @@ import { apiRoot, apiVersion } from "./github-request.ts";
 export const PR_STATUS_CONTEXT = "Fieldstation";
 export const PR_STATUS_MAX_LENGTH = 140;
 export const PR_COMMENT_MARKER_PREFIX = "<!-- fieldstation:brief";
+export const DEFAULT_PR_ARTIFACT_NAME = "verification-brief";
 
 export type PrStatusState = "success" | "failure" | "pending";
 
@@ -88,6 +89,185 @@ export interface PublishBriefInput {
   readonly skipStatus?: boolean;
   readonly fetchFn?: PublishFetch;
   readonly execGh?: GhExec;
+}
+
+export interface PublishApprovalSourceInput {
+  readonly runId: string;
+  readonly executorKind: string;
+  readonly model: string | null;
+  readonly confinement: string;
+}
+
+export interface PublishApprovalSummaryInput {
+  readonly change: ChangeId;
+  readonly commitSha: string;
+  readonly status: {
+    readonly state: PrStatusState;
+    readonly description: string;
+  };
+  readonly source?: PublishApprovalSourceInput | null;
+  readonly artifactName?: string;
+  readonly attachedCaptureCount?: number;
+  readonly extraAttachmentCount?: number;
+  readonly withheldCaptureCount?: number;
+  readonly skipStatus?: boolean;
+  readonly skipComment?: boolean;
+  readonly skipArtifact?: boolean;
+}
+
+/**
+ * Structured 3-part pre-publish approval summary shown to the human operator
+ * before any GitHub write (CLI interactive TTY prompt and `fst triage` modal).
+ */
+export interface PublishApprovalSummary {
+  readonly source: {
+    readonly kind: "local-run" | "ledger-only";
+    readonly runId: string | null;
+    readonly executorKind: string | null;
+    readonly model: string | null;
+    readonly confinement: string | null;
+    readonly summary: string;
+  };
+  readonly action: {
+    readonly pr: string;
+    readonly commitSha: string;
+    readonly commitStatus: {
+      readonly enabled: boolean;
+      readonly context: string;
+      readonly state: PrStatusState;
+      readonly description: string;
+    };
+    readonly prComment: {
+      readonly enabled: boolean;
+    };
+    readonly prArtifact: {
+      readonly enabled: boolean;
+      readonly name: string;
+    };
+    readonly surfaces: readonly string[];
+  };
+  readonly dataLeaving: {
+    readonly attachedCaptureCount: number;
+    readonly extraAttachmentCount: number;
+    readonly totalAttachmentCount: number;
+    readonly withheldCaptureCount: number;
+    readonly notesExcluded: true;
+    readonly zeroSecretsConfirmed: true;
+    readonly zeroPiiConfirmed: true;
+    readonly summary: string;
+  };
+}
+
+export function buildPublishApprovalSummary(input: PublishApprovalSummaryInput): PublishApprovalSummary {
+  const pr = `${input.change.owner}/${input.change.repo}#${input.change.number}`;
+  const statusEnabled = input.skipStatus !== true;
+  const commentEnabled = input.skipComment !== true;
+  const artifactEnabled = input.skipArtifact !== true;
+  const artifactName = input.artifactName ?? DEFAULT_PR_ARTIFACT_NAME;
+  const statusDescription = fitStatusDescription(input.status.description);
+
+  const surfaces: string[] = [];
+  if (statusEnabled) {
+    surfaces.push(`commit status (${PR_STATUS_CONTEXT} = ${input.status.state}: ${statusDescription})`);
+  }
+  if (commentEnabled) {
+    surfaces.push("PR comment (upserted)");
+  }
+  if (artifactEnabled) {
+    surfaces.push(`Markdown PR Artifact (${artifactName})`);
+  }
+
+  let source: PublishApprovalSummary["source"];
+  if (input.source != null) {
+    const details = [
+      ...(input.source.model !== null && input.source.model.trim() !== "" ? [`model: ${input.source.model}`] : []),
+      `confinement: ${input.source.confinement}`,
+    ];
+    source = {
+      kind: "local-run",
+      runId: input.source.runId,
+      executorKind: input.source.executorKind,
+      model: input.source.model,
+      confinement: input.source.confinement,
+      summary: `${input.source.executorKind} (${details.join(", ")}) · run ${input.source.runId}`,
+    };
+  } else {
+    source = {
+      kind: "ledger-only",
+      runId: null,
+      executorKind: null,
+      model: null,
+      confinement: null,
+      summary: "local PR ledger (no local verification run attached)",
+    };
+  }
+
+  const attachedCaptureCount = artifactEnabled ? Math.max(0, Math.floor(input.attachedCaptureCount ?? 0)) : 0;
+  const extraAttachmentCount = artifactEnabled ? Math.max(0, Math.floor(input.extraAttachmentCount ?? 0)) : 0;
+  const totalAttachmentCount = attachedCaptureCount + extraAttachmentCount;
+  const withheldCaptureCount = Math.max(0, Math.floor(input.withheldCaptureCount ?? 0));
+
+  const dataParts: string[] = [];
+  if (artifactEnabled) {
+    const attachmentPieces: string[] = [];
+    if (attachedCaptureCount > 0 || input.source != null) {
+      attachmentPieces.push(`${attachedCaptureCount} verified capture${attachedCaptureCount === 1 ? "" : "s"}`);
+    }
+    if (extraAttachmentCount > 0) {
+      attachmentPieces.push(`${extraAttachmentCount} --attach file${extraAttachmentCount === 1 ? "" : "s"}`);
+    }
+    dataParts.push(attachmentPieces.length > 0 ? attachmentPieces.join(" + ") : "0 attachments");
+  } else {
+    dataParts.push("0 attachments (PR Artifact disabled)");
+  }
+  dataParts.push(
+    `${withheldCaptureCount} withheld capture${withheldCaptureCount === 1 ? "" : "s"} excluded`,
+  );
+  dataParts.push("notes.json excluded");
+  dataParts.push("zero secrets / zero PII");
+
+  return {
+    source,
+    action: {
+      pr,
+      commitSha: input.commitSha,
+      commitStatus: {
+        enabled: statusEnabled,
+        context: PR_STATUS_CONTEXT,
+        state: input.status.state,
+        description: statusDescription,
+      },
+      prComment: { enabled: commentEnabled },
+      prArtifact: { enabled: artifactEnabled, name: artifactName },
+      surfaces,
+    },
+    dataLeaving: {
+      attachedCaptureCount,
+      extraAttachmentCount,
+      totalAttachmentCount,
+      withheldCaptureCount,
+      notesExcluded: true,
+      zeroSecretsConfirmed: true,
+      zeroPiiConfirmed: true,
+      summary: dataParts.join(" · "),
+    },
+  };
+}
+
+/**
+ * Formats the 3-part approval summary as a concise human-readable block
+ * (<= 1 screen) for the interactive `fst publish` TTY prompt.
+ */
+export function formatPublishApprovalSummary(summary: PublishApprovalSummary): string {
+  const surfacesLine =
+    summary.action.surfaces.length > 0 ? summary.action.surfaces.join("; ") : "none (all publish surfaces disabled)";
+  return [
+    "Publish approval summary — nothing has been sent to GitHub yet:",
+    `  1. Source:       ${summary.source.summary}`,
+    `  2. Action:       ${summary.action.pr} @ ${summary.action.commitSha}`,
+    `                   Surfaces: ${surfacesLine}`,
+    `  3. Data leaving: ${summary.dataLeaving.summary}`,
+  ].join("\n");
 }
 
 export interface PublishBriefResult {
@@ -597,7 +777,7 @@ export async function publishPrBrief(input: PublishBriefInput): Promise<PublishB
         {
           repo,
           pr: input.change.number,
-          name: input.artifactName ?? "verification-brief",
+          name: input.artifactName ?? DEFAULT_PR_ARTIFACT_NAME,
           markdownPath,
           commitSha: input.commitSha,
           token: input.token,
