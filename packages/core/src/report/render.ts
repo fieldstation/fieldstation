@@ -1,6 +1,6 @@
 import { assertNever } from '../assert-never.ts';
 import type { AuditorReport, ItemTiming } from './auditor-report.ts';
-import { code, entries, entryRuns, formatCommitSignature, items, markdown, noticeTitle, text } from './markdown.ts';
+import { code, entries, entryRuns, formatCommitSignature, formatOperatorAttestation, items, markdown, noticeTitle, text } from './markdown.ts';
 import { renderSummary } from './render-summary.ts';
 
 // Renders the auditor report as Markdown (docs/auditor-report.md). It adds no
@@ -163,12 +163,12 @@ export function renderAuditorReport(report: AuditorReport): string {
       const none = o.riskRetracted.length === 0 ? 'none recorded before the merge. Nobody is on record as accepting this risk at merge.' : 'none standing at merge. Every acceptance that existed at merge was retracted before it, as listed below.';
       if (o.riskAccepted.length === 0) line(`- Risk accepted: ${none}`);
       // Every acceptance that stands at merge, in recording order: a later one doesn't replace an earlier one (ADR 0010, 2026-10-20 amendment).
-      for (const r of o.riskAccepted) line(`- Risk accepted: by ${code(r.actor)} (${code(r.id)})${entries([r.ref])}. Scope: "${text(r.scope)}". Reason: "${text(r.reason)}" ${actedBy(r.actor, r.actorFacts, r.runBy)}`);
+      for (const r of o.riskAccepted) line(`- Risk accepted: by ${code(r.actor)} (${code(r.id)})${entries([r.ref])}. Scope: "${text(r.scope)}". Reason: "${text(r.reason)}" ${actedBy(r.actor, r.actorFacts, r.runBy)}${formatOperatorAttestation(r.attestation)}`);
       for (const x of o.riskRetracted) {
-        line(`- Risk accepted by ${code(x.actor)} (${code(x.id)})${entries([x.ref])}, retracted before the merge by ${code(x.retractedBy)} (Retractions in the merge's snapshot, below). It doesn't make the risk accepted at merge. Scope: "${text(x.scope)}". Reason: "${text(x.reason)}" ${actedBy(x.actor, x.actorFacts, x.runBy)}`);
+        line(`- Risk accepted by ${code(x.actor)} (${code(x.id)})${entries([x.ref])}, retracted before the merge by ${code(x.retractedBy)} (Retractions in the merge's snapshot, below). It doesn't make the risk accepted at merge. Scope: "${text(x.scope)}". Reason: "${text(x.reason)}" ${actedBy(x.actor, x.actorFacts, x.runBy)}${formatOperatorAttestation(x.attestation)}`);
       }
       for (const later of o.riskAcceptedAfterMerge) {
-        line(`- Risk accepted by ${code(later.actor)} (${code(later.id)}), ${time(later.at)}, ${v(later.timing)} against the merge${entries([later.ref])}. It doesn't make the risk accepted at merge. Scope: "${text(later.scope)}". Reason: "${text(later.reason)}" ${actedBy(later.actor, later.actorFacts, later.runBy)}`);
+        line(`- Risk accepted by ${code(later.actor)} (${code(later.id)}), ${time(later.at)}, ${v(later.timing)} against the merge${entries([later.ref])}. It doesn't make the risk accepted at merge. Scope: "${text(later.scope)}". Reason: "${text(later.reason)}" ${actedBy(later.actor, later.actorFacts, later.runBy)}${formatOperatorAttestation(later.attestation)}`);
       }
       line(`- Sufficiency judgments at merge: ${o.judgments.length === 0 ? 'none in the state at merge.' : ''}`.trimEnd());
       for (const j of o.judgments) line(`  - ${judgment(j)}`);

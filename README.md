@@ -120,10 +120,9 @@ fst verify owner/repo#42 \
   --restricted
 
 # 3. Visually review non-withheld screenshots, record finding decisions, and optionally
-#    confirm one-click human-gated "Post to GitHub" locally (ephemeral 127.0.0.1 node:http
-#    page — zero Electron, auto-exits on Finish; triage before ingesting so the final
-#    re-sealed bundle digest is recorded)
-fst triage <run-id>
+#    sign (`--sign` via ssh-keygen / YubiKey / 1Password / Secretive) or confirm one-click
+#    human-gated "Post to GitHub" locally (ephemeral 127.0.0.1 node:http page — zero Electron)
+fst triage <run-id> [--sign]
 
 # 4. Ingest the triaged local run into the PR ledger (or pass --ingest on verify/retest when skipping triage)
 fst collect owner/repo#42 --bundle .fieldstation/runs/<run-id>/bundle.json

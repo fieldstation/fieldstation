@@ -1,4 +1,5 @@
 export { assertNever } from './assert-never.ts';
+export * from './attestation/signature.ts';
 export * from './evidence/bundle.ts';
 export * from './evidence/dimensions.ts';
 export * from './evidence/summary-label.ts';

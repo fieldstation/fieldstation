@@ -316,7 +316,7 @@ export function computeAuditorReport(read: ReadLedger): AuditorReport {
             riskRetracted: facts.riskRetractedAt(o.id, cut),
             riskAcceptedAfterMerge: of('risk-accepted')
               .filter((r) => r.obligation === o.id && !existedAtMerge.has(r.id))
-              .map((r) => ({ id: r.id, ref: ref(r), actor: r.actor, actorFacts: facts.actFacts(r.actor, r), runBy: declaredRunBy(r), scope: r.scope, reason: r.reason, at: r.at, timing: timingAtMerge(r.at) })),
+              .map((r) => ({ id: r.id, ref: ref(r), actor: r.actor, actorFacts: facts.actFacts(r.actor, r), runBy: declaredRunBy(r), scope: r.scope, reason: r.reason, at: r.at, timing: timingAtMerge(r.at), ...(r.attestation !== undefined ? { attestation: r.attestation } : {}) })),
             judgments: facts.judgmentsIn(atMerge, atMerge.obligations.find((x) => x.obligation.id === o.id)!, merge.seq),
           };
         }),

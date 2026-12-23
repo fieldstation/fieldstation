@@ -1,4 +1,4 @@
-import { leastConfident, ownValues } from './derive.ts';
+import { isCiVerifiedEvidenceBundle, leastConfident, ownValues } from './derive.ts';
 import { independenceOf } from './independence.ts';
 import type { Ref, SupportedDimensions, TypedEntry } from './entries.ts';
 import { canonicalize } from './jcs.ts';
@@ -83,8 +83,11 @@ export function supportProblems(d: SupportedDimensions, sha: string, entries: re
   }
 
   const provenance = cited('provenance');
-  if (d.provenance.value === 'established' && !kinds(provenance, 'evidence').some((e) => e.producer.identifiedBy === 'platform')) {
-    problems.push('provenance: established needs evidence whose producer the platform identifies');
+  if (
+    d.provenance.value === 'established' &&
+    !kinds(provenance, 'evidence').some((e) => e.producer.identifiedBy === 'platform' || isCiVerifiedEvidenceBundle(e, sha))
+  ) {
+    problems.push('provenance: established needs evidence whose producer the platform identifies or a CI-verified SSH attestation for the served assessed commit');
   }
 
   const revision = cited('revision');

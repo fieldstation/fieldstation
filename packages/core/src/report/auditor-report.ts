@@ -1,3 +1,4 @@
+import type { OperatorAttestation } from '../attestation/signature.ts';
 import type { Claim, EvidenceBasis, EvidenceDimensions, ObligationAuthority, Provenance, RevisionApplicability } from '../evidence/dimensions.ts';
 import type { SummaryLabel } from '../evidence/summary-label.ts';
 import type { Affects, ChangeId, CommitVerification, EvidenceItem, LandedRelation, MergeMethod, ReviewState, Run, RunBy, SourceTime, Unreached } from '../input/collected.ts';
@@ -111,7 +112,17 @@ export type Retraction = {
 export type RecordedRetraction = Omit<Retraction, 'actor' | 'actorFacts'> & { readonly actor: string | null; readonly actorFacts: ActorFacts | null };
 
 /** An obligation's risk accepted: by whom, with their facts and the declaration, for what scope, and why. */
-export type RiskAcceptance = { readonly id: string; readonly actor: string; readonly actorFacts: ActorFacts; readonly runBy: RunByFacts | null; readonly scope: string; readonly reason: string; readonly ref: EntryRef };
+export type RiskAcceptance = {
+  readonly id: string;
+  readonly actor: string;
+  readonly actorFacts: ActorFacts;
+  readonly runBy: RunByFacts | null;
+  readonly scope: string;
+  readonly reason: string;
+  readonly ref: EntryRef;
+  /** Optional boundary-verified SSH attestation metadata, when signed. */
+  readonly attestation?: OperatorAttestation;
+};
 
 /** A risk acceptance the state holds as retracted, and the correction that retracted it (#107). */
 export type RetractedRiskAcceptance = RiskAcceptance & { readonly retractedBy: string };
@@ -265,6 +276,8 @@ export type JudgmentFacts = {
   readonly independence: Fact<'independent' | 'not-independent'> | null;
   /** Who ran the command that recorded it, as declared (ADR 0011, 2026-10-20 amendment). */
   readonly runBy: RunByFacts | null;
+  /** Optional boundary-verified SSH attestation metadata, when signed. */
+  readonly attestation?: OperatorAttestation;
   /** It meets every condition that applies to it. */
   readonly counts: boolean;
   /** It is the latest that counts, so it sets the obligation's sufficiency. */
@@ -463,6 +476,8 @@ export type LaterRiskAcceptance = {
   readonly at: SourceTime;
   /** Against the merge. `existed` only when no readable merge snapshot lists it, which takes a ledger with read errors. */
   readonly timing: Timing;
+  /** Optional boundary-verified SSH attestation metadata, when signed. */
+  readonly attestation?: OperatorAttestation;
 };
 
 /** 5. What stayed unresolved, and who accepted that risk? Answered from the merge's latest snapshot (ADR 0008). */

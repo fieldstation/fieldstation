@@ -9,8 +9,23 @@
 // checked for `@`-mentions/emails and secrets before any network call.
 
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 
-import { appendToLedger, type ChangeId, type CollectedItem, type CollectionStep, type Governance, type ReadResult, type RunBy, type SourceTime, type TypedEntry } from '@fieldstationsh/core';
+import {
+  SSH_ATTESTATION_SCHEME,
+  SSH_JUDGMENT_NAMESPACE,
+  appendToLedger,
+  buildJudgmentSignaturePayload,
+  type ChangeId,
+  type CollectedItem,
+  type CollectionStep,
+  type Governance,
+  type OperatorAttestation,
+  type ReadResult,
+  type RunBy,
+  type SourceTime,
+  type TypedEntry,
+} from '@fieldstationsh/core';
 
 import type { CollectDeps } from './collect.ts';
 import { appendActionToLog, readCollectionLogFile, sameChange, tokenUser, type LedgerOutcome, type OperatorCommand, type RunEntry, type Source } from './collection-log.ts';
@@ -23,6 +38,13 @@ import { resolver, updatedMap, writeIdentityMap, type IdentityMap } from './iden
 import { appendEntriesToLedgerFile, readLedgerFile } from './ledger-file.ts';
 import { logLine, renderReport, tenantView } from './report.ts';
 import { beforeRequests, headOf, inForce, isOk, loggedReason, message, pins, readPrLedger, refuseDeleted, Stop } from './run-frame.ts';
+import {
+  isVerifiedCiContext,
+  signPayloadWithSsh,
+  verifyDetachedSshSignature,
+  writeDetachedSignatureFile,
+  type SshKeygenRunner,
+} from './ssh-signing.ts';
 import type { TenantDir } from './tenant.ts';
 
 export { personalDataPattern };
@@ -46,6 +68,27 @@ export type ActionContext = {
 /** A command: its name, the free text it takes, and the items it records. `record` throws Stop to refuse. */
 export type Command = { readonly name: OperatorCommand; readonly freeText: readonly string[]; readonly record: (ctx: ActionContext) => CollectedItem[] };
 
+export type ActBundleBinding = {
+  readonly runId: string;
+  readonly sha256: string;
+  readonly headSha: string | null;
+  readonly checkedSha: string | null;
+  readonly buildState: 'known' | 'changed' | 'unverified';
+  readonly prHeadServed: boolean | null;
+};
+
+export type ActSigningOptions = {
+  readonly sign: boolean;
+  readonly signingKey?: string;
+  readonly allowedSignersPath?: string;
+  readonly bundleSha256?: string | null;
+  readonly bundleBinding?: ActBundleBinding | null;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly runSshKeygen?: SshKeygenRunner;
+  readonly readGitConfig?: (key: string, cwd: string, env: Readonly<Record<string, string | undefined>>) => string | null;
+};
+
 export type ActionResult = {
   readonly ledgerPath: string;
   readonly actionId: string;
@@ -60,6 +103,10 @@ export type ActionResult = {
   readonly problems: readonly string[];
   /** For the operator only: confirmations or authorizations recorded that will not count (e.g. `--run-by agent` or non-independent author/prompter). */
   readonly notes: readonly string[];
+  /** Optional detached SSH signature path written under `<tenant>/attestations/` when `--sign` was used. */
+  readonly attestationPath?: string | null;
+  /** Optional structured attestation recorded on the judgment/risk-acceptance when `--sign` was used. */
+  readonly attestation?: OperatorAttestation | null;
 };
 
 const typed = (read: ReadResult) => read.entries as unknown as readonly TypedEntry[];
@@ -75,6 +122,7 @@ export async function act(
   deps: CollectDeps,
   full = false,
   skipReport = false,
+  signing?: ActSigningOptions,
 ): Promise<ActionResult> {
   const log = existsSync(tenant.collectionLog) ? readCollectionLogFile(tenant.collectionLog) : { entries: [], errors: [] };
   if (log.errors.length > 0) {
@@ -87,8 +135,25 @@ export async function act(
   const ledger = readPrLedger(change, tenant);
   const sources: Source[] = [];
 
-  let done: { read: ReadResult; found: readonly CollectedItem[]; governed: Governance; map: IdentityMap; seen: ReturnType<typeof resolver>; operator: string; written: number };
+  let done: {
+    read: ReadResult;
+    found: readonly CollectedItem[];
+    governed: Governance;
+    map: IdentityMap;
+    seen: ReturnType<typeof resolver>;
+    operator: string;
+    written: number;
+    detachedSignature?: { readonly path: string; readonly sig: ReturnType<typeof signPayloadWithSsh>; readonly attestation: OperatorAttestation };
+  };
   try {
+    if (signing?.sign) {
+      if (runBy !== 'person') {
+        throw new Stop('SSH operator signing requires --run-by person');
+      }
+      if (command.name !== 'judge' && command.name !== 'accept-risk') {
+        throw new Stop(`SSH operator signing is supported for fst judge and fst accept-risk (not fst ${command.name})`);
+      }
+    }
     if (command.name === 'split' && runBy === 'agent') {
       throw new Stop('only a person splits a criterion, and this split is declared run by an agent; an agent can draft the parts for a person to run');
     }
@@ -118,7 +183,85 @@ export async function act(
     const entries = typed(read);
     const context: ActionContext = { entries, operator, hex, at: { basis: 'pilotbook-recorded', time: at }, head, runBy };
     const own = entries.some((e) => e.kind === 'actor' && e.id === operator) ? [] : [item];
-    const found = [...own, ...command.record(context)];
+    const recordedItems = command.record(context);
+    let detachedSignature: { readonly path: string; readonly sig: ReturnType<typeof signPayloadWithSsh>; readonly attestation: OperatorAttestation } | undefined;
+    const finalItems: CollectedItem[] = [];
+    for (const rec of recordedItems) {
+      if (signing?.sign && (rec.type === 'sufficiency' || rec.type === 'risk-accepted')) {
+        if (signing.bundleBinding !== undefined && signing.bundleBinding !== null) {
+          const b = signing.bundleBinding;
+          if (b.headSha !== head || b.checkedSha !== head || b.buildState !== 'known' || b.prHeadServed !== true) {
+            throw new Stop(
+              `Bundle ${b.runId} does not match judged PR head ${head.slice(0, 7)} (checked ${b.checkedSha?.slice(0, 7) ?? 'unknown'}, buildState=${b.buildState}, prHeadServed=${String(b.prHeadServed)})`,
+            );
+          }
+        }
+        const boundBundleSha256 = signing.bundleBinding?.sha256 ?? signing.bundleSha256 ?? null;
+        const payload = buildJudgmentSignaturePayload(
+          {
+            kind: rec.type,
+            change,
+            headSha: head,
+            itemId: rec.id,
+            obligationId: rec.obligation,
+            actorId: rec.actor,
+            runBy,
+            value: rec.type === 'sufficiency' ? rec.value : null,
+            coversWholeCriterion: rec.type === 'sufficiency' ? rec.coversWholeCriterion : null,
+            scope: rec.scope,
+            reason: rec.reason,
+            evidenceIds: rec.type === 'sufficiency' ? rec.evidence : [],
+            bundleSha256: boundBundleSha256,
+            signedAt: at,
+          },
+          sha256Hex,
+        );
+        const sig = signPayloadWithSsh(payload, {
+          ...(signing.signingKey !== undefined ? { signingKey: signing.signingKey } : {}),
+          ...(signing.cwd !== undefined ? { cwd: signing.cwd } : {}),
+          ...(signing.env !== undefined ? { env: signing.env } : {}),
+          ...(signing.runSshKeygen !== undefined ? { runSshKeygen: signing.runSshKeygen } : {}),
+          ...(signing.readGitConfig !== undefined ? { readGitConfig: signing.readGitConfig } : {}),
+        });
+        let attestation: OperatorAttestation;
+        if (signing.allowedSignersPath !== undefined) {
+          attestation = verifyDetachedSshSignature(sig, {
+            expectedNamespace: SSH_JUDGMENT_NAMESPACE,
+            expectedHeadSha: head,
+            allowedSignersPath: signing.allowedSignersPath,
+            verifiedBy: isVerifiedCiContext(change, signing.env) ? 'ci' : 'local',
+            ...(signing.env !== undefined ? { env: signing.env } : {}),
+            ...(signing.runSshKeygen !== undefined ? { runSshKeygen: signing.runSshKeygen } : {}),
+          });
+          if (attestation.status !== 'verified') {
+            throw new Stop(
+              `SSH signature (${sig.key_fingerprint}) did not verify against governed allowed_signers`,
+              `SSH signature (${sig.key_fingerprint}) did not verify against governed allowed_signers (${signing.allowedSignersPath})`,
+            );
+          }
+        } else {
+          attestation = {
+            scheme: SSH_ATTESTATION_SCHEME,
+            namespace: SSH_JUDGMENT_NAMESPACE,
+            status: 'unverified',
+            verifiedBy: 'local',
+            keyFingerprint: sig.key_fingerprint,
+            principal: null,
+            payloadSha256: sig.payload_sha256,
+            headSha: head,
+          };
+        }
+        detachedSignature = {
+          path: join(tenant.root, 'attestations', `${rec.id}.sig.json`),
+          sig,
+          attestation,
+        };
+        finalItems.push({ ...rec, attestation });
+      } else {
+        finalItems.push(rec);
+      }
+    }
+    const found = [...own, ...finalItems];
     const step: CollectionStep = { kind: 'operator', id: actionId, at, runBy, found };
     let written;
     try {
@@ -127,7 +270,7 @@ export async function act(
       throw new Stop('core refused the action', message(e));
     }
     appendEntriesToLedgerFile(ledger.path, written);
-    done = { read, found, governed: roster.governed, map, seen, operator, written: written.length };
+    done = { read, found, governed: roster.governed, map, seen, operator, written: written.length, ...(detachedSignature !== undefined ? { detachedSignature } : {}) };
   } catch (e) {
     const outcome: LedgerOutcome = { outcome: 'refused', entries: 0, reason: loggedReason(e), head: ledger.read === null || ledger.read.errors.length > 0 ? null : headOf(ledger.read.entries) };
     const problems = [message(e)];
@@ -136,6 +279,15 @@ export async function act(
   }
 
   const problems: string[] = [];
+  let attestationPath: string | null = null;
+  if (done.detachedSignature !== undefined) {
+    try {
+      writeDetachedSignatureFile(done.detachedSignature.path, done.detachedSignature.sig);
+      attestationPath = done.detachedSignature.path;
+    } catch (e) {
+      problems.push(`the ledger was written, but the detached SSH signature wasn't saved: ${message(e)}`);
+    }
+  }
   const keep = new Set([done.operator, ...done.governed.roster.map((r) => r.actor)]);
   try {
     writeIdentityMap(tenant.identityMap, updatedMap(done.map, done.seen.seen, keep));
@@ -147,7 +299,15 @@ export async function act(
   const outcome: LedgerOutcome = { outcome: 'appended', entries: done.written, reason: null, head: headOf(after.entries) };
   logAction(outcome, items, problems);
   const notes = collectNotes(done.found, runBy, typed(done.read), done.operator);
-  const result = { ledgerPath: ledger.path, actionId, ledger: outcome, items, problems, notes };
+  const result = {
+    ledgerPath: ledger.path,
+    actionId,
+    ledger: outcome,
+    items,
+    problems,
+    notes,
+    ...(done.detachedSignature !== undefined ? { attestationPath, attestation: done.detachedSignature.attestation } : {}),
+  };
   const latestRun = log.entries.findLast((e): e is RunEntry => e.kind === 'run' && sameChange(e.change, change)) ?? null;
   if (skipReport) {
     return { ...result, markdown: null, logLine: logLine(latestRun) };

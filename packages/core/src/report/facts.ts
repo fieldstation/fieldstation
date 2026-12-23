@@ -428,6 +428,7 @@ export function ledgerFacts(read: ReadLedger) {
         coversWholeCriterion: j.coversWholeCriterion,
         independence: j.value === 'human-confirmed-in-scope' ? { value: independence.value, why: independence.why, support: independence.support } : null,
         runBy: declaredRunBy(j),
+        ...(j.attestation !== undefined ? { attestation: j.attestation } : {}),
         counts,
         sets,
         unmet,
@@ -611,7 +612,16 @@ export function ledgerFacts(read: ReadLedger) {
         partiallyAddressed: resolved.length > 0 && unresolvedParts.length > 0,
       };
     });
-  const riskAcceptanceOf = (r: TypedEntry<'risk-accepted'>): RiskAcceptance => ({ id: r.id, actor: r.actor, actorFacts: actFacts(r.actor, r), runBy: declaredRunBy(r), scope: r.scope, reason: r.reason, ref: ref(r) });
+  const riskAcceptanceOf = (r: TypedEntry<'risk-accepted'>): RiskAcceptance => ({
+    id: r.id,
+    actor: r.actor,
+    actorFacts: actFacts(r.actor, r),
+    runBy: declaredRunBy(r),
+    scope: r.scope,
+    reason: r.reason,
+    ref: ref(r),
+    ...(r.attestation !== undefined ? { attestation: r.attestation } : {}),
+  });
   /**
    * Who accepted an obligation's risk in the state: every acceptance it holds that it doesn't hold a retraction of, in
    * recording order. A later acceptance doesn't replace an earlier one: each stands (ADR 0010, 2026-10-20 amendment).

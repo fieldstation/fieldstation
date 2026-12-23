@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -411,5 +412,173 @@ describe("unified .fieldstation.json + fst link/judge/accept-risk/retract CLI", 
     );
     assert.equal(retracted.code, 0, retracted.stderr);
     assert.match(retracted.stderr, /retract appended/);
+
+    // 9. Optional SSH signing (`--sign`): refuses `--run-by agent --sign`, signs `fst judge` & `fst accept-risk`,
+    //    writes detached `.sig.json`, and keeps author-signed judgments rejected for sufficiency
+    const agentSign = await runCli([
+      "judge",
+      "acme/shop#5",
+      "--run-by",
+      "agent",
+      "--sign",
+      "--obligation",
+      obId,
+      "--value",
+      "needs-review",
+      "--scope",
+      "s",
+      "--reason",
+      "r",
+    ]);
+    assert.equal(agentSign.code, 2);
+    assert.match(agentSign.stderr, /SSH operator signing \(--sign\) requires --run-by person/);
+
+    // --allowed-signers and --bundle require --sign (no silent flag drop)
+    const orphanAllowed = await runCli([
+      "judge",
+      "acme/shop#5",
+      "--run-by",
+      "person",
+      "--allowed-signers",
+      "/tmp/allowed_signers",
+      "--obligation",
+      obId,
+      "--value",
+      "needs-review",
+      "--scope",
+      "s",
+      "--reason",
+      "r",
+    ]);
+    assert.equal(orphanAllowed.code, 2);
+    assert.match(orphanAllowed.stderr, /--allowed-signers requires --sign/);
+
+    const orphanBundle = await runCli([
+      "accept-risk",
+      "acme/shop#5",
+      "--run-by",
+      "person",
+      "--bundle",
+      "/tmp/bundle.json",
+      "--obligation",
+      obId,
+      "--scope",
+      "s",
+      "--reason",
+      "r",
+    ]);
+    assert.equal(orphanBundle.code, 2);
+    assert.match(orphanBundle.stderr, /--bundle requires --sign/);
+
+    const keyDir = join(dir, "ssh-keys");
+    mkdirSync(keyDir, { recursive: true });
+    const reviewerKeyPath = join(keyDir, "reviewer_ed25519");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", reviewerKeyPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const allowedSignersPath = join(keyDir, "allowed_signers");
+    writeFileSync(allowedSignersPath, `bob-reviewer ${readFileSync(`${reviewerKeyPath}.pub`, "utf8").trim()}\n`);
+
+    const signedJudge = await runCli(
+      [
+        "judge",
+        "acme/shop#5",
+        "--tenant",
+        tenantDir,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--run-by",
+        "person",
+        "--sign",
+        "--signing-key",
+        reviewerKeyPath,
+        "--allowed-signers",
+        allowedSignersPath,
+        "--obligation",
+        obId,
+        "--value",
+        "human-confirmed-in-scope",
+        "--scope",
+        "Signed independent verification of payment logic",
+        "--reason",
+        "Cryptographically attested with hardware/SSH key",
+        "--evidence",
+        "cr-5001",
+        "--covers-whole-criterion",
+        "--full",
+      ],
+      makeRuntime(REVIEWER, "2026-12-17T10:35:00Z", repoDir, 700),
+    );
+    assert.equal(signedJudge.code, 0, signedJudge.stderr);
+    assert.match(signedJudge.stderr, /SSH attestation: verified \(local, SHA256:[^,]+, principal bob-reviewer\)/);
+    assert.match(signedJudge.stdout, /SSH attestation: `verified` \(`local`, `SHA256:[^`]+`, principal `bob-reviewer`\)/);
+    const sigMatch = /-> (.+\.sig\.json)/.exec(signedJudge.stderr);
+    assert.ok(sigMatch !== null && existsSync(sigMatch[1]!), "detached signature file should be written under attestations/");
+
+    // Author-signed judgment still never grants independent human sufficiency
+    const authorSigned = await runCli(
+      [
+        "judge",
+        "acme/shop#5",
+        "--tenant",
+        tenantDir,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--run-by",
+        "person",
+        "--sign",
+        "--signing-key",
+        reviewerKeyPath,
+        "--allowed-signers",
+        allowedSignersPath,
+        "--obligation",
+        obId,
+        "--value",
+        "human-confirmed-in-scope",
+        "--scope",
+        "Author signed own PR",
+        "--reason",
+        "Hardware key does not override independence",
+        "--evidence",
+        "cr-5001",
+        "--covers-whole-criterion",
+        "--json",
+      ],
+      makeRuntime(AUTHOR, "2026-12-17T10:36:00Z", repoDir, 750),
+    );
+    assert.equal(authorSigned.code, 0, authorSigned.stderr);
+    assert.match(authorSigned.stderr, /PR author.*does not count/i);
+
+    // accept-risk --sign without --allowed-signers records honest `unverified` local attestation
+    const signedAccept = await runCli(
+      [
+        "accept-risk",
+        "acme/shop#5",
+        "--tenant",
+        tenantDir,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--run-by",
+        "person",
+        "--sign",
+        "--signing-key",
+        reviewerKeyPath,
+        "--obligation",
+        obId,
+        "--scope",
+        "Signed risk acceptance",
+        "--reason",
+        "Tracked in follow-up issue",
+      ],
+      makeRuntime(REVIEWER, "2026-12-17T10:37:00Z", repoDir, 800),
+    );
+    assert.equal(signedAccept.code, 0, signedAccept.stderr);
+    assert.match(signedAccept.stderr, /SSH attestation: unverified \(local, SHA256:/);
   });
 });

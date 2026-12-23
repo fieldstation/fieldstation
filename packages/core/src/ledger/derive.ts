@@ -1,3 +1,4 @@
+import { isCiVerifiedAttestationForCommit } from '../attestation/signature.ts';
 import type { Claim, EvidenceBasis, Provenance, RevisionApplicability } from '../evidence/dimensions.ts';
 import { sameCheck } from './attempts.ts';
 import type { Independence, Ref, SupportedDimensions, TypedEntry } from './entries.ts';
@@ -277,11 +278,32 @@ export function offeredEvidence(chain: readonly string[], inScope: readonly Snap
 }
 
 /**
+ * True only when an evidence-bundle entry represents a known, served PR head on `sha`
+ * AND carries a CI-verified `fieldstation-evidence/1` SSH attestation for `sha`.
+ * Keeps `ownValues`, `supportProblems`, and `gradeEvidenceBundle` strictly aligned
+ * with Hard Invariants #2 and #4.
+ */
+export function isCiVerifiedEvidenceBundle(e: TypedEntry<'evidence'>, sha: string): boolean {
+  return (
+    e.run.source === 'evidence-bundle' &&
+    e.run.prHeadServed === true &&
+    e.run.buildState === 'known' &&
+    e.run.sha === sha &&
+    isCiVerifiedAttestationForCommit(e.attestation, sha)
+  );
+}
+
+/**
  * ADR 0007, Evidence basis: an approved trusted check result when the entry records a trust rule it meets,
  * rechecked from its own fields; otherwise offered evidence is an artifact with a claim.
  */
 export function ownValues(e: TypedEntry<'evidence'>, sha: string): OwnValues {
-  const provenance = e.producer.identifiedBy === 'platform' ? 'established' : e.producer.identifiedBy === 'uploader' ? 'claimed' : 'unknown';
+  const provenance =
+    e.producer.identifiedBy === 'platform' || isCiVerifiedEvidenceBundle(e, sha)
+      ? 'established'
+      : e.producer.identifiedBy === 'uploader'
+        ? 'claimed'
+        : 'unknown';
   return { basis: meetsRecordedRule(e) ? 'approved-trusted-check-result' : 'artifact-with-claim', provenance, revision: revisionOf(e.ranOn, sha) };
 }
 

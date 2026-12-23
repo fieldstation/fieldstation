@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 
 import { gradeEvidenceBundle, runByValues, type BriefNames, type ChangeId, type Governance, type RunBy } from "@fieldstationsh/core";
 import {
+  ALLOWED_SIGNERS_ENV_VAR,
   acceptRisk,
   act,
   apiRoot,
@@ -36,6 +37,7 @@ import {
   publishPrBrief,
   randomHex12,
   readCollectionLogFile,
+  readEvidenceBundleFile,
   readFieldstationConfig,
   readGovernedFile,
   readIdentityMap,
@@ -46,6 +48,7 @@ import {
   sameChange,
   sendGet,
   utcNow,
+  type ActSigningOptions,
   type ArtifactAttachment,
   type CollectDeps,
   type Command,
@@ -57,6 +60,7 @@ import {
   type PublishFetch,
   type PublishGate,
   type RunEntry,
+  type SshKeygenRunner,
 } from "@fieldstationsh/github";
 
 import { AGENT_BRIEF_SCHEMA, formatLedgerOutput } from "./brief-format.ts";
@@ -85,6 +89,10 @@ export interface CliRuntime {
    * Never exposed via CLI flags or environment variables.
    */
   readonly publishConfirm?: (summary: PublishApprovalSummary) => Promise<boolean> | boolean;
+  /** Optional in-process ssh-keygen override for deterministic tests. */
+  readonly runSshKeygen?: SshKeygenRunner;
+  /** Optional in-process git config reader override for deterministic tests. */
+  readonly readGitConfig?: (key: string, cwd: string, env: Readonly<Record<string, string | undefined>>) => string | null;
   /** Opaque runtime overrides forwarded exclusively to the lazy-loaded `verify-command.ts`. */
   readonly verifyRuntime?: unknown;
   /** Opaque runtime overrides forwarded to `init-command.ts`. */
@@ -100,6 +108,7 @@ export interface CollectCommandArgs {
   readonly config: string | undefined;
   readonly governed: string | undefined;
   readonly bundles: readonly string[];
+  readonly allowedSigners?: string | undefined;
   readonly tier: OutputTier;
 }
 
@@ -117,6 +126,10 @@ export interface ActionCommandArgs {
   readonly runBy: RunBy;
   readonly tier: OutputTier;
   readonly command: Command;
+  readonly sign?: boolean;
+  readonly signingKey?: string | undefined;
+  readonly allowedSigners?: string | undefined;
+  readonly bundle?: string | undefined;
 }
 
 export interface PublishCommandArgs {
@@ -248,6 +261,7 @@ export function parseCollectCommand(argv: readonly string[]): CollectCommandArgs
     "--config": "one",
     "--governed": "one",
     "--bundle": "many",
+    "--allowed-signers": "one",
   });
   if ("error" in parsed) return parsed;
   return {
@@ -257,6 +271,7 @@ export function parseCollectCommand(argv: readonly string[]): CollectCommandArgs
     config: parsed.one("--config"),
     governed: parsed.one("--governed"),
     bundles: parsed.many("--bundle"),
+    allowedSigners: parsed.one("--allowed-signers"),
     tier: parsed.tier,
   };
 }
@@ -388,10 +403,30 @@ export function parseActionCommand(command: string, argv: readonly string[]): Ac
       "--reason": "one",
       "--evidence": "many",
       "--covers-whole-criterion": "switch",
+      "--sign": "switch",
+      "--signing-key": "one",
+      "--allowed-signers": "one",
+      "--bundle": "one",
     });
     if ("error" in parsed) return parsed;
     const runBy = parseRunBy(parsed.one("--run-by"));
     if (typeof runBy !== "string") return runBy;
+    const sign = parsed.has("--sign");
+    const signingKey = parsed.one("--signing-key");
+    const allowedSigners = parsed.one("--allowed-signers");
+    const bundle = parsed.one("--bundle");
+    if (signingKey !== undefined && !sign) {
+      return { error: "--signing-key requires --sign" };
+    }
+    if (allowedSigners !== undefined && !sign) {
+      return { error: "--allowed-signers requires --sign" };
+    }
+    if (bundle !== undefined && !sign) {
+      return { error: "--bundle requires --sign" };
+    }
+    if (sign && runBy !== "person") {
+      return { error: "SSH operator signing (--sign) requires --run-by person" };
+    }
     const obligation = parsed.one("--obligation");
     const value = parsed.one("--value");
     const scope = parsed.one("--scope");
@@ -409,6 +444,10 @@ export function parseActionCommand(command: string, argv: readonly string[]): Ac
       governed: parsed.one("--governed"),
       runBy,
       tier: parsed.tier,
+      sign,
+      signingKey,
+      allowedSigners,
+      bundle,
       command: judge({
         obligation,
         value: value as (typeof SUFFICIENCY_VALUES)[number],
@@ -426,10 +465,30 @@ export function parseActionCommand(command: string, argv: readonly string[]): Ac
       "--obligation": "one",
       "--scope": "one",
       "--reason": "one",
+      "--sign": "switch",
+      "--signing-key": "one",
+      "--allowed-signers": "one",
+      "--bundle": "one",
     });
     if ("error" in parsed) return parsed;
     const runBy = parseRunBy(parsed.one("--run-by"));
     if (typeof runBy !== "string") return runBy;
+    const sign = parsed.has("--sign");
+    const signingKey = parsed.one("--signing-key");
+    const allowedSigners = parsed.one("--allowed-signers");
+    const bundle = parsed.one("--bundle");
+    if (signingKey !== undefined && !sign) {
+      return { error: "--signing-key requires --sign" };
+    }
+    if (allowedSigners !== undefined && !sign) {
+      return { error: "--allowed-signers requires --sign" };
+    }
+    if (bundle !== undefined && !sign) {
+      return { error: "--bundle requires --sign" };
+    }
+    if (sign && runBy !== "person") {
+      return { error: "SSH operator signing (--sign) requires --run-by person" };
+    }
     const obligation = parsed.one("--obligation");
     const scope = parsed.one("--scope");
     const reason = parsed.one("--reason");
@@ -443,6 +502,10 @@ export function parseActionCommand(command: string, argv: readonly string[]): Ac
       governed: parsed.one("--governed"),
       runBy,
       tier: parsed.tier,
+      sign,
+      signingKey,
+      allowedSigners,
+      bundle,
       command: acceptRisk({ obligation, scope, reason }),
     };
   }
@@ -518,7 +581,26 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
   try {
     const deps: CollectDeps = runtime.collectDeps ?? { now: utcNow, random: randomHex12 };
     const bundlePaths = args.bundles.map((b) => resolve(cwd, b));
-    const r = await collect(args.change, tenant, governedInput, token, deps, args.tier === "full", true, bundlePaths);
+    const rawAllowedSigners = args.allowedSigners ?? env[ALLOWED_SIGNERS_ENV_VAR]?.trim();
+    const allowedSignersPath =
+      rawAllowedSigners !== undefined && rawAllowedSigners.length > 0
+        ? resolve(cwd, rawAllowedSigners)
+        : undefined;
+    const r = await collect(
+      args.change,
+      tenant,
+      governedInput,
+      token,
+      deps,
+      args.tier === "full",
+      true,
+      bundlePaths,
+      {
+        ...(allowedSignersPath !== undefined ? { allowedSignersPath } : {}),
+        env,
+        ...(runtime.runSshKeygen !== undefined ? { runSshKeygen: runtime.runSshKeygen } : {}),
+      },
+    );
     const { outcome, entries, reason } = r.ledger;
     warn(
       `${r.ledgerPath}: ${outcome}, ${entries} entr${entries === 1 ? "y" : "ies"} written (${r.runId})${reason === null ? "" : `: ${reason}`}`,
@@ -596,11 +678,47 @@ export async function runActionCommand(args: ActionCommandArgs, runtime: CliRunt
 
   try {
     const deps: CollectDeps = runtime.collectDeps ?? { now: utcNow, random: randomHex12 };
-    const r = await act(args.command, args.runBy, args.change, tenant, governedInput, token, deps, args.tier === "full", true);
+    let signing: ActSigningOptions | undefined;
+    if (args.sign) {
+      let bundleBinding: ActSigningOptions["bundleBinding"] = null;
+      if (args.bundle !== undefined) {
+        const bundle = readEvidenceBundleFile(resolve(cwd, args.bundle));
+        assertBundleMatchesChange(bundle, args.change);
+        bundleBinding = {
+          runId: bundle.run.id,
+          sha256: bundle.integrity.bundle_sha256,
+          headSha: bundle.change.head_sha,
+          checkedSha: bundle.change.checked_sha,
+          buildState: bundle.change.build_state,
+          prHeadServed: bundle.change.pr_head_served,
+        };
+      }
+      const rawAllowedSigners = args.allowedSigners ?? env[ALLOWED_SIGNERS_ENV_VAR]?.trim();
+      const allowedSignersPath =
+        rawAllowedSigners !== undefined && rawAllowedSigners.length > 0
+          ? resolve(cwd, rawAllowedSigners)
+          : undefined;
+      signing = {
+        sign: true,
+        ...(args.signingKey !== undefined ? { signingKey: args.signingKey } : {}),
+        ...(allowedSignersPath !== undefined ? { allowedSignersPath } : {}),
+        bundleBinding,
+        cwd,
+        env,
+        ...(runtime.runSshKeygen !== undefined ? { runSshKeygen: runtime.runSshKeygen } : {}),
+        ...(runtime.readGitConfig !== undefined ? { readGitConfig: runtime.readGitConfig } : {}),
+      };
+    }
+    const r = await act(args.command, args.runBy, args.change, tenant, governedInput, token, deps, args.tier === "full", true, signing);
     const { outcome, entries, reason } = r.ledger;
     warn(
       `${r.ledgerPath}: ${args.command.name} ${outcome}, ${entries} entr${entries === 1 ? "y" : "ies"} written (${r.actionId})${reason === null ? `: recorded ${r.items.join(", ")}` : `: ${reason}`}`,
     );
+    if (r.attestation !== undefined && r.attestation !== null) {
+      warn(
+        `SSH attestation: ${r.attestation.status} (${r.attestation.verifiedBy}, ${r.attestation.keyFingerprint}${r.attestation.principal !== null ? `, principal ${r.attestation.principal}` : ""})${r.attestationPath ? ` -> ${r.attestationPath}` : ""}`,
+      );
+    }
     for (const p of r.problems) if (p !== reason) warn(p);
     for (const n of r.notes) warn(n);
 

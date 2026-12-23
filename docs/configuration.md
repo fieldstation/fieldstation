@@ -134,6 +134,13 @@ To require biometric / hardware user presence (for example Touch ID, 1Password C
   On `get`, exit `44` or empty `stdout` means not found; exit `0` returns either `{"schema":"fieldstation-secret-helper/1","found":true,"value":"..."}` or plain text on `stdout`. Relative paths or helper errors fail closed without falling back to the OS keyring.
 - **`FIELDSTATION_GITHUB_TOKEN_HELPER=/abs/path/to/helper`** — gates local GitHub token resolution (`fst collect`, `fst publish --run-by person`, `fst triage`) behind an external executable (`shell: false`, zero arguments, 60 s timeout) that receives `{"schema":"fieldstation-token-helper/1","action":"get-github-token"}` on `stdin` and prints either a raw token or `{"schema":"fieldstation-token-helper/1","token":"..."}` on `stdout`. Relative paths or failures fail closed without falling back to `GITHUB_TOKEN` or `gh auth token`. (`--ci` always reads `GITHUB_TOKEN` directly.)
 
+### Optional SSH / Hardware Signing (`--sign` & `allowed_signers`)
+
+Fieldstation speaks standard OpenSSH signing (`ssh-keygen -Y sign` / `-Y verify`), working with YubiKey `ed25519-sk`, 1Password SSH Agent, macOS Secure Enclave (Secretive), and on-disk SSH keys via `SSH_AUTH_SOCK` or Git's `user.signingkey`:
+
+- **`FIELDSTATION_SIGNING_KEY`** (or `--signing-key <path-or-pubkey>`) — SSH public/private key file path or literal `key::ssh-ed25519 ...` string used by `fst judge --sign`, `fst accept-risk --sign`, and `fst triage --sign`. Falls back to `git config user.signingkey` when `gpg.format = ssh`.
+- **`FIELDSTATION_ALLOWED_SIGNERS`** (or `--allowed-signers <file>`) — governed OpenSSH `allowed_signers` file checked at the boundary by `fst collect --bundle` and `fst judge --sign` / `fst accept-risk --sign`. Use non-PII principal slugs (no emails or `@`-mentions) so verified ledger entries stay zero-PII. Detached signatures are stored as `0o600` JSON files (`bundle.sig.json` or `<tenant>/attestations/<id>.sig.json`).
+
 ---
 
 ## PR Claims Table (`claims-table-1`)

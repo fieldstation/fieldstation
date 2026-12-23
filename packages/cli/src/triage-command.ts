@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-import { gradeEvidenceBundle } from "@fieldstationsh/core";
+import { buildEvidenceSignaturePayload, gradeEvidenceBundle } from "@fieldstationsh/core";
 import {
   assertBundleMatchesChange,
   buildPublishApprovalSummary,
@@ -23,7 +23,9 @@ import {
   readLedgerFile,
   readLocalRun,
   resolveGitHubToken,
+  signPayloadWithSsh,
   utcNow,
+  writeDetachedSignatureFile,
   type PublishBriefResult,
 } from "@fieldstationsh/github";
 import {
@@ -50,6 +52,8 @@ export interface TriageCommandArgs {
   readonly tenantId: string | undefined;
   readonly openBrowser: boolean;
   readonly json: boolean;
+  readonly sign?: boolean;
+  readonly signingKey?: string | undefined;
 }
 
 export interface TriageRuntime {
@@ -68,6 +72,8 @@ export function parseTriageCommand(argv: readonly string[]): TriageCommandArgs |
   let tenantId: string | undefined;
   let openBrowser = true;
   let json = false;
+  let sign = false;
+  let signingKey: string | undefined;
 
   const takeValue = (i: number, flag: string): { value: string; next: number } | { error: string } => {
     const val = argv[i + 1];
@@ -83,6 +89,14 @@ export function parseTriageCommand(argv: readonly string[]): TriageCommandArgs |
       openBrowser = false;
     } else if (arg === "--json") {
       json = true;
+    } else if (arg === "--sign") {
+      sign = true;
+    } else if (arg === "--signing-key") {
+      if (signingKey !== undefined) return { error: "Duplicate flag: --signing-key" };
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      signingKey = r.value;
+      i = r.next;
     } else if (arg === "--tenant") {
       if (tenantDir !== undefined) return { error: "Duplicate flag: --tenant" };
       const r = takeValue(i, arg);
@@ -104,11 +118,15 @@ export function parseTriageCommand(argv: readonly string[]): TriageCommandArgs |
     }
   }
 
-  if (runId === undefined) {
-    return { error: "Usage: fst triage <run-id> [--tenant <dir>] [--tenant-id <id>] [--no-open] [--json]" };
+  if (signingKey !== undefined && !sign) {
+    return { error: "--signing-key requires --sign" };
   }
 
-  return { runId, tenantDir, tenantId, openBrowser, json };
+  if (runId === undefined) {
+    return { error: "Usage: fst triage <run-id> [--tenant <dir>] [--tenant-id <id>] [--sign] [--signing-key <key>] [--no-open] [--json]" };
+  }
+
+  return { runId, tenantDir, tenantId, openBrowser, json, sign, signingKey };
 }
 
 function openSystemBrowser(url: string): void {
@@ -195,6 +213,13 @@ function checkGitHubAuthForPreview(
   }
 }
 
+type SignedBundleSummary = {
+  readonly path: string;
+  readonly keyFingerprint: string;
+  readonly payloadSha256: string;
+  readonly bundleSha256: string;
+};
+
 function createTriagePublishHandler(
   args: TriageCommandArgs,
   tenantRoot: string,
@@ -202,6 +227,7 @@ function createTriagePublishHandler(
   withheldCount: number,
   env: Readonly<Record<string, string | undefined>>,
   runtime: CliRuntime,
+  signBundle?: (bundle: ReturnType<typeof readLocalRun>["bundle"]) => SignedBundleSummary,
 ): TriagePublishHandler {
   const preview = (bundle: ReturnType<typeof readLocalRun>["bundle"]): TriagePublishPreview => {
     const pr = `${bundle.change.repo}#${bundle.change.pr}`;
@@ -359,6 +385,10 @@ function createTriagePublishHandler(
       );
     }
 
+    if (args.sign && signBundle !== undefined) {
+      signBundle(freshRun.bundle);
+    }
+
     // Resolve the GitHub token ONCE after the human clicked Confirm so a user-presence
     // token helper (Touch ID / 1Password) prompts only once across ingest + publish.
     const resolvedToken = (runtime.resolveToken ?? resolveGitHubToken)(env);
@@ -472,10 +502,34 @@ export async function runTriageCommand(
   const ingestedBundleSha256 = readIngestedBundleSha(tenantRoot, localRun.bundle);
   const bundleDisplayPath = displayBundlePath(cwd, localRun.bundlePath);
   const withheldCount = localRun.withheldCount;
+  let lastSigned: SignedBundleSummary | null = null;
+  const signBundleOnce = (bundle: ReturnType<typeof readLocalRun>["bundle"]): SignedBundleSummary => {
+    if (lastSigned !== null && lastSigned.bundleSha256 === bundle.integrity.bundle_sha256) {
+      return lastSigned;
+    }
+    const sigPayload = buildEvidenceSignaturePayload(bundle, actorId, now());
+    const detached = signPayloadWithSsh(sigPayload, {
+      ...(args.signingKey !== undefined ? { signingKey: args.signingKey } : {}),
+      cwd,
+      env,
+      ...(runtime.runSshKeygen !== undefined ? { runSshKeygen: runtime.runSshKeygen } : {}),
+      ...(runtime.readGitConfig !== undefined ? { readGitConfig: runtime.readGitConfig } : {}),
+    });
+    const sigPath = join(localRun.runDir, "bundle.sig.json");
+    writeDetachedSignatureFile(sigPath, detached);
+    lastSigned = {
+      path: sigPath,
+      keyFingerprint: detached.key_fingerprint,
+      payloadSha256: detached.payload_sha256,
+      bundleSha256: bundle.integrity.bundle_sha256,
+    };
+    return lastSigned;
+  };
+
   const publishHandler =
     localRun.bundle.change.host === "local"
       ? undefined
-      : createTriagePublishHandler(args, tenantRoot, localRun.captures.length, withheldCount, env, runtime);
+      : createTriagePublishHandler(args, tenantRoot, localRun.captures.length, withheldCount, env, runtime, signBundleOnce);
 
   let handle: TriageServerHandle;
   try {
@@ -521,6 +575,21 @@ export async function runTriageCommand(
     const result = await handle.done;
     const grade = gradeEvidenceBundle(result.bundle, result.bundle.change.head_sha);
 
+    let signedBundle: { readonly path: string; readonly keyFingerprint: string; readonly payloadSha256: string } | null = null;
+    // Never sign an aborted triage session (Ctrl+C / SIGTERM closes with `finishedBy: "closed"`).
+    if (args.sign && result.finishedBy === "user") {
+      try {
+        const s = signBundleOnce(result.bundle);
+        signedBundle = {
+          path: s.path,
+          keyFingerprint: s.keyFingerprint,
+          payloadSha256: s.payloadSha256,
+        };
+      } catch (e) {
+        return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
+      }
+    }
+
     if (args.json) {
       return {
         code: 0,
@@ -533,6 +602,7 @@ export async function runTriageCommand(
           grade,
           bundlePath: localRun.bundlePath,
           published: result.published,
+          ...(signedBundle !== null ? { signature: signedBundle } : {}),
         }, null, 2)}\n`,
         stderr: "",
       };
@@ -581,6 +651,7 @@ export async function runTriageCommand(
         `Triage finished for \`${args.runId}\` (${result.decisionsUpdated} decision(s) recorded).`,
         `- **Claim:** \`${grade.claim}\` · **Provenance:** \`${grade.provenance}\` · **Sufficiency:** \`${grade.sufficiency}\``,
         `- **Bundle SHA-256:** \`${result.bundle.integrity.bundle_sha256.slice(0, 12)}\``,
+        ...(signedBundle !== null ? [`- **SSH signature:** \`${signedBundle.keyFingerprint}\` (\`${displayBundlePath(cwd, signedBundle.path)}\`)`] : []),
         ...publishedLines,
         ...(nextCmd !== null ? [`- **Next (human-gated):** \`${nextCmd}\``] : []),
       ].join("\n") + "\n",
