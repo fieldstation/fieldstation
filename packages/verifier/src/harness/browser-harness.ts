@@ -163,6 +163,8 @@ export interface NavigateResult {
   readonly build: BuildReading;
   /** Whether the final document origin after redirects belongs to `allowedOrigins`. */
   readonly finalOriginAllowed?: boolean;
+  /** True when a credentialed navigation was redirected to a same-origin sign-in wall. */
+  readonly redirectedToLoginWall?: boolean;
 }
 
 export interface BrowserDriver {
@@ -246,9 +248,21 @@ function buildStorageSeedScript(
 })();`;
 }
 
-/** Detects whether a credentialed navigation was rejected by the server (401/403 or off-origin SSO redirect). */
+const SAME_ORIGIN_LOGIN_PATH_RE =
+  /(?:^|\/)(?:wp-login\.php|login|signin|sign-in|log-in|session\/new|auth\/login|sso\/login|account\/login)(?:\/|$)/i;
+
+function normalizePathname(rawUrl: string): string | null {
+  try {
+    const p = new URL(rawUrl).pathname;
+    return p.length > 1 && p.endsWith("/") ? p.slice(0, -1) : p;
+  } catch {
+    return null;
+  }
+}
+
+/** Detects whether a credentialed navigation was rejected by the server (401/403, off-origin SSO redirect, or same-origin sign-in wall redirect). */
 export function detectSessionRejection(
-  nav: Pick<NavigateResult, "url" | "status" | "finalOriginAllowed">,
+  nav: Pick<NavigateResult, "url" | "status" | "finalOriginAllowed" | "redirectedToLoginWall">,
 ): { readonly rejected: boolean; readonly reason: string | null } {
   if (nav.status === 401 || nav.status === 403) {
     return {
@@ -262,6 +276,13 @@ export function detectSessionRejection(
     return {
       rejected: true,
       reason: `Session rejected: redirected to ${label} (outside allowlisted origins)`,
+    };
+  }
+  if (nav.redirectedToLoginWall === true) {
+    const landedPath = normalizePathname(nav.url) ?? "sign-in page";
+    return {
+      rejected: true,
+      reason: `Session rejected: redirected to same-origin sign-in page (${landedPath})`,
     };
   }
   return { rejected: false, reason: null };
@@ -361,12 +382,14 @@ export class CredentialBlindHarness implements BrowserDriver {
           `Refusing to inject session cookie ${JSON.stringify(cookie.name)} for non-allowlisted origin ${origin}`,
         );
       }
+      const parsedCookieUrl = new URL(cookie.url);
       const setRes = await this.#transport.send(
         "Network.setCookie",
         {
           name: cookie.name,
           value: cookie.value,
           url: cookie.url,
+          path: parsedCookieUrl.pathname || "/",
           httpOnly: cookie.httpOnly ?? true,
           secure: cookie.secure ?? cookie.url.startsWith("https://"),
           sameSite: cookie.sameSite ?? "Lax",
@@ -681,6 +704,31 @@ export class CredentialBlindHarness implements BrowserDriver {
     }
 
     const finalOriginAllowed = this.#access.isAllowedOrigin(this.#currentUrl);
+    let redirectedToLoginWall = false;
+    if (finalOriginAllowed && this.#access.hiddenCredentialCount > 0) {
+      const requestedPath = normalizePathname(parsed.href);
+      const landedPath = normalizePathname(this.#currentUrl);
+      if (requestedPath !== null && landedPath !== null && landedPath !== requestedPath) {
+        if (SAME_ORIGIN_LOGIN_PATH_RE.test(landedPath)) {
+          redirectedToLoginWall = true;
+        } else {
+          const hasVisiblePassword = await this.#evalValue<boolean>(
+            `(() => {
+              const inputs = Array.from(document.querySelectorAll('input[type="password"]'));
+              return inputs.some((el) => {
+                if (el.disabled) return false;
+                const style = typeof getComputedStyle === "function" ? getComputedStyle(el) : null;
+                if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+                return el.getClientRects().length > 0;
+              });
+            })()`,
+          ).catch(() => false);
+          if (hasVisiblePassword === true) {
+            redirectedToLoginWall = true;
+          }
+        }
+      }
+    }
     const safeReturnedUrl = finalOriginAllowed
       ? this.#redactor.redactUrl(this.#currentUrl)
       : normalizeOrigin(this.#currentUrl);
@@ -697,6 +745,7 @@ export class CredentialBlindHarness implements BrowserDriver {
       status: this.#lastNavStatus,
       build,
       finalOriginAllowed,
+      ...(redirectedToLoginWall ? { redirectedToLoginWall: true } : {}),
     };
   }
 
@@ -1015,7 +1064,6 @@ export class CredentialBlindHarness implements BrowserDriver {
         .send(
           "Storage.getCookies",
           this.#browserContextId !== null ? { browserContextId: this.#browserContextId } : {},
-          this.#sessionId,
         )
         .catch(() => undefined)) ??
       (await this.#transport

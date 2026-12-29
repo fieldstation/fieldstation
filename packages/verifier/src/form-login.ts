@@ -200,10 +200,150 @@ async function focusAndFillViaCdp(
   ).catch(() => {});
 }
 
+function buildProbeExpr(selector: string | null): string {
+  const selLit = selector !== null ? JSON.stringify(selector) : "null";
+  return `(() => ({
+    origin: typeof location === "object" && location ? String(location.origin ?? "") : "",
+    href: typeof location === "object" && location ? String(location.href ?? "") : "",
+    selectorPresent: ${selLit} === null ? true : (typeof document === "object" && document ? document.querySelector(${selLit}) !== null : false),
+  }))()`;
+}
+
+async function probePage(
+  transport: CdpTransport,
+  sessionId: string,
+  selector: string | null,
+): Promise<{ origin: string; href: string; selectorPresent: boolean } | undefined> {
+  const raw = await evalValue<{
+    origin?: unknown;
+    href?: unknown;
+    selectorPresent?: unknown;
+  }>(transport, sessionId, buildProbeExpr(selector)).catch(() => undefined);
+  if (raw === undefined) return undefined;
+  return {
+    origin: typeof raw.origin === "string" ? normalizeOrigin(raw.origin) : "null",
+    href: typeof raw.href === "string" ? raw.href : "",
+    selectorPresent: raw.selectorPresent === true,
+  };
+}
+
+async function clickSubmitSelector(
+  transport: CdpTransport,
+  sessionId: string,
+  submitSelector: string,
+): Promise<void> {
+  const submitSelLit = JSON.stringify(submitSelector);
+  const clicked = await evalValue<boolean>(
+    transport,
+    sessionId,
+    `(() => {
+      const el = document.querySelector(${submitSelLit});
+      if (!el) return false;
+      const tag = el.tagName ? el.tagName.toUpperCase() : "";
+      if (tag === "META" || tag === "SCRIPT" || tag === "STYLE" || tag === "LINK") return false;
+      if (el.disabled) return false;
+      el.scrollIntoView({ block: "center", inline: "center" });
+      el.click();
+      return true;
+    })()`,
+  );
+  if (clicked !== true) {
+    throw new FormLoginError(
+      "selector-not-found",
+      `Form login submit selector ${JSON.stringify(submitSelector)} was not found or is disabled`,
+    );
+  }
+}
+
+async function waitForNextStepSelector(options: {
+  readonly transport: CdpTransport;
+  readonly sessionId: string;
+  readonly allowedSet: ReadonlySet<string>;
+  readonly selector: string;
+  readonly fieldLabel: string;
+  readonly getLastDocStatus: ExecuteFormLoginOptions["getLastDocStatus"];
+  readonly deadline: number;
+  readonly pollIntervalMs: number;
+}): Promise<void> {
+  const selLit = JSON.stringify(options.selector);
+  const checkExpr = `(() => {
+    const origin = typeof location === "object" && location ? String(location.origin ?? "") : "";
+    const el = typeof document === "object" && document ? document.querySelector(${selLit}) : null;
+    if (!el) return { origin, editable: false };
+    const tag = el.tagName ? el.tagName.toUpperCase() : "";
+    const editable =
+      (tag === "INPUT" || tag === "TEXTAREA") &&
+      !(tag === "INPUT" && String(el.type || "").toLowerCase() === "hidden") &&
+      !el.disabled &&
+      !el.readOnly;
+    return { origin, editable };
+  })()`;
+
+  while (Date.now() <= options.deadline) {
+    const doc = options.getLastDocStatus();
+    if (doc.status !== null && (doc.status === 401 || doc.status === 403 || doc.status >= 400)) {
+      throw new FormLoginError(
+        doc.status === 401 || doc.status === 403 ? "auth-rejected" : "navigation-failed",
+        `Form sign-in was rejected by server (HTTP ${doc.status})`,
+      );
+    }
+    const docOrigin = doc.url !== "" ? normalizeOrigin(doc.url) : "null";
+    if (docOrigin !== "null" && !options.allowedSet.has(docOrigin)) {
+      throw new FormLoginError(
+        "auth-rejected",
+        `Form sign-in redirected to non-allowlisted origin ${docOrigin}`,
+      );
+    }
+
+    const res = await evalValue<{ origin?: unknown; editable?: unknown }>(
+      options.transport,
+      options.sessionId,
+      checkExpr,
+    ).catch(() => undefined);
+    if (res !== undefined) {
+      const obsOrigin = typeof res.origin === "string" ? normalizeOrigin(res.origin) : "null";
+      if (obsOrigin !== "null" && !options.allowedSet.has(obsOrigin)) {
+        throw new FormLoginError(
+          "auth-rejected",
+          `Form sign-in redirected to non-allowlisted origin ${obsOrigin}`,
+        );
+      }
+      if (options.allowedSet.has(obsOrigin) && res.editable === true) {
+        return;
+      }
+    } else {
+      // Fallback for minimal mock transports that only implement `selectorPresent` probes
+      const probe = await probePage(options.transport, options.sessionId, options.selector);
+      if (probe !== undefined) {
+        if (probe.origin !== "null" && !options.allowedSet.has(probe.origin)) {
+          throw new FormLoginError(
+            "auth-rejected",
+            `Form sign-in redirected to non-allowlisted origin ${probe.origin}`,
+          );
+        }
+        if (options.allowedSet.has(probe.origin) && probe.selectorPresent) {
+          return;
+        }
+      }
+    }
+
+    if (Date.now() >= options.deadline) break;
+    await new Promise<void>((r) =>
+      setTimeout(r, Math.min(options.pollIntervalMs, Math.max(10, options.deadline - Date.now()))),
+    );
+  }
+
+  throw new FormLoginError(
+    "selector-not-found",
+    `Form login ${options.fieldLabel} selector ${JSON.stringify(options.selector)} did not appear on an allowlisted origin after submitting the previous step`,
+  );
+}
+
 /**
  * Executes a declarative HTML form sign-in step on an already-started CDP session.
- * Fails closed on any missing selector, 401/403/4xx/5xx response, off-origin redirect,
- * or missing post-login indicator.
+ * Supports single-step forms as well as multi-step flows (username -> password,
+ * credentials -> TOTP 2FA). Fails closed on any missing selector, 401/403/4xx/5xx
+ * response, off-origin redirect, or missing post-login indicator.
  */
 export async function executeFormLoginStep(
   options: ExecuteFormLoginOptions,
@@ -285,6 +425,7 @@ export async function executeFormLoginStep(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_FORM_LOGIN_TIMEOUT_MS;
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_FORM_LOGIN_POLL_MS;
+  const deadline = Date.now() + timeoutMs;
 
   // 1. Navigate to the login page on the allowlisted origin (arm load waiter BEFORE Page.navigate).
   options.resetLastDocStatus();
@@ -323,7 +464,18 @@ export async function executeFormLoginStep(
     );
   }
 
-  // 2. Fill username, password, optional TOTP (generated fresh right before fill), and optional extra fields via CDP Input.insertText.
+  const assertCurrentOriginAllowed = async (): Promise<void> => {
+    const probe = await probePage(options.transport, options.sessionId, null);
+    if (probe !== undefined && probe.origin !== "null" && !allowedSet.has(probe.origin)) {
+      throw new FormLoginError(
+        "auth-rejected",
+        `Form sign-in redirected to non-allowlisted origin ${probe.origin}`,
+      );
+    }
+  };
+
+  // 2. Fill username, then try filling password directly (single-step fast path).
+  //    If passwordSelector is not yet present on step 1, submit step 1 and wait for the password step.
   await focusAndFillViaCdp(
     options.transport,
     options.sessionId,
@@ -331,75 +483,126 @@ export async function executeFormLoginStep(
     "username",
     options.credentials.username,
   );
-  await focusAndFillViaCdp(
-    options.transport,
-    options.sessionId,
-    options.config.passwordSelector,
-    "password",
-    options.credentials.password,
-  );
-  if (options.config.totpSelector !== undefined && options.credentials.totpSecret) {
-    const nowMs = options.now !== undefined ? Date.parse(options.now()) : Date.now();
-    const totpCode = generateTotp(options.credentials.totpSecret, nowMs);
-    options.registerSecrets([totpCode]);
+
+  const filledExtras = new Set<string>();
+  const tryFillExtra = async (ef: { readonly name: string; readonly selector: string; readonly value: string }): Promise<boolean> => {
+    if (filledExtras.has(ef.name)) return true;
+    try {
+      await focusAndFillViaCdp(
+        options.transport,
+        options.sessionId,
+        ef.selector,
+        `extra field ${ef.name}`,
+        ef.value,
+      );
+      filledExtras.add(ef.name);
+      return true;
+    } catch (err) {
+      if (err instanceof FormLoginError && err.code === "selector-not-found") return false;
+      throw err;
+    }
+  };
+
+  try {
     await focusAndFillViaCdp(
       options.transport,
       options.sessionId,
-      options.config.totpSelector,
-      "TOTP",
-      totpCode,
+      options.config.passwordSelector,
+      "password",
+      options.credentials.password,
     );
-  }
-  for (const ef of extraFieldsToFill) {
+  } catch (err) {
+    if (!(err instanceof FormLoginError) || err.code !== "selector-not-found") throw err;
+    for (const ef of extraFieldsToFill) await tryFillExtra(ef);
+    options.resetLastDocStatus();
+    await clickSubmitSelector(options.transport, options.sessionId, options.config.submitSelector);
+    await waitForNextStepSelector({
+      transport: options.transport,
+      sessionId: options.sessionId,
+      allowedSet,
+      selector: options.config.passwordSelector,
+      fieldLabel: "password",
+      getLastDocStatus: options.getLastDocStatus,
+      deadline,
+      pollIntervalMs,
+    });
+    await assertCurrentOriginAllowed();
     await focusAndFillViaCdp(
       options.transport,
       options.sessionId,
-      ef.selector,
-      `extra field ${ef.name}`,
-      ef.value,
+      options.config.passwordSelector,
+      "password",
+      options.credentials.password,
     );
   }
 
-  const postSelLit = postLoginSelector !== null ? JSON.stringify(postLoginSelector) : "null";
-  const probeExpr = `(() => ({
-    origin: typeof location === "object" && location ? String(location.origin ?? "") : "",
-    href: typeof location === "object" && location ? String(location.href ?? "") : "",
-    selectorPresent: ${postSelLit} === null ? true : (typeof document === "object" && document ? document.querySelector(${postSelLit}) !== null : false),
-  }))()`;
-  const preSubmitProbe = await evalValue<{ href?: unknown; selectorPresent?: unknown }>(
-    options.transport,
-    options.sessionId,
-    probeExpr,
-  ).catch(() => undefined);
-  const preSubmitHref = typeof preSubmitProbe?.href === "string" ? preSubmitProbe.href : parsedLoginUrl.href;
+  for (const ef of extraFieldsToFill) await tryFillExtra(ef);
+
+  // 3. Optional TOTP (same page OR 2nd-step challenge page after submitting username+password).
+  if (options.config.totpSelector !== undefined && options.credentials.totpSecret) {
+    const nowMs1 = options.now !== undefined ? Date.parse(options.now()) : Date.now();
+    const totpCode1 = generateTotp(options.credentials.totpSecret, nowMs1);
+    options.registerSecrets([totpCode1]);
+    try {
+      await focusAndFillViaCdp(
+        options.transport,
+        options.sessionId,
+        options.config.totpSelector,
+        "TOTP",
+        totpCode1,
+      );
+    } catch (err) {
+      if (!(err instanceof FormLoginError) || err.code !== "selector-not-found") throw err;
+      options.resetLastDocStatus();
+      await clickSubmitSelector(options.transport, options.sessionId, options.config.submitSelector);
+      await waitForNextStepSelector({
+        transport: options.transport,
+        sessionId: options.sessionId,
+        allowedSet,
+        selector: options.config.totpSelector,
+        fieldLabel: "TOTP",
+        getLastDocStatus: options.getLastDocStatus,
+        deadline,
+        pollIntervalMs,
+      });
+      await assertCurrentOriginAllowed();
+      for (const ef of extraFieldsToFill) await tryFillExtra(ef);
+      const nowMs2 = options.now !== undefined ? Date.parse(options.now()) : Date.now();
+      const totpCode2 = generateTotp(options.credentials.totpSecret, nowMs2);
+      options.registerSecrets([totpCode2]);
+      await focusAndFillViaCdp(
+        options.transport,
+        options.sessionId,
+        options.config.totpSelector,
+        "TOTP",
+        totpCode2,
+      );
+    }
+  }
+
+  // Fail closed if any configured extra field was never found on any step.
+  for (const ef of extraFieldsToFill) {
+    if (!filledExtras.has(ef.name)) {
+      await focusAndFillViaCdp(
+        options.transport,
+        options.sessionId,
+        ef.selector,
+        `extra field ${ef.name}`,
+        ef.value,
+      );
+      filledExtras.add(ef.name);
+    }
+  }
+
+  const preSubmitProbe = await probePage(options.transport, options.sessionId, postLoginSelector);
+  const preSubmitHref = preSubmitProbe?.href || parsedLoginUrl.href;
   const postSelectorAlreadyPresent =
     postLoginSelector !== null && preSubmitProbe?.selectorPresent === true;
 
-  // 3. Submit the form and verify an actual post-submit transition to the configured post-login indicator.
+  // 4. Submit final step and verify an actual post-submit transition to the configured post-login indicator.
   options.resetLastDocStatus();
-  const submitSelLit = JSON.stringify(options.config.submitSelector);
-  const clicked = await evalValue<boolean>(
-    options.transport,
-    options.sessionId,
-    `(() => {
-      const el = document.querySelector(${submitSelLit});
-      if (!el) return false;
-      const tag = el.tagName ? el.tagName.toUpperCase() : "";
-      if (tag === "META" || tag === "SCRIPT" || tag === "STYLE" || tag === "LINK") return false;
-      if (el.disabled) return false;
-      el.scrollIntoView({ block: "center", inline: "center" });
-      el.click();
-      return true;
-    })()`,
-  );
-  if (clicked !== true) {
-    throw new FormLoginError(
-      "selector-not-found",
-      `Form login submit selector ${JSON.stringify(options.config.submitSelector)} was not found or is disabled`,
-    );
-  }
+  await clickSubmitSelector(options.transport, options.sessionId, options.config.submitSelector);
 
-  const deadline = Date.now() + timeoutMs;
   while (Date.now() <= deadline) {
     const doc = options.getLastDocStatus();
     if (doc.status !== null && (doc.status === 401 || doc.status === 403 || doc.status >= 400)) {
@@ -416,30 +619,24 @@ export async function executeFormLoginStep(
       );
     }
 
-    const probe = await evalValue<{
-      origin?: unknown;
-      href?: unknown;
-      selectorPresent?: unknown;
-    }>(options.transport, options.sessionId, probeExpr).catch(() => undefined);
+    const probe = await probePage(options.transport, options.sessionId, postLoginSelector);
 
     if (probe !== undefined) {
-      const probeOrigin = typeof probe.origin === "string" ? normalizeOrigin(probe.origin) : "null";
-      const probeHref = typeof probe.href === "string" ? probe.href : "";
-      if (probeOrigin !== "null" && !allowedSet.has(probeOrigin)) {
+      if (probe.origin !== "null" && !allowedSet.has(probe.origin)) {
         throw new FormLoginError(
           "auth-rejected",
-          `Form sign-in redirected to non-allowlisted origin ${probeOrigin}`,
+          `Form sign-in redirected to non-allowlisted origin ${probe.origin}`,
         );
       }
-      const originOk = allowedSet.has(probeOrigin);
-      const urlOk = postLoginPrefix === null || matchesPostLoginUrl(probeHref, postLoginPrefix);
-      const selOk = postLoginSelector === null || probe.selectorPresent === true;
+      const originOk = allowedSet.has(probe.origin);
+      const urlOk = postLoginPrefix === null || matchesPostLoginUrl(probe.href, postLoginPrefix);
+      const selOk = postLoginSelector === null || probe.selectorPresent;
       const observedTransition =
         doc.status !== null ||
-        probeHref !== preSubmitHref ||
-        (postLoginSelector !== null && !postSelectorAlreadyPresent && probe.selectorPresent === true);
+        probe.href !== preSubmitHref ||
+        (postLoginSelector !== null && !postSelectorAlreadyPresent && probe.selectorPresent);
       if (originOk && urlOk && selOk && observedTransition) {
-        return { finalOrigin: probeOrigin, status: doc.status };
+        return { finalOrigin: probe.origin, status: doc.status };
       }
     }
 

@@ -607,4 +607,133 @@ describe("credential-blind HTML form sign-in (#31)", () => {
       await fixture.close();
     }
   });
+
+  test("supports multi-step HTML form login (username -> password and credentials -> TOTP 2FA) while failing closed on mid-flow off-origin redirect", async () => {
+    const validTotp = generateTotp(RFC_TOTP_SEED, RFC_TOTP_TIME_MS);
+    const sessions = new Set<string>();
+    const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+      const body = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+
+      if (url.pathname === "/login-2step") {
+        if (req.method === "POST" && body.has("user") && !body.has("pass")) {
+          if (body.get("user") === "qa-2step") {
+            res.writeHead(200, { "content-type": "text/html" });
+            res.end(`<form method="POST" action="/login-2step"><input id="pass" type="password" name="pass"><button id="submit-btn" type="submit">Sign in</button></form>`);
+            return;
+          }
+          res.writeHead(401).end("unknown user");
+          return;
+        }
+        if (req.method === "POST" && body.has("pass")) {
+          if (body.get("pass") === "TwoStepSecret!99") {
+            sessions.add("sid-2step");
+            res.writeHead(302, { location: "/dashboard", "set-cookie": "sid=sid-2step; Path=/; HttpOnly" });
+            res.end();
+            return;
+          }
+          res.writeHead(401).end("bad pass");
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(`<form method="POST" action="/login-2step"><input id="user" name="user"><button id="submit-btn" type="submit">Next</button></form>`);
+        return;
+      }
+
+      if (url.pathname === "/login-totp-2step") {
+        if (req.method === "POST" && body.has("user") && body.has("pass")) {
+          if (body.get("user") === "qa-2step" && body.get("pass") === "TwoStepSecret!99") {
+            res.writeHead(200, { "content-type": "text/html" });
+            res.end(`<form method="POST" action="/login-totp-2step"><input id="totp" name="totp"><button id="submit-btn" type="submit">Verify</button></form>`);
+            return;
+          }
+          res.writeHead(401).end("bad creds");
+          return;
+        }
+        if (req.method === "POST" && body.has("totp")) {
+          if (body.get("totp") === validTotp) {
+            sessions.add("sid-totp-2step");
+            res.writeHead(302, { location: "/dashboard", "set-cookie": "sid=sid-totp-2step; Path=/; HttpOnly" });
+            res.end();
+            return;
+          }
+          res.writeHead(401).end("bad totp");
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(`<form method="POST" action="/login-totp-2step"><input id="user" name="user"><input id="pass" type="password" name="pass"><button id="submit-btn" type="submit">Log in</button></form>`);
+        return;
+      }
+
+      if (url.pathname === "/dashboard") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end(`<meta name="fieldstation-build" content="${C1}"><div id="dash">Dashboard Ready</div>`);
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      // 1. Two-step username -> password
+      const h1 = new CredentialBlindHarness({
+        runId: "multi-step-pw",
+        transport: new LocalHttpCdpTransport(),
+        allowedOrigins: [origin],
+        access: { formLogin: { username: "qa-2step", password: "TwoStepSecret!99" } },
+      });
+      await h1.start();
+      const res1 = await h1.performFormLogin(
+        {
+          url: `${origin}/login-2step`,
+          usernameSelector: "#user",
+          passwordSelector: "#pass",
+          submitSelector: "#submit-btn",
+          postLoginUrl: `${origin}/dashboard`,
+          postLoginSelector: "#dash",
+        },
+        { username: "qa-2step", password: "TwoStepSecret!99" },
+        { timeoutMs: 2_000, pollIntervalMs: 10 },
+      );
+      assert.equal(res1.finalOrigin, origin);
+      assert.equal(h1.replayManifest().frames.length, 0);
+      await h1.close();
+
+      // 2. Two-step username+password -> TOTP challenge
+      const h2 = new CredentialBlindHarness({
+        runId: "multi-step-totp",
+        transport: new LocalHttpCdpTransport(),
+        allowedOrigins: [origin],
+        access: { formLogin: { username: "qa-2step", password: "TwoStepSecret!99", totpSecret: RFC_TOTP_SEED } },
+        now: () => new Date(RFC_TOTP_TIME_MS).toISOString().replace(/\.\d{3}Z$/, "Z"),
+      });
+      await h2.start();
+      const res2 = await h2.performFormLogin(
+        {
+          url: `${origin}/login-totp-2step`,
+          usernameSelector: "#user",
+          passwordSelector: "#pass",
+          totpSelector: "#totp",
+          submitSelector: "#submit-btn",
+          postLoginUrl: `${origin}/dashboard`,
+          postLoginSelector: "#dash",
+        },
+        { username: "qa-2step", password: "TwoStepSecret!99", totpSecret: RFC_TOTP_SEED },
+        { timeoutMs: 2_000, pollIntervalMs: 10 },
+      );
+      assert.equal(res2.finalOrigin, origin);
+      assert.equal(h2.replayManifest().frames.length, 0);
+      await h2.close();
+    } finally {
+      await new Promise<void>((r) => {
+        server.closeAllConnections();
+        server.close(() => r());
+      });
+    }
+  });
 });

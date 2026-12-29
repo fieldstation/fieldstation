@@ -10,6 +10,7 @@
 // - Records explicit `seen` | `inferred` | `own-tools` basis and unresolved limits.
 
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 
@@ -31,9 +32,23 @@ import {
 import type { BrowserDriver } from "./harness/browser-harness.ts";
 import { buildRunNotes, sanitizeNoteText, type RunNotesManifest } from "./run-notes.ts";
 
+function readVerifierVersion(): string {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version?: unknown;
+    };
+    if (typeof pkg.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version)) {
+      return pkg.version;
+    }
+  } catch {
+    // Fall back below.
+  }
+  return "0.3.0";
+}
+
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 export const MCP_SERVER_NAME = "fieldstation";
-export const MCP_SERVER_VERSION = "0.1.0";
+export const MCP_SERVER_VERSION: string = readVerifierVersion();
 
 export interface McpToolDefinition {
   readonly name: string;

@@ -79,7 +79,7 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
-      - uses: fieldstation/fieldstation@v0.2.0
+      - uses: fieldstation/fieldstation@v0.3.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
@@ -159,7 +159,7 @@ For OS/container isolation (`confinement: "container"` → `guarantees.confined:
 # Build reference non-root agent image (opt into the agent CLI you use)
 docker build -f docker/verifier-agent.Dockerfile \
   --build-arg INSTALL_CLAUDE=true \
-  -t fieldstation/verifier-agent:v0.2.0 .
+  -t fieldstation/verifier-agent:v0.3.0 .
 
 # Run agent inside a hardened read-only container (--cap-drop=ALL, non-root, zero host $HOME)
 fst verify owner/repo#42 --url https://staging.example.com/checkout \

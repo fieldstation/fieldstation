@@ -15,6 +15,7 @@ import {
   accessSecrets,
   assertAgentCdpMethodAllowed,
   credentialNamed,
+  detectSessionRejection,
   evaluateBuildMeta,
   sessionSecrets,
   spellings,
@@ -243,7 +244,8 @@ describe("per-origin Fetch access & OOPIF/cookie isolation (access.ts)", () => {
     const cont = transport.calls.find(
       (c) => c.method === "Fetch.continueRequest" && c.params.requestId === "req-302",
     );
-    assert.deepEqual(cont?.params.headers, []);
+    // Explicitly passes empty Cookie header so real Chromium overrides its cookie jar
+    assert.deepEqual(cont?.params.headers, [{ name: "Cookie", value: "" }]);
   });
 });
 
@@ -513,5 +515,121 @@ describe("CredentialBlindHarness end-to-end invariants", () => {
       },
     });
     await assert.rejects(() => harness.start(), /non-allowlisted origin/);
+  });
+
+  test("v0.3 dogfood regressions: explicit Cookie override on sibling port, explicit cookie path, browser-target Storage.getCookies, same-origin login wall detection, and nested secret precision", async () => {
+    // 1. AccessController.#handlePaused sends explicit empty Cookie header on same-host different-port requests
+    //    so real Chromium does not re-attach cookies from the cookie jar.
+    const access = new AccessController(
+      { cookies: [{ name: "sid", value: "secret-sid-12345", url: "http://127.0.0.1:8088/" }] },
+      ["http://127.0.0.1:8088"],
+    );
+    const fetchTransport = new MockCdpTransport();
+    await access.attachToCdp(fetchTransport, "sid-1");
+    fetchTransport.calls.length = 0;
+
+    // Sibling port WITHOUT Cookie in request.headers still receives explicit empty Cookie override
+    fetchTransport.emit(
+      "Fetch.requestPaused",
+      {
+        requestId: "req-sibling-port",
+        request: { url: "http://127.0.0.1:8089/probe", headers: { Accept: "*/*" } },
+      },
+      "sid-1",
+    );
+    // Unrelated third-party host without Cookie passes through untouched
+    fetchTransport.emit(
+      "Fetch.requestPaused",
+      {
+        requestId: "req-other-host",
+        request: { url: "https://cdn.example.net/logo.png", headers: { Accept: "image/png" } },
+      },
+      "sid-1",
+    );
+    await new Promise((r) => setTimeout(r, 15));
+
+    const siblingCont = fetchTransport.calls.find(
+      (c) => c.method === "Fetch.continueRequest" && c.params.requestId === "req-sibling-port",
+    );
+    assert.ok(siblingCont !== undefined);
+    const siblingHeaders = siblingCont.params.headers as { name: string; value: string }[];
+    assert.deepEqual(
+      siblingHeaders.find((h) => h.name === "Cookie"),
+      { name: "Cookie", value: "" },
+    );
+    const otherCont = fetchTransport.calls.find(
+      (c) => c.method === "Fetch.continueRequest" && c.params.requestId === "req-other-host",
+    );
+    assert.equal(otherCont?.params.headers, undefined);
+
+    // 2. Network.setCookie preserves exact cookie path (e.g. /wp-admin) & Storage.getCookies uses browser target (no sessionId)
+    const wpTransport = new MockCdpTransport();
+    const wpHarness = new CredentialBlindHarness({
+      runId: "run-wp-cookie-path",
+      transport: wpTransport,
+      allowedOrigins: ["http://127.0.0.1:18088"],
+      access: {
+        cookies: [
+          { name: "wordpress_admin", value: "wp-admin-secret-value-1", url: "http://127.0.0.1:18088/wp-admin" },
+        ],
+      },
+    });
+    await wpHarness.start();
+    const setCookieCall = wpTransport.calls.find((c) => c.method === "Network.setCookie");
+    assert.equal(setCookieCall?.params.path, "/wp-admin");
+
+    // Same-origin redirect from /wp-admin/ -> /wp-login.php (HTTP 200) triggers redirectedToLoginWall
+    const origSend = wpTransport.send.bind(wpTransport);
+    wpTransport.send = async (method, params, sessionId) => {
+      if (method === "Page.navigate") {
+        wpTransport.pageUrl = "http://127.0.0.1:18088/wp-login.php?redirect_to=%2Fwp-admin%2F";
+        wpTransport.emit(
+          "Network.responseReceived",
+          {
+            requestId: "req-wp-redirect",
+            frameId: "frame-1",
+            type: "Document",
+            response: { url: wpTransport.pageUrl, status: 200 },
+          },
+          sessionId,
+        );
+        wpTransport.emit("Page.loadEventFired", {}, sessionId);
+        return { frameId: "frame-1" };
+      }
+      return origSend(method, params, sessionId);
+    };
+    const redirectedNav = await wpHarness.navigate("http://127.0.0.1:18088/wp-admin/");
+    assert.equal(redirectedNav.redirectedToLoginWall, true);
+    const rejection = detectSessionRejection(redirectedNav);
+    assert.equal(rejection.rejected, true);
+    assert.match(rejection.reason ?? "", /wp-login\.php/);
+
+    // Verify Storage.getCookies was invoked at Browser level (sessionId === undefined)
+    const storageGetCookies = wpTransport.calls.find((c) => c.method === "Storage.getCookies");
+    assert.ok(storageGetCookies !== undefined);
+    assert.equal(storageGetCookies.sessionId, undefined);
+    await wpHarness.close();
+
+    // 3. Nested non-credential metadata inside a credential-named JSON object is not over-redacted,
+    //    while direct credentials & nested credential-named keys are harvested.
+    const secrets = sessionSecrets({
+      cookies: [],
+      origins: [
+        {
+          localStorage: [
+            {
+              name: "auth_session",
+              value: JSON.stringify({
+                accessToken: "tok_nested_secret_123456",
+                profile: { displayName: "sam-shopper", theme: "dark-mode-v2" },
+              }),
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(secrets.has("tok_nested_secret_123456"), true);
+    assert.equal(secrets.has("sam-shopper"), false);
+    assert.equal(secrets.has("dark-mode-v2"), false);
   });
 });

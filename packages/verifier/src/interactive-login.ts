@@ -21,6 +21,7 @@ import {
   type OriginStorageEntry,
   type SessionCookie,
 } from "./harness/access.ts";
+import { matchesPostLoginUrl } from "./form-login.ts";
 import type { CdpTransport } from "./harness/cdp-transport.ts";
 import { Redactor, credentialNamed, tokenPieces } from "./harness/secrets.ts";
 import {
@@ -80,6 +81,8 @@ export interface RawCdpCookie {
   readonly httpOnly?: unknown;
   readonly secure?: unknown;
   readonly sameSite?: unknown;
+  readonly sourcePort?: unknown;
+  readonly sourceScheme?: unknown;
 }
 
 /** Parses compact durations like `30s`, `15m`, `4h`, or `1d` into bounded positive seconds. */
@@ -240,9 +243,25 @@ export function filterOriginScopedCookies(
         : undefined;
     const rawDomain = raw.domain.toLowerCase().replace(/\.$/, "");
     const exactHost = !rawDomain.startsWith(".");
+    const rawSourcePort =
+      typeof raw.sourcePort === "number" &&
+      Number.isInteger(raw.sourcePort) &&
+      raw.sourcePort > 0 &&
+      raw.sourcePort <= 65535
+        ? raw.sourcePort
+        : null;
+    const rawSourceScheme =
+      raw.sourceScheme === "Secure" || raw.sourceScheme === "NonSecure" ? raw.sourceScheme : null;
 
     for (const originUrl of parsedOrigins) {
       if (!cookieDomainMatchesHost(raw.domain, originUrl.hostname)) continue;
+      if (rawSourcePort !== null) {
+        const originPort =
+          originUrl.port !== "" ? Number(originUrl.port) : originUrl.protocol === "https:" ? 443 : 80;
+        if (rawSourcePort !== originPort) continue;
+      }
+      if (rawSourceScheme === "Secure" && originUrl.protocol !== "https:") continue;
+      if (rawSourceScheme === "NonSecure" && originUrl.protocol !== "http:") continue;
       const isSecureCookie = raw.secure === true;
       if (isSecureCookie && originUrl.protocol === "http:" && !isLoopbackHost(originUrl.hostname)) {
         continue;
@@ -574,7 +593,8 @@ export async function captureInteractiveLoginSession(
                 const probeOrigin = typeof probe?.origin === "string" ? normalizeOrigin(probe.origin) : "null";
                 const probeHref = typeof probe?.href === "string" ? probe.href : "";
                 const originOk = allowedSet.has(probeOrigin);
-                const prefixOk = postLoginPrefix === null || probeHref.startsWith(postLoginPrefix);
+                const prefixOk =
+                  postLoginPrefix === null || matchesPostLoginUrl(probeHref, postLoginPrefix);
                 const selectorOk = postLoginSelector === null || probe?.selectorPresent === true;
                 if (originOk && prefixOk && selectorOk) {
                   resolve();
@@ -677,31 +697,34 @@ export async function captureInteractiveLoginSession(
     const nowMs = Date.parse(capturedAt);
     const nowSec = Math.floor(nowMs / 1000);
 
-    // Query Network.getCookies for allowlisted origins + start/final URLs first (avoids sweeping
-    // unrelated local-IdP paths on localhost), falling back to Storage.getCookies when empty/unsupported.
-    const cookieUrlSet = new Set(allowedOrigins.map((o) => `${o}/`));
-    cookieUrlSet.add(parsedStart.href);
-    if (typeof pageSnapshot?.href === "string" && allowedSet.has(normalizeOrigin(pageSnapshot.href))) {
-      cookieUrlSet.add(pageSnapshot.href);
-    }
-    const networkCookieRes = await options.transport
-      .send("Network.getCookies", { urls: [...cookieUrlSet] }, activeSessionId)
+    // Query Storage.getCookies on the Browser target first so ALL path-scoped cookies on
+    // allowlisted origins (e.g. WordPress `Path=/wp-admin` & `/wp-content/plugins`, or `/admin`)
+    // are captured even when the user landed on `/`. `filterOriginScopedCookies` strictly
+    // filters by domain, `sourcePort`, and `sourceScheme` so third-party / sibling-port IdP
+    // cookies are never captured. Fall back to `Network.getCookies` when `Storage.getCookies`
+    // is unsupported or returns empty.
+    const storageCookieRes = await options.transport
+      .send(
+        "Storage.getCookies",
+        browserContextId !== null ? { browserContextId } : {},
+      )
       .catch(() => undefined);
-    const networkCookies = Array.isArray(networkCookieRes?.cookies)
-      ? (networkCookieRes.cookies as RawCdpCookie[])
+    const storageCookies = Array.isArray(storageCookieRes?.cookies)
+      ? (storageCookieRes.cookies as RawCdpCookie[])
       : [];
 
-    let rawCookies: RawCdpCookie[] = networkCookies;
+    let rawCookies: RawCdpCookie[] = storageCookies;
     if (rawCookies.length === 0) {
-      const storageCookieRes = await options.transport
-        .send(
-          "Storage.getCookies",
-          browserContextId !== null ? { browserContextId } : {},
-          activeSessionId,
-        )
+      const cookieUrlSet = new Set(allowedOrigins.map((o) => `${o}/`));
+      cookieUrlSet.add(parsedStart.href);
+      if (typeof pageSnapshot?.href === "string" && allowedSet.has(normalizeOrigin(pageSnapshot.href))) {
+        cookieUrlSet.add(pageSnapshot.href);
+      }
+      const networkCookieRes = await options.transport
+        .send("Network.getCookies", { urls: [...cookieUrlSet] }, activeSessionId)
         .catch(() => undefined);
-      if (Array.isArray(storageCookieRes?.cookies)) {
-        rawCookies = storageCookieRes.cookies as RawCdpCookie[];
+      if (Array.isArray(networkCookieRes?.cookies)) {
+        rawCookies = networkCookieRes.cookies as RawCdpCookie[];
       }
     }
     const cookies = filterOriginScopedCookies(rawCookies, allowedOrigins, nowSec);

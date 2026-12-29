@@ -32,7 +32,7 @@ function readDefaultWorkflowRef(): string {
   } catch {
     // Fall back below.
   }
-  return "v0.2.0";
+  return "v0.3.0";
 }
 
 export const DEFAULT_WORKFLOW_REF: string = readDefaultWorkflowRef();

@@ -829,4 +829,73 @@ describe("interactive SSO/MFA/Cloudflare session capture (#30)", () => {
     const resolvedNotes = resolveRunNotes(retest.bundle, retest.notes);
     assert.equal(resolvedNotes.limits.get("lim-session-rejected")?.status, "verified");
   });
+
+  test("v0.3 dogfood regressions: sourcePort/sourceScheme filtering, path-scoped WordPress cookies, and segment-boundary --post-login-url", async () => {
+    const nowSec = Math.floor(Date.parse("2026-12-23T12:00:00Z") / 1000);
+    const filtered = filterOriginScopedCookies(
+      [
+        {
+          name: "idp_session",
+          value: "idp-sibling-port-secret",
+          domain: "127.0.0.1",
+          path: "/",
+          sourcePort: 18093,
+          sourceScheme: "NonSecure",
+          httpOnly: true,
+        },
+        {
+          name: "wordpress_hash",
+          value: "wp-admin-cookie-secret",
+          domain: "127.0.0.1",
+          path: "/wp-admin",
+          sourcePort: 18088,
+          sourceScheme: "NonSecure",
+          httpOnly: true,
+        },
+        {
+          name: "wordpress_logged_in_hash",
+          value: "wp-root-cookie-secret",
+          domain: "127.0.0.1",
+          path: "/",
+          sourcePort: 18088,
+          sourceScheme: "NonSecure",
+          httpOnly: true,
+        },
+        {
+          name: "wrong_scheme",
+          value: "https-only-cookie-secret",
+          domain: "127.0.0.1",
+          path: "/",
+          sourcePort: 18088,
+          sourceScheme: "Secure",
+          secure: true,
+        },
+      ],
+      ["http://127.0.0.1:18088"],
+      nowSec,
+    );
+    assert.deepEqual(
+      filtered.map((c) => `${c.name}@${new URL(c.url).pathname}`).sort(),
+      ["wordpress_hash@/wp-admin", "wordpress_logged_in_hash@/"],
+    );
+
+    // Segment-boundary --post-login-url="/" must NOT false-match "/login"
+    const t = new InteractiveMockTransport();
+    t.cookies = [
+      { name: "sid", value: "session-val-1234", domain: "127.0.0.1", path: "/", sourcePort: 18088, sourceScheme: "NonSecure" },
+    ];
+    await assert.rejects(
+      () =>
+        captureInteractiveLoginSession({
+          transport: t,
+          allowedOrigins: ["http://127.0.0.1:18088"],
+          startUrl: "http://127.0.0.1:18088/login",
+          postLoginUrl: "http://127.0.0.1:18088/",
+          timeoutMs: 150,
+          pollIntervalMs: 25,
+        }),
+      /Timed out/,
+    );
+    assert.equal(t.closed, true);
+  });
 });

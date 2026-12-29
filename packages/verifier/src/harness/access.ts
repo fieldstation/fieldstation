@@ -167,6 +167,7 @@ export function normalizeOrigin(raw: string): string {
 /** Applies per-origin auth/headers and cross-origin cookie stripping over CDP `Fetch`. */
 export class AccessController {
   readonly #origins: ReadonlySet<string>;
+  readonly #hostnames: ReadonlySet<string>;
   readonly #add: readonly HeaderEntry[];
   readonly #authorization: string | null;
   readonly #stripCrossOriginCookies: boolean;
@@ -180,6 +181,17 @@ export class AccessController {
   ) {
     const normalized = origins.map(normalizeOrigin).filter((o) => o !== "null");
     this.#origins = new Set(normalized);
+    this.#hostnames = new Set(
+      normalized
+        .map((o) => {
+          try {
+            return new URL(o).hostname.toLowerCase();
+          } catch {
+            return "";
+          }
+        })
+        .filter((h) => h !== ""),
+    );
     this.#add = Object.entries(settings.headers ?? {}).map(([name, value]) => ({
       name,
       value,
@@ -199,6 +211,16 @@ export class AccessController {
 
   isAllowedOrigin(url: string): boolean {
     return this.#origins.has(normalizeOrigin(url));
+  }
+
+  #sharesAllowedHostname(url: string): boolean {
+    try {
+      const u = new URL(url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      return this.#hostnames.has(u.hostname.toLowerCase());
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -304,7 +326,22 @@ export class AccessController {
       typeof req.headers === "object" && req.headers !== null
         ? (req.headers as Record<string, string>)
         : {};
-    const headers = this.headersFor(req.url, rawHeaders);
+    let headers = this.headersFor(req.url, rawHeaders);
+    // In real Chromium CDP `Fetch.continueRequest`, merely omitting `Cookie` from `headers`
+    // allows Chromium's network service to re-attach cookies from the cookie jar on same-host
+    // different-port (or cross-scheme) requests (RFC 6265). Explicitly passing an empty
+    // `Cookie` header overrides the cookie jar and prevents any cookie bytes from leaking.
+    if (!this.isAllowedOrigin(req.url) && this.#stripCrossOriginCookies) {
+      const hadCookie = Object.keys(rawHeaders).some((k) => k.toLowerCase() === "cookie");
+      if (hadCookie || this.#sharesAllowedHostname(req.url)) {
+        const base =
+          headers ??
+          Object.entries(rawHeaders)
+            .filter(([name]) => name.toLowerCase() !== "cookie")
+            .map(([name, value]) => ({ name, value }));
+        headers = [...base, { name: "Cookie", value: "" }];
+      }
+    }
     await cdp
       .send(
         "Fetch.continueRequest",

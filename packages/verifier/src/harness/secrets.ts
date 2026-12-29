@@ -192,8 +192,10 @@ function walk(
   if (typeof value === "object" && value !== null) {
     for (const [key, item] of Object.entries(value)) {
       const keyNamed = credentialNamed(key);
-      const inheritNamed = named || keyNamed;
-      walk(item, inheritNamed, add, depth + 1);
+      // A named object's direct primitive values are taken whole; deeper nested objects
+      // are walked by key name and token shape so non-secret metadata isn't over-redacted.
+      const direct = named && (typeof item !== "object" || item === null);
+      walk(item, keyNamed || direct, add, depth + 1);
     }
   }
 }
