@@ -17,6 +17,14 @@ export {
   type MarkdownArtifactPublish,
 } from './artifacts.ts';
 export {
+  exportAuditPack,
+  verifyAuditPack,
+  type ExportAuditPackOptions,
+  type ExportAuditPackResult,
+  type VerifyAuditPackOptions,
+  type VerifyAuditPackResult,
+} from './audit-pack.ts';
+export {
   collect,
   recordedBy,
   utcNow,

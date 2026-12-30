@@ -96,7 +96,92 @@ To verify signed local `fieldstation-evidence/1` bundles against a governed `all
           bundle: ${{ runner.temp }}/evidence-bundles # single bundle.json or directory of run dirs
 ```
 
-Always check out the trusted base branch (`ref: ${{ github.event.pull_request.base.ref }}`) and never load `governed` or `allowed_signers` from untrusted fork PR code. The action also exports `brief-path`, `json-brief-path`, `full-brief-path`, and `ledger-path` outputs for downstream steps.
+Always check out the trusted base branch (`ref: ${{ github.event.pull_request.base.ref }}`) and never load `governed` or `allowed_signers` from untrusted fork PR code. The action also exports `brief-path`, `json-brief-path`, `full-brief-path`, `ledger-path`, and `tenant-dir` outputs for downstream steps.
+
+#### Optional: Durable Ledger Handoff & SOC 2 CC8.1 Audit Packs (`fst export` + `actions/attest`, `v0.4.0+`)
+
+To preserve cross-commit history for post-merge `git patch-id` reconciliation and emit a keyless Sigstore/OIDC-attested SOC 2 CC8.1 audit pack on merge (`pull_request: [opened, synchronize, reopened, closed]`):
+
+- **Permissions:** Add `id-token: write`, `attestations: write`, and `contents: read` to the job running `actions/attest@v4`.
+- **Zero-PII persistence:** Never upload `identity-map.json` into shared CI caches or public artifacts (it maps pseudonyms to logins and commit trailer emails). Persist only the zero-PII ledger files (`tenant.json`, `collection-log.jsonl`, and `ledgers/**`).
+
+```yaml
+    permissions:
+      actions: read
+      attestations: write
+      checks: read
+      contents: read
+      id-token: write
+      issues: read
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+
+      - name: Restore prior PR tenant ledger (zero-PII files only)
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/fst-tenant/tenant.json
+            ${{ runner.temp }}/fst-tenant/collection-log.jsonl
+            ${{ runner.temp }}/fst-tenant/ledgers
+          key: fst-ledger-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}
+          restore-keys: |
+            fst-ledger-pr-${{ github.event.pull_request.number }}-
+
+      - id: fst
+        uses: fieldstation/fieldstation@v0.4.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          tenant-dir: ${{ runner.temp }}/fst-tenant
+
+      - name: Save updated PR tenant ledger (excludes identity-map.json)
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.fst.outputs.tenant-dir }}/tenant.json
+            ${{ steps.fst.outputs.tenant-dir }}/collection-log.jsonl
+            ${{ steps.fst.outputs.tenant-dir }}/ledgers
+          key: fst-ledger-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}
+
+      - name: Export SOC 2 CC8.1 audit pack
+        if: github.event.pull_request.merged == true
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+          TENANT_DIR: ${{ steps.fst.outputs.tenant-dir }}
+        run: |
+          npx fieldstation export "${GITHUB_REPOSITORY}#${PR_NUM}" \
+            --tenant "${TENANT_DIR}" \
+            --out "${RUNNER_TEMP}/audit-pack"
+
+      - name: Attest audit pack via GitHub Artifact Attestations (Sigstore/OIDC)
+        if: github.event.pull_request.merged == true
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ runner.temp }}/audit-pack/manifest.json
+          predicate-type: https://fieldstation.sh/attestations/audit-pack/v1
+          predicate-path: ${{ runner.temp }}/audit-pack/attestation-predicate.json
+
+      - name: Upload zero-PII SOC 2 CC8.1 audit pack
+        if: github.event.pull_request.merged == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: fieldstation-audit-pack-pr-${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/audit-pack
+```
+
+Verify an exported audit pack completely offline (checking file SHA-256 digests, ledger hash chain, semantic predicate/report re-derivation, zero-secret/zero-PII invariants, and optional `--sign` SSH signature) or verify its GitHub OIDC attestation:
+
+```bash
+fst export --verify ./audit-pack [--allowed-signers ./allowed_signers]
+
+gh attestation verify ./audit-pack/manifest.json \
+  --repo owner/repo \
+  --predicate-type https://fieldstation.sh/attestations/audit-pack/v1
+```
 
 ---
 

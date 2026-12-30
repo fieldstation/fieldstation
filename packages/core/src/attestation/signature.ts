@@ -13,10 +13,15 @@ import { utcSeconds } from '../time/utc.ts';
 
 export const SSH_JUDGMENT_NAMESPACE = 'fieldstation-judgment/1' as const;
 export const SSH_EVIDENCE_NAMESPACE = 'fieldstation-evidence/1' as const;
+export const SSH_AUDIT_PACK_NAMESPACE = 'fieldstation-audit-pack/1' as const;
 export const DETACHED_SSH_SIGNATURE_SCHEMA = 'fieldstation-ssh-sig/1' as const;
 export const SSH_ATTESTATION_SCHEME = 'ssh-keygen-v1' as const;
 
-export const ATTESTATION_NAMESPACES = [SSH_JUDGMENT_NAMESPACE, SSH_EVIDENCE_NAMESPACE] as const;
+export const ATTESTATION_NAMESPACES = [
+  SSH_JUDGMENT_NAMESPACE,
+  SSH_EVIDENCE_NAMESPACE,
+  SSH_AUDIT_PACK_NAMESPACE,
+] as const;
 export type AttestationNamespace = (typeof ATTESTATION_NAMESPACES)[number];
 
 export const ATTESTATION_STATUSES = ['verified', 'unverified', 'invalid'] as const;
@@ -80,7 +85,31 @@ export interface EvidenceSignaturePayload {
   readonly signed_at: string;
 }
 
-export type SignablePayload = JudgmentSignaturePayload | EvidenceSignaturePayload;
+/**
+ * Canonical JCS payload signed with `ssh-keygen -Y sign -n fieldstation-audit-pack/1`
+ * for exported SOC 2 CC8.1 audit packs (`fst export --sign`).
+ */
+export interface AuditPackSignaturePayload {
+  readonly schema: typeof SSH_AUDIT_PACK_NAMESPACE;
+  readonly change: {
+    readonly host: string;
+    readonly owner: string;
+    readonly repo: string;
+    readonly number: number;
+  };
+  readonly head_sha: string;
+  readonly landed_sha: string | null;
+  readonly ledger_head_seq: number;
+  readonly ledger_head_hash: string;
+  readonly manifest_sha256: string;
+  readonly predicate_sha256: string;
+  readonly signed_at: string;
+}
+
+export type SignablePayload =
+  | JudgmentSignaturePayload
+  | EvidenceSignaturePayload
+  | AuditPackSignaturePayload;
 
 /** Detached SSH signature envelope persisted alongside bundles (`bundle.sig.json`) or under `<tenant>/attestations/`. */
 export interface DetachedSshSignature {
@@ -196,6 +225,55 @@ export function buildEvidenceSignaturePayload(
     bundle_sha256: bundle.integrity.bundle_sha256,
     signed_by_actor: signedByActor,
     signed_at: signedAt,
+  };
+}
+
+export function buildAuditPackSignaturePayload(input: {
+  readonly change: ChangeId;
+  readonly headSha: string;
+  readonly landedSha: string | null;
+  readonly ledgerHeadSeq: number;
+  readonly ledgerHeadHash: string;
+  readonly manifestSha256: string;
+  readonly predicateSha256: string;
+  readonly signedAt: string;
+}): AuditPackSignaturePayload {
+  if (!SHA_40_RE.test(input.headSha)) {
+    throw new Error(`Audit-pack signing requires a full 40-char head SHA (got ${JSON.stringify(input.headSha)})`);
+  }
+  if (input.landedSha !== null && !SHA_40_RE.test(input.landedSha)) {
+    throw new Error(`landedSha must be null or a 40-char lowercase hex SHA (got ${JSON.stringify(input.landedSha)})`);
+  }
+  if (!Number.isInteger(input.ledgerHeadSeq) || input.ledgerHeadSeq < 1) {
+    throw new Error('ledgerHeadSeq must be a positive integer');
+  }
+  if (!SHA_64_RE.test(input.ledgerHeadHash)) {
+    throw new Error('ledgerHeadHash must be a 64-char lowercase hex SHA-256 digest');
+  }
+  if (!SHA_64_RE.test(input.manifestSha256)) {
+    throw new Error('manifestSha256 must be a 64-char lowercase hex SHA-256 digest');
+  }
+  if (!SHA_64_RE.test(input.predicateSha256)) {
+    throw new Error('predicateSha256 must be a 64-char lowercase hex SHA-256 digest');
+  }
+  if (utcSeconds(input.signedAt) === null) {
+    throw new Error(`signedAt must be a UTC ISO-8601 timestamp (got ${JSON.stringify(input.signedAt)})`);
+  }
+  return {
+    schema: SSH_AUDIT_PACK_NAMESPACE,
+    change: {
+      host: input.change.host,
+      owner: input.change.owner,
+      repo: input.change.repo,
+      number: input.change.number,
+    },
+    head_sha: input.headSha,
+    landed_sha: input.landedSha,
+    ledger_head_seq: input.ledgerHeadSeq,
+    ledger_head_hash: input.ledgerHeadHash,
+    manifest_sha256: input.manifestSha256,
+    predicate_sha256: input.predicateSha256,
+    signed_at: input.signedAt,
   };
 }
 

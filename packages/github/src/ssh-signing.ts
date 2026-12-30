@@ -22,14 +22,17 @@ import {
   ATTESTATION_PRINCIPAL_RE,
   DETACHED_SSH_SIGNATURE_SCHEMA,
   SSH_ATTESTATION_SCHEME,
+  SSH_AUDIT_PACK_NAMESPACE,
   SSH_EVIDENCE_NAMESPACE,
   SSH_JUDGMENT_NAMESPACE,
   SSH_KEY_FINGERPRINT_RE,
+  SAFE_CHANGE_SEGMENT_RE,
   canonicalSignaturePayload,
   canonicalize,
   utcSeconds,
   type AttestationNamespace,
   type AttestationVerifier,
+  type AuditPackSignaturePayload,
   type ChangeId,
   type DetachedSshSignature,
   type EvidenceSignaturePayload,
@@ -82,6 +85,17 @@ const EVIDENCE_PAYLOAD_KEYS = [
   'signed_at',
 ] as const;
 const EVIDENCE_CHANGE_KEYS = ['host', 'repo', 'pr'] as const;
+const AUDIT_PACK_PAYLOAD_KEYS = [
+  'schema',
+  'change',
+  'head_sha',
+  'landed_sha',
+  'ledger_head_seq',
+  'ledger_head_hash',
+  'manifest_sha256',
+  'predicate_sha256',
+  'signed_at',
+] as const;
 
 function hasExactKeys(obj: Record<string, unknown>, allowed: readonly string[]): boolean {
   const keys = Object.keys(obj);
@@ -347,11 +361,11 @@ function isJudgmentPayload(raw: Record<string, unknown>): raw is Record<string, 
     !Array.isArray(ch) &&
     hasExactKeys(ch, JUDGMENT_CHANGE_KEYS) &&
     typeof ch.host === 'string' &&
-    ch.host.length > 0 &&
+    SAFE_CHANGE_SEGMENT_RE.test(ch.host) &&
     typeof ch.owner === 'string' &&
-    ch.owner.length > 0 &&
+    SAFE_CHANGE_SEGMENT_RE.test(ch.owner) &&
     typeof ch.repo === 'string' &&
-    ch.repo.length > 0 &&
+    SAFE_CHANGE_SEGMENT_RE.test(ch.repo) &&
     typeof ch.number === 'number' &&
     Number.isInteger(ch.number) &&
     ch.number > 0;
@@ -422,6 +436,45 @@ function isEvidencePayload(raw: Record<string, unknown>): raw is Record<string, 
   );
 }
 
+function isAuditPackPayload(raw: Record<string, unknown>): raw is Record<string, unknown> & AuditPackSignaturePayload {
+  if (!hasExactKeys(raw, AUDIT_PACK_PAYLOAD_KEYS)) return false;
+  const ch = raw.change as Record<string, unknown> | null | undefined;
+  const validChange =
+    typeof ch === 'object' &&
+    ch !== null &&
+    !Array.isArray(ch) &&
+    hasExactKeys(ch, JUDGMENT_CHANGE_KEYS) &&
+    typeof ch.host === 'string' &&
+    SAFE_CHANGE_SEGMENT_RE.test(ch.host) &&
+    typeof ch.owner === 'string' &&
+    SAFE_CHANGE_SEGMENT_RE.test(ch.owner) &&
+    typeof ch.repo === 'string' &&
+    SAFE_CHANGE_SEGMENT_RE.test(ch.repo) &&
+    typeof ch.number === 'number' &&
+    Number.isInteger(ch.number) &&
+    ch.number > 0;
+  const validLanded =
+    raw.landed_sha === null || (typeof raw.landed_sha === 'string' && /^[0-9a-f]{40}$/.test(raw.landed_sha));
+  return (
+    raw.schema === SSH_AUDIT_PACK_NAMESPACE &&
+    validChange &&
+    typeof raw.head_sha === 'string' &&
+    /^[0-9a-f]{40}$/.test(raw.head_sha) &&
+    validLanded &&
+    typeof raw.ledger_head_seq === 'number' &&
+    Number.isInteger(raw.ledger_head_seq) &&
+    raw.ledger_head_seq >= 1 &&
+    typeof raw.ledger_head_hash === 'string' &&
+    /^[0-9a-f]{64}$/.test(raw.ledger_head_hash) &&
+    typeof raw.manifest_sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(raw.manifest_sha256) &&
+    typeof raw.predicate_sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(raw.predicate_sha256) &&
+    typeof raw.signed_at === 'string' &&
+    utcSeconds(raw.signed_at) !== null
+  );
+}
+
 /** Reads and structurally validates a detached `fieldstation-ssh-sig/1` file from disk. */
 export function readDetachedSignatureFile(filePath: string): DetachedSshSignature {
   let parsed: unknown;
@@ -462,6 +515,9 @@ export function readDetachedSignatureFile(filePath: string): DetachedSshSignatur
   }
   if (o.namespace === SSH_EVIDENCE_NAMESPACE && !isEvidencePayload(payloadObj)) {
     throw new Error(`${filePath}: malformed ${SSH_EVIDENCE_NAMESPACE} payload`);
+  }
+  if (o.namespace === SSH_AUDIT_PACK_NAMESPACE && !isAuditPackPayload(payloadObj)) {
+    throw new Error(`${filePath}: malformed ${SSH_AUDIT_PACK_NAMESPACE} payload`);
   }
   const payload = payloadObj as unknown as SignablePayload;
   const computedDigest = sha256Hex(canonicalSignaturePayload(payload));
