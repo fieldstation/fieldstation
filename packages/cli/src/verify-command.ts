@@ -41,10 +41,12 @@ import {
   type VerificationEvidenceBundleBody,
 } from "@fieldstationsh/core";
 import {
+  PreviewUrlDiscoveryError,
   collect,
   compileConfigToGovernance,
   containsPersonalData,
   containsSecret,
+  discoverPreviewUrl,
   ledgerFile,
   lockTenant,
   mergeGovernedWithConfig,
@@ -57,7 +59,9 @@ import {
   resolveGitHubToken,
   sha256Hex,
   utcNow,
+  validatePreviewHostPattern,
   type CollectDeps,
+  type Fetch,
   type FieldstationConfig,
 } from "@fieldstationsh/github";
 import {
@@ -117,6 +121,8 @@ export interface VerifyCommandArgs {
   readonly targetKind: "pr" | "url";
   readonly change: ChangeId | null;
   readonly targetUrl: string | undefined;
+  readonly autoUrl: boolean;
+  readonly environment: string | undefined;
   readonly profile: string | undefined;
   readonly tenantDir: string | undefined;
   readonly tenantId: string | undefined;
@@ -164,6 +170,8 @@ export interface VerifyRuntime {
   }) => Promise<AgentOutcome>;
   readonly now?: () => string;
   readonly runId?: string;
+  /** Optional read-only GitHub fetch override for `--auto-url` tests. */
+  readonly fetchFn?: Fetch;
 }
 
 type FlagKind = "one" | "many" | "switch";
@@ -236,6 +244,8 @@ export function parseVerifyCommand(
 
   const kinds: Readonly<Record<string, FlagKind>> = {
     "--url": "one",
+    "--auto-url": "switch",
+    "--environment": "one",
     "--pr": "one",
     "--profile": "one",
     "--tenant": "one",
@@ -331,6 +341,24 @@ export function parseVerifyCommand(
     targetUrl = checked;
   }
 
+  const autoUrl = has("--auto-url");
+  const rawEnvironment = one("--environment");
+  if (rawEnvironment !== undefined && !autoUrl) {
+    return { error: "--environment requires --auto-url" };
+  }
+  const environment = rawEnvironment?.trim();
+  if (rawEnvironment !== undefined && (environment === undefined || environment.length === 0 || /[\x00-\x1f\x7f]/.test(rawEnvironment))) {
+    return { error: "Flag --environment requires a non-empty environment name" };
+  }
+  if (autoUrl) {
+    if (change === null) {
+      return { error: "--auto-url requires a PR reference (<owner>/<repo>#<pr> or --pr <owner>/<repo>#<pr>)" };
+    }
+    if (targetUrl !== undefined) {
+      return { error: "Cannot combine --auto-url with an explicit URL; choose one" };
+    }
+  }
+
   const headSha = one("--head-sha");
   if (headSha !== undefined && !FULL_SHA.test(headSha)) {
     return { error: "--head-sha must be a full 40-character lowercase hex SHA" };
@@ -398,6 +426,8 @@ export function parseVerifyCommand(
     targetKind,
     change,
     targetUrl,
+    autoUrl,
+    environment,
     profile: one("--profile"),
     tenantDir: one("--tenant"),
     tenantId: one("--tenant-id"),
@@ -624,12 +654,102 @@ export async function runVerifyCommand(
     };
   }
 
-  const targetUrl = args.targetUrl ?? selectedProfile?.origin;
+  // Resolve tenant root ONCE relative to `cwd` and use consistently everywhere.
+  const rawRoot =
+    args.tenantDir ??
+    (env.FIELDSTATION_TENANT?.trim() ? env.FIELDSTATION_TENANT.trim() : DEFAULT_TENANT_DIR);
+  const tenantRoot = resolve(cwd, rawRoot);
+
+  const ledgerContext = readChangedFilesAndHead(tenantRoot, args.change, args.headSha);
+  let expectedHeadSha = ledgerContext.headSha;
+  let discoveredViaWildcard = false;
+
+  let targetUrl = args.targetUrl ?? (!args.autoUrl ? selectedProfile?.origin : undefined);
+  if (args.autoUrl) {
+    if (args.change === null) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr: "--auto-url requires a PR reference (<owner>/<repo>#<pr>)\n",
+      };
+    }
+    const allowedHosts: string[] = [];
+    const addHost = (h: string) => {
+      if (!allowedHosts.includes(h)) allowedHosts.push(h);
+    };
+    const profilesToConsider =
+      selectedProfile !== undefined
+        ? [selectedProfile]
+        : Object.values(config?.profiles ?? {});
+    for (const prof of profilesToConsider) {
+      if (prof.allowedPreviewHosts !== undefined && prof.allowedPreviewHosts.length > 0) {
+        for (const pattern of prof.allowedPreviewHosts) addHost(pattern);
+        continue;
+      }
+      // Fallback to profile origin ONLY when it is a valid remote HTTPS default-port host
+      // (never widens --auto-url to local dev origins like http://127.0.0.1:5173 or [::1]).
+      try {
+        const parsedOrigin = new URL(prof.origin);
+        if (parsedOrigin.protocol === "https:" && parsedOrigin.port === "") {
+          const validHost = validatePreviewHostPattern(parsedOrigin.hostname);
+          if (validHost !== null) addHost(validHost);
+        }
+      } catch {
+        // ignore invalid origin
+      }
+    }
+    if (allowedHosts.length === 0) {
+      return {
+        code: 2,
+        stdout: "",
+        stderr:
+          "--auto-url requires an allowlisted preview host in .fieldstation.json (configure profiles.<name>.allowedPreviewHosts or a remote HTTPS profile origin), or pass --url <http(s)://...> explicitly\n",
+      };
+    }
+
+    let token: string;
+    try {
+      token = (runtime.resolveToken ?? resolveGitHubToken)(env);
+    } catch (e) {
+      return { code: 2, stdout: "", stderr: `${errMessage(e)}\n` };
+    }
+
+    try {
+      const effectiveEnv = args.environment ?? selectedProfile?.environment;
+      const effectiveFetch = verifyRuntime.fetchFn ?? runtime.collectDeps?.fetchFn;
+      const discovered = await discoverPreviewUrl({
+        change: args.change,
+        // Prefer an explicit --head-sha when provided; otherwise always resolve the live PR head
+        // from GitHub so a stale local ledger never hijacks preview URL discovery.
+        headSha: args.headSha ?? null,
+        allowedHosts,
+        ...(effectiveEnv !== undefined ? { environment: effectiveEnv } : {}),
+        token,
+        ...(effectiveFetch !== undefined ? { fetchFn: effectiveFetch } : {}),
+      });
+      targetUrl = discovered.url;
+      discoveredViaWildcard = discovered.matchedByWildcard;
+      if (ledgerContext.headSha !== null && ledgerContext.headSha !== discovered.headSha) {
+        warn(
+          `Local ledger head ${ledgerContext.headSha.slice(0, 7)} differs from live PR head ${discovered.headSha.slice(0, 7)}; verifying live PR head.`,
+        );
+      }
+      expectedHeadSha = discovered.headSha;
+      warn(
+        `Auto-discovered preview URL (${discovered.source}${discovered.environment ? `:${discovered.environment}` : ""}): ${discovered.origin} for ${discovered.headSha.slice(0, 7)}`,
+      );
+    } catch (e) {
+      const code = e instanceof PreviewUrlDiscoveryError && e.code === "invalid-config" ? 2 : 1;
+      return { code, stdout: "", stderr: `${errMessage(e)}\n` };
+    }
+  }
+
   if (targetUrl === undefined) {
     return {
       code: 2,
       stdout: "",
-      stderr: "Missing target URL: pass --url <http(s)://...> or configure --profile <name> in .fieldstation.json\n",
+      stderr:
+        "Missing target URL: pass --url <http(s)://...>, pass --auto-url, or configure --profile <name> in .fieldstation.json\n",
     };
   }
 
@@ -644,28 +764,33 @@ export async function runVerifyCommand(
       : Object.values(config?.profiles ?? {}).filter(
           (p) => p.origin === origin && p.formLogin !== undefined,
         );
+  if (selectedProfile?.formLogin !== undefined && selectedProfile.origin !== origin) {
+    warn(
+      `Skipping profile ${JSON.stringify(args.profile)} formLogin: configured for ${selectedProfile.origin}, but target origin is ${origin}.`,
+    );
+  }
   const formLoginConfig =
     selectedProfile !== undefined
-      ? selectedProfile.formLogin
+      ? selectedProfile.origin === origin
+        ? selectedProfile.formLogin
+        : undefined
       : matchedOriginProfiles.length === 1
         ? matchedOriginProfiles[0]!.formLogin
         : undefined;
 
-  // Resolve tenant root ONCE relative to `cwd` and use consistently everywhere.
-  const rawRoot =
-    args.tenantDir ??
-    (env.FIELDSTATION_TENANT?.trim() ? env.FIELDSTATION_TENANT.trim() : DEFAULT_TENANT_DIR);
-  const tenantRoot = resolve(cwd, rawRoot);
-
-  const ledgerContext = readChangedFilesAndHead(tenantRoot, args.change, args.headSha);
-  const expectedHeadSha = ledgerContext.headSha;
   const buildMetaTag = args.buildMeta ?? selectedProfile?.buildMetaTag ?? DEFAULT_BUILD_META_TAG;
 
   // 2. Risk & depth plan (with concrete depth timeout overrides)
   const riskPolicy = configToRiskPolicy(config);
   const requestedDepth = args.depth ?? selectedProfile?.depth;
+  const changedFiles =
+    expectedHeadSha !== null && ledgerContext.headSha === expectedHeadSha
+      ? ledgerContext.files
+      : ledgerContext.headSha === null
+        ? ledgerContext.files
+        : [];
   const plan = resolveReviewDepth(riskPolicy, {
-    files: ledgerContext.files,
+    files: changedFiles,
     ...(requestedDepth !== undefined ? { requested: requestedDepth } : {}),
   });
   const depthOverrides = depthRunOverrides(plan.depth);
@@ -957,7 +1082,10 @@ export async function runVerifyCommand(
     }
 
     try {
-      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, origin, { now });
+      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, origin, {
+        now,
+        ...(discoveredViaWildcard ? { requireExplicitOriginBinding: true } : {}),
+      });
       if (loaded === null) {
         return {
           code: 1,

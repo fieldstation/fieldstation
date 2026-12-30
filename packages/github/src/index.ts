@@ -9,6 +9,15 @@ export {
   type Command,
 } from './act.ts';
 export {
+  PreviewUrlDiscoveryError,
+  discoverPreviewUrl,
+  type DiscoverPreviewUrlOptions,
+  type DiscoveredPreviewUrl,
+  type PreviewUrlCandidate,
+  type PreviewUrlSource,
+  type RejectedPreviewOrigin,
+} from './preview-url.ts';
+export {
   buildPrArtifactArgs,
   publishMarkdownPrArtifact,
   type ArtifactAttachment,
@@ -47,11 +56,13 @@ export {
   containsPersonalData,
   containsSecret,
   freeTextProblem,
+  matchesAllowedPreviewHost,
   mergeGovernedWithConfig,
   parseFieldstationConfig,
   readFieldstationConfig,
   REVIEW_DEPTHS,
   RISK_TIERS,
+  validatePreviewHostPattern,
   type ConfigPolicy,
   type FieldstationConfig,
   type FormLoginConfig,

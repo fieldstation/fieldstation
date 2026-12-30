@@ -225,6 +225,14 @@ fst verify owner/repo#42 \
   --credential-slot staging-qa \
   --restricted
 
+# Or auto-discover the SHA-bound preview URL from GitHub Deployments / preview statuses
+# (requires `profiles.<name>.allowedPreviewHosts` in `.fieldstation.json`, e.g. `["*.vercel.app", "*.pages.dev"]`)
+fst verify owner/repo#42 --auto-url --profile staging --environment Preview --restricted
+```
+
+> **Preview Deployment Protection (e.g., Vercel):** Store your bypass header in an OS keyring slot (`{"headers": {"x-vercel-protection-bypass": "<secret>"}}`) bound to the preview origin via `fst creds set`, and pass `--credential-slot` alongside `--auto-url` or `--url`. Fieldstation checks the discovered preview origin against the keyring slot's allowlist before injecting any header.
+
+```bash
 # Or use OpenAI Codex CLI or Google Gemini CLI
 fst verify owner/repo#42 \
   --url https://staging.example.com/checkout \

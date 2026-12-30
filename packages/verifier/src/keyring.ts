@@ -1072,12 +1072,22 @@ export async function loadAccessFromKeyring(
   store: SecretStore,
   slot: string,
   expectedOrigins?: string | readonly string[],
-  options: { readonly now?: () => string; readonly allowExpired?: boolean } = {},
+  options: {
+    readonly now?: () => string;
+    readonly allowExpired?: boolean;
+    /** When true, refuse slots that do not carry an explicit `allowedOrigins` binding. */
+    readonly requireExplicitOriginBinding?: boolean;
+  } = {},
 ): Promise<AccessSettings | null> {
   const safe = validateCredentialSlotName(slot);
   const raw = await store.get(`slot:${safe}`);
   if (raw === null) return null;
   const loaded = parseKeyringSlotPayload(safe, raw, expectedOrigins);
+  if (options.requireExplicitOriginBinding === true && loaded.allowedOrigins === null) {
+    throw new SecretStoreError(
+      `Keyring slot ${safe} has no explicit allowedOrigins binding and cannot be used with wildcard --auto-url discovery (re-save the slot with --origin <exact-preview-origin>)`,
+    );
+  }
   if (options.allowExpired !== true) {
     const nowMs = options.now !== undefined ? Date.parse(options.now()) : Date.now();
     const expiry = evaluateSlotExpiry(loaded.access, loaded.session, nowMs);
