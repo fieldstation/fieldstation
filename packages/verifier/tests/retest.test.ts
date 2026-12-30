@@ -17,7 +17,9 @@ import {
   REDACTED,
   REPLAY_MANIFEST_SCHEMA,
   SHOWN_IN_FRAME_EXPR,
+  resolveRunNotes,
   runDeterministicRetest,
+  startTriageServer,
   type CdpEventListener,
   type CdpTransport,
   type ReplayManifest,
@@ -37,6 +39,8 @@ class RetestMockTransport implements CdpTransport {
   metaSha: string = C2;
   shownText = "Checkout total $0.00";
   clickOk = true;
+  visibleSelectors = new Set<string>(["#receipt-ready"]);
+  invalidSelectors = new Set<string>();
   pngBase64 = Buffer.from("retest-png-bytes").toString("base64");
 
   async send(
@@ -74,6 +78,14 @@ class RetestMockTransport implements CdpTransport {
       }
       if (expr.includes("el.click()")) return { result: { value: this.clickOk } };
       if (expr.includes("el.focus()")) return { result: { value: { ok: true, isPassword: false } } };
+      if (expr.includes("document.querySelectorAll(") && expr.includes("getClientRects")) {
+        const m = /document\.querySelectorAll\(("(?:[^"\\]|\\.)*")\)/.exec(expr);
+        const sel = m ? (JSON.parse(m[1]!) as string) : "";
+        if (this.invalidSelectors.has(sel)) {
+          return { result: { value: { valid: false, visible: false } } };
+        }
+        return { result: { value: { valid: true, visible: this.visibleSelectors.has(sel) } } };
+      }
       return {
         result: {
           value: { title: "Checkout", url: this.pageUrl, text: this.shownText, interactive: [] },
@@ -378,5 +390,216 @@ describe("0-token deterministic retest runner (retest.ts)", () => {
         }),
       /does not match prior bundle run\.id/,
     );
+  });
+
+  test("evaluates selector, URL segment-boundary, and HTTP status assertions via core and surfaces them in notes & triage (#41)", async () => {
+    // 1. Passing selector + forbidSelector + expectUrl + expectStatus on C2 -> fixed + verified chk-assert-* notes
+    const okTransport = new RetestMockTransport();
+    okTransport.metaSha = C2;
+    okTransport.visibleSelectors = new Set(["#receipt-ready"]);
+    const okRes = await runDeterministicRetest({
+      newRunId: "retest-rich-ok",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: okTransport,
+      expectedHeadSha: C2,
+      capturesDir: join(dir, "captures-rich-ok"),
+      actorId: "act-123456789abc",
+      expectSelector: ["#receipt-ready"],
+      forbidSelector: [".error-banner"],
+      expectUrl: ["/checkout", "https://staging.example.com/checkout"],
+      expectStatus: [200],
+      now: () => "2026-12-18T11:10:00Z",
+    });
+    assert.equal(okRes.retestOutcome, "fixed");
+    assert.equal(okRes.demotion, null);
+    assert.equal(okRes.assertions.total, 5);
+    assert.equal(okRes.assertions.passed, 5);
+    assert.equal(okRes.assertions.failed, 0);
+    assert.deepEqual(validateEvidenceBundle(okRes.bundle, sha256), []);
+    const resolvedOk = resolveRunNotes(okRes.bundle, okRes.notes);
+    assert.equal(resolvedOk.checks.get("chk-assert-1")?.status, "verified");
+    assert.equal(resolvedOk.checks.get("chk-assert-5")?.status, "verified");
+
+    // 2. Failing forbidden selector & segment-boundary URL mismatch -> still-reproduces + rendered in triage HTML
+    const failTransport = new RetestMockTransport();
+    failTransport.metaSha = C2;
+    failTransport.visibleSelectors = new Set([".error-banner"]);
+    const failRes = await runDeterministicRetest({
+      newRunId: "retest-rich-fail",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: failTransport,
+      expectedHeadSha: C2,
+      capturesDir: join(dir, "captures-rich-fail"),
+      actorId: "act-123456789abc",
+      expectSelector: ["#receipt-ready"],
+      forbidSelector: [".error-banner"],
+      expectUrl: ["/check"], // must NOT match /checkout (segment boundary)
+      expectStatus: [201],
+      now: () => "2026-12-18T11:11:00Z",
+    });
+    assert.equal(failRes.retestOutcome, "still-reproduces");
+    assert.equal(failRes.assertions.total, 4);
+    assert.equal(failRes.assertions.passed, 0);
+    assert.equal(failRes.assertions.failed, 4);
+    assert.deepEqual(validateEvidenceBundle(failRes.bundle, sha256), []);
+
+    // Verify fst triage renders the Deterministic Assertions section with verified pass/fail notes
+    const triageRunDir = join(dir, "triage-rich-run");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(join(triageRunDir, "captures"), { recursive: true });
+    const triageBundlePath = join(triageRunDir, "bundle.json");
+    writeFileSync(triageBundlePath, JSON.stringify(failRes.bundle));
+    writeFileSync(join(triageRunDir, "replay.json"), JSON.stringify(failRes.replay));
+    writeFileSync(join(triageRunDir, "notes.json"), JSON.stringify(failRes.notes));
+    const triage = await startTriageServer({
+      runDir: triageRunDir,
+      bundlePath: triageBundlePath,
+      bundle: failRes.bundle,
+      replay: failRes.replay,
+      notes: failRes.notes,
+      captures: [],
+      actorId: "act-123456789abc",
+    });
+    try {
+      const resp = await fetch(triage.url);
+      assert.equal(resp.status, 200);
+      const html = await resp.text();
+      assert.match(html, /Deterministic Assertions \(0\/4 passed\)/);
+      assert.match(html, /class="limits-list"/);
+      assert.match(html, /class="pill danger">FAIL</);
+      assert.match(html, /Assertion expect-selector: #receipt-ready/);
+      assert.match(html, /expected HTTP 201, got HTTP 200/);
+    } finally {
+      await triage.close();
+    }
+
+    // 3a. Multi-step replay (200 page proves C2 build SHA, then 403 route asserts expected authz denial) -> fixed
+    let navCount = 0;
+    const multiNavTransport = new RetestMockTransport();
+    multiNavTransport.metaSha = C2;
+    const origMultiSend = multiNavTransport.send.bind(multiNavTransport);
+    multiNavTransport.send = async (method, params = {}, sessionId) => {
+      if (method === "Page.navigate") {
+        navCount++;
+        multiNavTransport.navStatus = navCount === 1 ? 200 : 403;
+      }
+      return origMultiSend(method, params, sessionId);
+    };
+    const authzMultiRes = await runDeterministicRetest({
+      newRunId: "retest-expect-403-multi",
+      priorBundle: samplePriorBundle(),
+      priorReplay: {
+        ...sampleReplay(),
+        frames: [
+          sampleReplay().frames[0]!,
+          {
+            ...sampleReplay().frames[0]!,
+            seq: 2,
+            url: "https://staging.example.com/admin",
+          },
+          { ...sampleReplay().frames[3]!, seq: 3 },
+        ],
+      },
+      transport: multiNavTransport,
+      access: { headers: { "x-auth": "secret-token-value" } },
+      expectedHeadSha: C2,
+      actorId: "act-123456789abc",
+      expectStatus: [403],
+      now: () => "2026-12-18T11:12:00Z",
+    });
+    assert.equal(authzMultiRes.retestOutcome, "fixed");
+    assert.equal(authzMultiRes.sessionRejected, false);
+    assert.equal(authzMultiRes.assertions.passed, 1);
+
+    // 3b. Single-step 403 replay cannot prove build SHA (build.ts enforces 2xx) -> honestly demotes to unverified-build
+    const status403Transport = new RetestMockTransport();
+    status403Transport.metaSha = C2;
+    status403Transport.navStatus = 403;
+    const authzSingleRes = await runDeterministicRetest({
+      newRunId: "retest-expect-403-single",
+      priorBundle: samplePriorBundle(),
+      priorReplay: {
+        ...sampleReplay(),
+        frames: [sampleReplay().frames[0]!, sampleReplay().frames[3]!],
+      },
+      transport: status403Transport,
+      access: { headers: { "x-auth": "secret-token-value" } },
+      expectedHeadSha: C2,
+      actorId: "act-123456789abc",
+      expectStatus: [403],
+      now: () => "2026-12-18T11:12:15Z",
+    });
+    assert.equal(authzSingleRes.retestOutcome, "inconclusive");
+    assert.equal(authzSingleRes.demotion, "unverified-build");
+    assert.equal(authzSingleRes.sessionRejected, false);
+    assert.equal(authzSingleRes.assertions.passed, 1);
+
+    // 4. Navigation HTTP 500 with --expect-status 200 still surfaces the failed chk-assert-* diagnostic
+    const status500Transport = new RetestMockTransport();
+    status500Transport.metaSha = C2;
+    status500Transport.navStatus = 500;
+    const status500Res = await runDeterministicRetest({
+      newRunId: "retest-status-500",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: status500Transport,
+      expectedHeadSha: C2,
+      actorId: "act-123456789abc",
+      expectStatus: [200],
+      now: () => "2026-12-18T11:12:30Z",
+    });
+    assert.equal(status500Res.retestOutcome, "still-reproduces");
+    assert.equal(status500Res.assertions.total, 1);
+    assert.equal(status500Res.assertions.failed, 1);
+    assert.match(status500Res.assertions.results[0]!.reason, /expected HTTP 200, got HTTP 500/);
+    assert.ok(status500Res.bundle.checks.some((c) => c.id === "chk-assert-1" && c.outcome === "failed"));
+
+    // 5. Off-origin drift after interaction fails closed and cannot falsely pass path-only --expect-url
+    const driftTransport = new RetestMockTransport();
+    driftTransport.metaSha = C2;
+    const origDriftSend = driftTransport.send.bind(driftTransport);
+    driftTransport.send = async (method, params = {}, sessionId) => {
+      if (method === "Runtime.evaluate" && String(params.expression ?? "").includes("el.click()")) {
+        driftTransport.pageUrl = "https://evil.example.com/complete?secret_leak=do_not_show";
+        return { result: { value: true } };
+      }
+      return origDriftSend(method, params, sessionId);
+    };
+    const driftRes = await runDeterministicRetest({
+      newRunId: "retest-off-origin-drift",
+      priorBundle: samplePriorBundle(),
+      priorReplay: {
+        ...sampleReplay(),
+        frames: [
+          sampleReplay().frames[0]!,
+          sampleReplay().frames[3]!, // screenshot while on staging
+          sampleReplay().frames[2]!, // click causes off-origin drift
+        ],
+      },
+      transport: driftTransport,
+      expectedHeadSha: C2,
+      actorId: "act-123456789abc",
+      expectUrl: ["/complete"],
+      now: () => "2026-12-18T11:12:45Z",
+    });
+    assert.equal(driftRes.retestOutcome, "inconclusive");
+    assert.ok(driftRes.bundle.limits.some((l) => l.id === "lim-retest-off-origin"));
+    assert.equal(JSON.stringify(driftRes.notes).includes("secret_leak"), false);
+
+    // 6. Attribute selector [...] is blocked by credential-blind DOM fence (fails closed as blocked/inconclusive)
+    const fencedRes = await runDeterministicRetest({
+      newRunId: "retest-fenced-sel",
+      priorBundle: samplePriorBundle(),
+      priorReplay: sampleReplay(),
+      transport: new RetestMockTransport(),
+      expectedHeadSha: C2,
+      actorId: "act-123456789abc",
+      expectSelector: ['input[value^="tok"]'],
+      now: () => "2026-12-18T11:13:00Z",
+    });
+    assert.equal(fencedRes.retestOutcome, "inconclusive");
+    assert.ok(fencedRes.bundle.limits.some((l) => l.id === "lim-retest-assertions"));
   });
 });

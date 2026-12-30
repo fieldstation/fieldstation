@@ -1106,3 +1106,58 @@ export async function loadAccessFromKeyring(
   }
   return loaded.access;
 }
+
+/**
+ * Returns true when an existing keyring slot carries interactive/cookie/storage session
+ * state eligible for `--refresh-on-expiry` (never true for static-only basicAuth, headers,
+ * or formLogin slots).
+ */
+export async function isRefreshableSessionSlot(
+  store: SecretStore,
+  slot: string,
+  expectedOrigins?: string | readonly string[],
+): Promise<boolean> {
+  const safe = validateCredentialSlotName(slot);
+  const raw = await store.get(`slot:${safe}`);
+  if (raw === null) return false;
+  const loaded = parseKeyringSlotPayload(safe, raw, expectedOrigins);
+  return (
+    loaded.session !== null ||
+    (loaded.access.cookies !== undefined && loaded.access.cookies.length > 0) ||
+    (loaded.access.storage !== undefined && loaded.access.storage.length > 0)
+  );
+}
+
+/**
+ * Merges a freshly captured interactive login session (`cookies`, `storage`, `session`)
+ * into an existing keyring slot without destroying static credentials (`headers`,
+ * `basicAuth`, `formLogin`) or existing `allowedOrigins` bindings.
+ */
+export async function saveRefreshedSessionToKeyring(
+  store: SecretStore,
+  slot: string,
+  capturedAccess: KeyringAccessSettings,
+  expectedOrigins?: string | readonly string[],
+): Promise<void> {
+  const safe = validateCredentialSlotName(slot);
+  const existingRaw = await store.get(`slot:${safe}`);
+  if (existingRaw === null) {
+    await saveAccessToKeyring(store, safe, capturedAccess);
+    return;
+  }
+  const existing = parseKeyringSlotPayload(safe, existingRaw, expectedOrigins);
+  const mergedAllowedOrigins =
+    existing.allowedOrigins !== null && existing.allowedOrigins.length > 0
+      ? [...existing.allowedOrigins]
+      : capturedAccess.allowedOrigins;
+  const merged: KeyringAccessSettings = {
+    ...(existing.access.basicAuth !== undefined ? { basicAuth: existing.access.basicAuth } : {}),
+    ...(existing.access.headers !== undefined ? { headers: existing.access.headers } : {}),
+    ...(existing.access.formLogin !== undefined ? { formLogin: existing.access.formLogin } : {}),
+    ...(capturedAccess.cookies !== undefined ? { cookies: capturedAccess.cookies } : {}),
+    ...(capturedAccess.storage !== undefined ? { storage: capturedAccess.storage } : {}),
+    ...(capturedAccess.session !== undefined ? { session: capturedAccess.session } : {}),
+    ...(mergedAllowedOrigins !== undefined ? { allowedOrigins: mergedAllowedOrigins } : {}),
+  };
+  await saveAccessToKeyring(store, safe, merged);
+}

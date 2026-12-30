@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
+import type { Readable } from "node:stream";
 
 import {
   EVIDENCE_BUNDLE_SCHEMA,
@@ -20,6 +21,7 @@ import {
   retestWords,
   sealEvidenceBundle,
   validateEvidenceBundle,
+  validateExpectUrlPattern,
   type ChangeId,
   type Governance,
   type VerificationEvidenceBundleBody,
@@ -50,8 +52,11 @@ import {
   REPLAY_MANIFEST_SCHEMA,
   Redactor,
   SessionExpiredError,
+  assertSafeDomSelector,
   buildRunNotes,
+  captureInteractiveLoginSession,
   createSecretStore,
+  isRefreshableSessionSlot,
   loadAccessFromKeyring,
   normalizeOrigin,
   readOptionalRunNotes,
@@ -59,7 +64,10 @@ import {
   resolveRunNotes,
   runDeterministicRetest,
   sanitizeNoteText,
+  saveRefreshedSessionToKeyring,
+  validateCredentialSlotName,
   validateReplayManifest,
+  waitForInteractiveLine,
   writeRunNotesAtomic,
   type AccessSettings,
   type CdpTransport,
@@ -85,12 +93,17 @@ export interface RetestCommandArgs {
   readonly headSha: string | undefined;
   readonly buildMetaTag: string | undefined;
   readonly credentialSlot: string | undefined;
+  readonly refreshOnExpiry: boolean;
   readonly tenantDir: string | undefined;
   readonly tenantId: string | undefined;
   readonly config: string | undefined;
   readonly governed: string | undefined;
   readonly expectText: readonly string[];
   readonly forbidText: readonly string[];
+  readonly expectSelector: readonly string[];
+  readonly forbidSelector: readonly string[];
+  readonly expectUrl: readonly string[];
+  readonly expectStatus: readonly number[];
   readonly ingest: boolean;
   readonly tier: OutputTier;
 }
@@ -98,6 +111,11 @@ export interface RetestCommandArgs {
 export interface RetestRuntime {
   readonly transport?: CdpTransport;
   readonly createTransport?: () => Promise<CdpTransport>;
+  readonly loginTransport?: CdpTransport;
+  readonly createLoginTransport?: () => Promise<CdpTransport>;
+  readonly waitForUserReady?: (signal: AbortSignal) => Promise<void>;
+  readonly stdin?: Readable;
+  readonly onPrompt?: (message: string) => void;
   readonly secretStore?: SecretStore;
   readonly formLoginTimeoutMs?: number;
   readonly runId?: string;
@@ -136,12 +154,17 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
   let headSha: string | undefined;
   let buildMetaTag: string | undefined;
   let credentialSlot: string | undefined;
+  let refreshOnExpiry = false;
   let tenantDir: string | undefined;
   let tenantId: string | undefined;
   let config: string | undefined;
   let governed: string | undefined;
   const expectText: string[] = [];
   const forbidText: string[] = [];
+  const expectSelector: string[] = [];
+  const forbidSelector: string[] = [];
+  const expectUrl: string[] = [];
+  const expectStatus: number[] = [];
   let ingest = false;
   let json = false;
   let full = false;
@@ -197,8 +220,15 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
       if (credentialSlot !== undefined) return { error: "Duplicate flag: --credential-slot" };
       const r = takeValue(i, arg);
       if ("error" in r) return r;
+      try {
+        validateCredentialSlotName(r.value);
+      } catch (e) {
+        return { error: errMessage(e) };
+      }
       credentialSlot = r.value;
       i = r.next;
+    } else if (arg === "--refresh-on-expiry") {
+      refreshOnExpiry = true;
     } else if (arg === "--tenant") {
       if (tenantDir !== undefined) return { error: "Duplicate flag: --tenant" };
       const r = takeValue(i, arg);
@@ -241,6 +271,54 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
       }
       forbidText.push(r.value);
       i = r.next;
+    } else if (arg === "--expect-selector") {
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (containsPersonalData(r.value)) {
+        return { error: "--expect-selector must not contain personal data (@-mentions or emails)" };
+      }
+      try {
+        assertSafeDomSelector(r.value);
+      } catch (e) {
+        return { error: `Invalid --expect-selector: ${errMessage(e)}` };
+      }
+      expectSelector.push(r.value);
+      i = r.next;
+    } else if (arg === "--forbid-selector") {
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (containsPersonalData(r.value)) {
+        return { error: "--forbid-selector must not contain personal data (@-mentions or emails)" };
+      }
+      try {
+        assertSafeDomSelector(r.value);
+      } catch (e) {
+        return { error: `Invalid --forbid-selector: ${errMessage(e)}` };
+      }
+      forbidSelector.push(r.value);
+      i = r.next;
+    } else if (arg === "--expect-url") {
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (containsPersonalData(r.value)) {
+        return { error: "--expect-url must not contain personal data (@-mentions or emails)" };
+      }
+      const normalized = validateExpectUrlPattern(r.value);
+      if (normalized === null) {
+        return {
+          error: `Invalid --expect-url ${JSON.stringify(r.value)}: expected a path prefix starting with / or an http(s):// URL without query/hash or dot segments`,
+        };
+      }
+      expectUrl.push(normalized);
+      i = r.next;
+    } else if (arg === "--expect-status") {
+      const r = takeValue(i, arg);
+      if ("error" in r) return r;
+      if (!/^[1-5]\d\d$/.test(r.value.trim())) {
+        return { error: `Invalid --expect-status ${JSON.stringify(r.value)}: expected an HTTP status code (100-599)` };
+      }
+      expectStatus.push(Number(r.value.trim()));
+      i = r.next;
     } else if (arg.startsWith("-")) {
       const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
       return { error: `Unknown flag for fst retest: ${flagName} (run \`fst --help\` for usage)` };
@@ -254,8 +332,13 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
   if (json && full) {
     return { error: "Cannot pass both --json and --full" };
   }
+  if (refreshOnExpiry && credentialSlot === undefined) {
+    return {
+      error: "--refresh-on-expiry requires --credential-slot <name> so refreshed session state is stored in your OS keyring",
+    };
+  }
   if (priorRunId === undefined) {
-    return { error: "Usage: fst retest <run-id> [--url <url>] [--head-sha <sha>] [--credential-slot <slot>] [--ingest] [--json | --full]" };
+    return { error: "Usage: fst retest <run-id> [--url <url>] [--head-sha <sha>] [--credential-slot <slot>] [--refresh-on-expiry] [--ingest] [--json | --full]" };
   }
 
   return {
@@ -265,12 +348,17 @@ export function parseRetestCommand(argv: readonly string[]): RetestCommandArgs |
     headSha,
     buildMetaTag,
     credentialSlot,
+    refreshOnExpiry,
     tenantDir,
     tenantId,
     config,
     governed,
     expectText,
     forbidText,
+    expectSelector,
+    forbidSelector,
+    expectUrl,
+    expectStatus,
     ingest,
     tier: full ? "full" : json ? "agent" : "human",
   };
@@ -438,11 +526,70 @@ export async function runRetestCommand(
     return { code: 2, stdout: "", stderr: `Invalid retest run ID ${JSON.stringify(newRunId)}\n` };
   }
 
-  // 3. Load optional credentials from OS keyring (verifying EVERY origin in targetOrigins and session expiry!)
-  let access: AccessSettings | undefined;
-  if (args.credentialSlot !== undefined) {
+  // 3. Preflight TTY check for --refresh-on-expiry + load optional credentials from OS keyring
+  const stdinStream = retestRuntime.stdin ?? process.stdin;
+  const isTty = "isTTY" in stdinStream && (stdinStream as NodeJS.ReadStream).isTTY === true;
+  if (args.refreshOnExpiry && retestRuntime.waitForUserReady === undefined && !isTty) {
+    return {
+      code: 2,
+      stdout: "",
+      stderr:
+        "--refresh-on-expiry requires an interactive TTY to confirm sign-in completion (or run `fst creds login` manually first).\n",
+    };
+  }
+  const waitForUserReady =
+    retestRuntime.waitForUserReady ??
+    ((signal: AbortSignal) => waitForInteractiveLine(stdinStream, signal));
+
+  const runInteractiveSessionRefresh = async (
+    store: SecretStore,
+    slot: string,
+    reason?: string,
+  ): Promise<AccessSettings> => {
+    const loginTransport =
+      retestRuntime.loginTransport ??
+      (retestRuntime.createLoginTransport !== undefined
+        ? await retestRuntime.createLoginTransport()
+        : await ChromeCdpTransport.launch({ headless: false }));
+    let captureStarted = false;
     try {
-      const store = retestRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
+      const startUrl = args.targetUrl ?? firstOrigin;
+      const prefix = reason !== undefined ? `${reason}\n` : "";
+      const promptMsg = `${prefix}Opened visible browser window for ${new Redactor().redactUrl(startUrl)}. Complete SSO/MFA sign-in, then press Enter here to capture the refreshed session into slot \`${slot}\` (Ctrl+C to cancel)...\n`;
+      if (retestRuntime.onPrompt !== undefined) {
+        retestRuntime.onPrompt(promptMsg);
+      } else {
+        process.stderr.write(promptMsg);
+      }
+      captureStarted = true;
+      const captured = await captureInteractiveLoginSession({
+        transport: loginTransport,
+        allowedOrigins: targetOrigins,
+        startUrl,
+        waitForUserReady,
+        now,
+      });
+      await saveRefreshedSessionToKeyring(store, slot, captured.access, targetOrigins);
+      const reloaded = await loadAccessFromKeyring(store, slot, targetOrigins, { now });
+      if (reloaded === null) {
+        throw new Error(`Credential slot ${JSON.stringify(slot)} could not be loaded after interactive refresh`);
+      }
+      return reloaded;
+    } catch (e) {
+      if (!captureStarted) {
+        await loginTransport.close().catch(() => {});
+      }
+      throw e;
+    }
+  };
+
+  let access: AccessSettings | undefined;
+  let secretStoreRef: SecretStore | undefined;
+  let sessionRefreshed = false;
+  if (args.credentialSlot !== undefined) {
+    const store = retestRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
+    secretStoreRef = store;
+    try {
       const loaded = await loadAccessFromKeyring(store, args.credentialSlot, targetOrigins, { now });
       if (loaded === null) {
         return {
@@ -453,7 +600,14 @@ export async function runRetestCommand(
       }
       access = loaded;
     } catch (e) {
-      if (e instanceof SessionExpiredError) {
+      if (e instanceof SessionExpiredError && args.refreshOnExpiry && !sessionRefreshed) {
+        sessionRefreshed = true;
+        try {
+          access = await runInteractiveSessionRefresh(store, args.credentialSlot, e.message);
+        } catch (refreshErr) {
+          return { code: 1, stdout: "", stderr: `${errMessage(refreshErr)}\n` };
+        }
+      } else if (e instanceof SessionExpiredError) {
         const hint =
           e.hint ?? `Re-run \`fst creds login ${args.credentialSlot} --origin ${firstOrigin}\` to capture a fresh session.`;
         const runsRoot = join(tenantRoot, "runs");
@@ -725,8 +879,9 @@ export async function runRetestCommand(
           stdout: sanitizeGitHubMentions(lines.join("\n")),
           stderr: `${limitMsg}\n`,
         };
+      } else {
+        return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
       }
-      return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
     }
   }
 
@@ -891,20 +1046,25 @@ export async function runRetestCommand(
   const actorSeed = env.USER ?? env.LOGNAME ?? "local-operator";
   const actorId = `act-${createHash("sha256").update(actorSeed).digest("hex").slice(0, 12)}`;
 
-  let result: Awaited<ReturnType<typeof runDeterministicRetest>>;
-  try {
-    result = await runDeterministicRetest({
+  const hasNonFormAuth = (currentAccess: AccessSettings | undefined): boolean =>
+    currentAccess?.cookies !== undefined ||
+    currentAccess?.storage !== undefined ||
+    currentAccess?.basicAuth !== undefined ||
+    currentAccess?.headers !== undefined;
+
+  const executeRetestOnce = (retestTransport: CdpTransport, currentAccess: AccessSettings | undefined) =>
+    runDeterministicRetest({
       newRunId,
       priorBundle: priorRun.bundle,
       priorReplay,
       priorNotes,
-      transport,
+      transport: retestTransport,
       targetUrlOverride: args.targetUrl,
       expectedHeadSha,
       buildMetaTag: args.buildMetaTag ?? selectedProfile?.buildMetaTag ?? DEFAULT_BUILD_META_TAG,
-      access,
+      access: currentAccess,
       credentialSlot: args.credentialSlot,
-      ...(formLoginConfig !== undefined && (access?.formLogin !== undefined || !hasOtherRetestAuth)
+      ...(formLoginConfig !== undefined && (currentAccess?.formLogin !== undefined || !hasNonFormAuth(currentAccess))
         ? { formLogin: formLoginConfig }
         : {}),
       ...(retestRuntime.formLoginTimeoutMs !== undefined
@@ -914,8 +1074,39 @@ export async function runRetestCommand(
       actorId,
       ...(args.expectText.length > 0 ? { expectText: args.expectText } : {}),
       ...(args.forbidText.length > 0 ? { forbidText: args.forbidText } : {}),
+      ...(args.expectSelector.length > 0 ? { expectSelector: args.expectSelector } : {}),
+      ...(args.forbidSelector.length > 0 ? { forbidSelector: args.forbidSelector } : {}),
+      ...(args.expectUrl.length > 0 ? { expectUrl: args.expectUrl } : {}),
+      ...(args.expectStatus.length > 0 ? { expectStatus: args.expectStatus } : {}),
       now,
     });
+
+  let result: Awaited<ReturnType<typeof runDeterministicRetest>>;
+  try {
+    result = await executeRetestOnce(transport, access);
+    if (
+      result.sessionRejected &&
+      result.canRefreshSession &&
+      args.refreshOnExpiry &&
+      !sessionRefreshed &&
+      args.credentialSlot !== undefined &&
+      secretStoreRef !== undefined &&
+      (await isRefreshableSessionSlot(secretStoreRef, args.credentialSlot, targetOrigins))
+    ) {
+      sessionRefreshed = true;
+      access = await runInteractiveSessionRefresh(
+        secretStoreRef,
+        args.credentialSlot,
+        result.sessionRejectionReason ?? "Session was rejected by target origin",
+      );
+      rmSync(capturesDir, { recursive: true, force: true });
+      mkdirSync(capturesDir, { mode: 0o700 });
+      const retryTransport =
+        retestRuntime.createTransport !== undefined
+          ? await retestRuntime.createTransport()
+          : await ChromeCdpTransport.launch();
+      result = await executeRetestOnce(retryTransport, access);
+    }
   } catch (e) {
     rmSync(runDir, { recursive: true, force: true });
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
@@ -1018,7 +1209,18 @@ export async function runRetestCommand(
   if (args.tier === "full") {
     return {
       code: exitCode,
-      stdout: `${JSON.stringify({ bundle: result.bundle, replay: result.replay, grade, steps: result.steps, retestOutcome: result.retestOutcome, demotion: result.demotion, ...(result.sessionRejected ? { sessionBlocked: true, sessionRejected: true, sessionHint: result.sessionHint } : {}), ingested }, null, 2)}\n`,
+      stdout: `${JSON.stringify({
+        bundle: result.bundle,
+        replay: result.replay,
+        grade,
+        steps: result.steps,
+        assertions: result.assertions,
+        retestOutcome: result.retestOutcome,
+        demotion: result.demotion,
+        ...(result.sessionRejected ? { sessionBlocked: true, sessionRejected: true, sessionHint: result.sessionHint } : {}),
+        ...(sessionRefreshed ? { sessionRefreshed: true } : {}),
+        ingested,
+      }, null, 2)}\n`,
       stderr: sessionStderr,
     };
   }
@@ -1040,10 +1242,12 @@ export async function runRetestCommand(
           prHeadServed: result.bundle.change.pr_head_served,
         },
         grade,
+        assertions: result.assertions,
         stepsExecuted: result.steps.length,
         captureCount: result.captureCount,
         withheldCaptureCount: result.withheldCaptureCount,
         ...(result.sessionRejected ? { sessionBlocked: true, sessionRejected: true, sessionHint: result.sessionHint } : {}),
+        ...(sessionRefreshed ? { sessionRefreshed: true } : {}),
         ingested,
         bundlePath,
       }, null, 2)}\n`,
@@ -1056,6 +1260,7 @@ export async function runRetestCommand(
       ? firstOrigin
       : `${result.bundle.change.repo}#${result.bundle.change.pr}`;
   const checkedShort = result.bundle.change.checked_sha ? `\`${result.bundle.change.checked_sha.slice(0, 7)}\`` : "unknown";
+  const failedAssertions = result.assertions.results.filter((r) => !r.passed).slice(0, 5);
   const lines = [
     `# Deterministic retest (0 tokens): ${prLabel}`,
     "",
@@ -1063,12 +1268,18 @@ export async function runRetestCommand(
     `**Build:** ${checkedShort} (\`${result.bundle.change.build_state}\`) · **Provenance:** \`${grade.provenance}\` · **Sufficiency:** \`${grade.sufficiency}\``,
     "",
     `- **Steps replayed:** ${result.steps.length} · **Captures:** ${result.captureCount} (${result.withheldCaptureCount} withheld)`,
+    ...(result.assertions.total > 0
+      ? [
+          `- **Assertions:** ${result.assertions.passed}/${result.assertions.total} passed${result.assertions.failed > 0 ? ` (${result.assertions.failed} failed)` : ""}`,
+          ...failedAssertions.map((r) => `  - Failed (${r.kind}): ${r.reason}`),
+        ]
+      : []),
     `- **Guarantees:** ${guaranteesLine(result.bundle.execution.guarantees)}`,
     ...(result.sessionRejected && result.sessionHint !== null
       ? [`- **Next:** ${result.sessionHint}`]
       : result.demotion === "no-assertions"
         ? [
-            `- **Next:** inspect fresh captures in \`fst triage ${newRunId}\` or re-run with \`--expect-text\` / \`--forbid-text\` to verify the fix automatically.`,
+            `- **Next:** inspect fresh captures in \`fst triage ${newRunId}\` or re-run with \`--expect-text\`, \`--forbid-text\`, \`--expect-selector\`, \`--forbid-selector\`, \`--expect-url\`, or \`--expect-status\` to verify the fix automatically.`,
           ]
         : []),
     "",

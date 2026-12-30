@@ -36,6 +36,8 @@ class FakeRetestTransport implements CdpTransport {
   readonly #listeners = new Map<string, CdpEventListener[]>();
   pageUrl = "about:blank";
   metaSha: string = C2;
+  navStatus = 200;
+  visibleSelectors = new Set<string>(["#receipt-ready"]);
 
   async send(
     method: string,
@@ -53,7 +55,7 @@ class FakeRetestTransport implements CdpTransport {
           requestId: "req-1",
           frameId: "frame-1",
           type: "Document",
-          response: { url: this.pageUrl, status: 200 },
+          response: { url: this.pageUrl, status: this.navStatus },
         },
         sessionId,
       );
@@ -69,6 +71,11 @@ class FakeRetestTransport implements CdpTransport {
       }
       if (expr.includes("localStorage") && expr.includes("sessionStorage")) return { result: { value: [] } };
       if (expr.includes("el.click()")) return { result: { value: true } };
+      if (expr.includes("document.querySelectorAll(") && expr.includes("getClientRects")) {
+        const m = /document\.querySelectorAll\(("(?:[^"\\]|\\.)*")\)/.exec(expr);
+        const sel = m ? (JSON.parse(m[1]!) as string) : "";
+        return { result: { value: { valid: true, visible: this.visibleSelectors.has(sel) } } };
+      }
       return { result: { value: { title: "Checkout", url: this.pageUrl, text: "Fixed total $0.00", interactive: [] } } };
     }
     return {};
@@ -489,5 +496,307 @@ describe("fst retest CLI: 0-token deterministic replay across tiers", () => {
     assert.equal(missingFormParsed.retestOutcome, "inconclusive");
     assert.equal(missingFormParsed.grade.claim, "blocked-or-not-assessed");
     assert.equal(missingFormParsed.sessionBlocked, true);
+
+    // 7. Richer deterministic assertion CLI flags, validation, and 3-tier output (#41)
+    const badAttrSel = await runCli(["retest", "verify-c1", "--expect-selector", 'input[name="x"]'], { cwd: dir });
+    assert.equal(badAttrSel.code, 2);
+    assert.match(badAttrSel.stderr, /Attribute selectors/);
+
+    const badUrlFlag = await runCli(["retest", "verify-c1", "--expect-url", "/../secret"], { cwd: dir });
+    assert.equal(badUrlFlag.code, 2);
+    assert.match(badUrlFlag.stderr, /Invalid --expect-url/);
+
+    const badStatusFlag = await runCli(["retest", "verify-c1", "--expect-status", "999"], { cwd: dir });
+    assert.equal(badStatusFlag.code, 2);
+    assert.match(badStatusFlag.stderr, /Invalid --expect-status/);
+
+    const orphanRefresh = await runCli(["retest", "verify-c1", "--refresh-on-expiry"], { cwd: dir });
+    assert.equal(orphanRefresh.code, 2);
+    assert.match(orphanRefresh.stderr, /--refresh-on-expiry requires --credential-slot/);
+
+    // Non-TTY fails closed for --refresh-on-expiry before launching Chromium
+    const { PassThrough } = await import("node:stream");
+    const nonTtyRes = await runCli(
+      ["retest", "verify-c1", "--tenant", tenantDir, "--credential-slot", "staging-expired", "--refresh-on-expiry"],
+      { cwd: dir, verifyRuntime: { secretStore: store, stdin: new PassThrough() } },
+    );
+    assert.equal(nonTtyRes.code, 2);
+    assert.match(nonTtyRes.stderr, /requires an interactive TTY/);
+
+    const richJsonRes = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--expect-selector",
+        "#receipt-ready",
+        "--forbid-selector",
+        ".error-banner",
+        "--expect-url",
+        "/checkout",
+        "--expect-status",
+        "200",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: { runId: "retest-rich-json", transport: new FakeRetestTransport(), now: () => "2026-12-18T11:45:00Z" },
+      },
+    );
+    assert.equal(richJsonRes.code, 0, richJsonRes.stderr);
+    const richParsed = JSON.parse(richJsonRes.stdout) as {
+      retestOutcome: string;
+      assertions: { total: number; passed: number; failed: number; results: readonly { kind: string; passed: boolean }[] };
+    };
+    assert.equal(richParsed.retestOutcome, "fixed");
+    assert.equal(richParsed.assertions.total, 4);
+    assert.equal(richParsed.assertions.passed, 4);
+    assert.equal(richParsed.assertions.failed, 0);
+
+    // Human tier prints assertion counts & redacted failure reasons
+    const richFailHuman = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--expect-selector",
+        "#missing-node",
+        "--expect-status",
+        "201",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: { runId: "retest-rich-human-fail", transport: new FakeRetestTransport(), now: () => "2026-12-18T11:46:00Z" },
+      },
+    );
+    assert.equal(richFailHuman.code, 1);
+    assert.match(richFailHuman.stdout, /\*\*Assertions:\*\* 0\/2 passed \(2 failed\)/);
+    assert.match(richFailHuman.stdout, /Failed \(expect-status\): expected HTTP 201, got HTTP 200/);
+
+    // 8. --refresh-on-expiry refreshes expired keyring slot AND retries runtime same-origin sign-in wall once (#41)
+    const makeLoginTransport = (lifecycle: string[], cookieVal: string): CdpTransport => ({
+      async send(method) {
+        if (method === "Target.getTargets") {
+          return { targetInfos: [{ targetId: "p-1", type: "page", url: "https://staging.example.com/checkout" }] };
+        }
+        if (method === "Target.attachToTarget") return { sessionId: "login-sid" };
+        if (method === "Network.getCookies") {
+          return {
+            cookies: [
+              {
+                name: "sso_sid",
+                value: cookieVal,
+                domain: "staging.example.com",
+                path: "/",
+                httpOnly: true,
+                secure: true,
+                expires: Math.floor(Date.parse("2026-12-18T16:00:00Z") / 1000),
+              },
+            ],
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          return {
+            result: {
+              value: {
+                origin: "https://staging.example.com",
+                href: "https://staging.example.com/checkout",
+                localStorage: {},
+                sessionStorage: {},
+              },
+            },
+          };
+        }
+        return {};
+      },
+      on() {},
+      async close() {
+        lifecycle.push("visible-closed");
+      },
+    });
+
+    // 8a. Preflight expired slot refresh
+    const preflightLifecycle: string[] = [];
+    const refreshedPreflight = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--credential-slot",
+        "staging-expired",
+        "--refresh-on-expiry",
+        "--expect-status",
+        "200",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "retest-refresh-preflight",
+          secretStore: store,
+          loginTransport: makeLoginTransport(preflightLifecycle, "refreshed-preflight-cookie-999"),
+          waitForUserReady: async () => {},
+          onPrompt: () => {},
+          createTransport: async () => {
+            preflightLifecycle.push("headless-launched");
+            return new FakeRetestTransport();
+          },
+          now: () => "2026-12-18T11:50:00Z",
+        },
+      },
+    );
+    assert.equal(refreshedPreflight.code, 0, refreshedPreflight.stderr);
+    assert.deepEqual(preflightLifecycle, ["visible-closed", "headless-launched"]);
+    const preflightOut = JSON.parse(refreshedPreflight.stdout) as {
+      retestOutcome: string;
+      sessionRefreshed: boolean;
+      bundlePath: string;
+    };
+    assert.equal(preflightOut.retestOutcome, "fixed");
+    assert.equal(preflightOut.sessionRefreshed, true);
+    assert.equal(readFileSync(preflightOut.bundlePath, "utf8").includes("refreshed-preflight-cookie-999"), false);
+
+    // 8b. Static-only basicAuth slot does NOT trigger interactive refresh (never wipes static creds)
+    let staticLoginOpened = false;
+    const staticNoRefresh = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--credential-slot",
+        "staging-bound",
+        "--refresh-on-expiry",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "retest-static-no-refresh",
+          secretStore: store,
+          createLoginTransport: async () => {
+            staticLoginOpened = true;
+            return makeLoginTransport([], "unused");
+          },
+          waitForUserReady: async () => {},
+          onPrompt: () => {},
+          createTransport: async () => {
+            const t = new FakeRetestTransport();
+            t.navStatus = 403;
+            return t;
+          },
+          now: () => "2026-12-18T11:52:00Z",
+        },
+      },
+    );
+    assert.equal(staticNoRefresh.code, 1);
+    assert.equal(staticLoginOpened, false, "static-only basicAuth slot must not launch interactive SSO refresh");
+
+    // 8c. Runtime same-origin sign-in wall on session slot with bypass header + extra allowedOrigins:
+    //     refreshes once, preserves headers & allowedOrigins, and succeeds cleanly on retry
+    await saveAccessToKeyring(store, "staging-sso-wall", {
+      allowedOrigins: ["https://staging.example.com", "https://api.staging.example.com"],
+      headers: { "x-vercel-protection-bypass": "keep-bypass-header-secret" },
+      cookies: [
+        {
+          name: "sso_sid",
+          value: "stale-wall-cookie",
+          url: "https://staging.example.com/",
+          expires: Math.floor(Date.parse("2026-12-18T15:00:00Z") / 1000),
+        },
+      ],
+      session: {
+        capturedAt: "2026-12-18T10:00:00Z",
+        expiresAt: "2026-12-18T15:00:00Z",
+        source: "interactive-login",
+      },
+    });
+    const runtimeLifecycle: string[] = [];
+    const promptsSeen: string[] = [];
+    let attempt = 0;
+    const runtimeRefreshRes = await runCli(
+      [
+        "retest",
+        "verify-c1",
+        "--tenant",
+        tenantDir,
+        "--head-sha",
+        C2,
+        "--credential-slot",
+        "staging-sso-wall",
+        "--refresh-on-expiry",
+        "--expect-url",
+        "/checkout",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "retest-refresh-runtime",
+          secretStore: store,
+          createLoginTransport: async () => makeLoginTransport(runtimeLifecycle, "refreshed-runtime-cookie-888"),
+          waitForUserReady: async () => {},
+          onPrompt: (m: string) => promptsSeen.push(m),
+          createTransport: async () => {
+            attempt++;
+            runtimeLifecycle.push(`headless-${attempt}`);
+            const t = new FakeRetestTransport();
+            if (attempt === 1) {
+              const orig = t.send.bind(t);
+              t.send = async (method, params = {}, sessionId) => {
+                if (method === "Page.navigate") {
+                  // Simulate same-origin redirect to /login
+                  t.pageUrl = "https://staging.example.com/login";
+                  t.emit(
+                    "Network.responseReceived",
+                    { requestId: "req-login", frameId: "frame-1", type: "Document", response: { url: t.pageUrl, status: 200 } },
+                    sessionId,
+                  );
+                  return { frameId: "frame-1" };
+                }
+                return orig(method, params, sessionId);
+              };
+            }
+            return t;
+          },
+          now: () => "2026-12-18T11:55:00Z",
+        },
+      },
+    );
+    assert.equal(runtimeRefreshRes.code, 0, runtimeRefreshRes.stderr);
+    assert.deepEqual(runtimeLifecycle, ["headless-1", "visible-closed", "headless-2"]);
+    assert.match(promptsSeen[0] ?? "", /redirected to same-origin sign-in page/i);
+    assert.equal((promptsSeen[0] ?? "").includes("Re-run `fst creds login"), false);
+    const runtimeRefreshOut = JSON.parse(runtimeRefreshRes.stdout) as {
+      retestOutcome: string;
+      sessionRefreshed: boolean;
+    };
+    assert.equal(runtimeRefreshOut.retestOutcome, "fixed");
+    assert.equal(runtimeRefreshOut.sessionRefreshed, true);
+    // Verify pre-existing headers and extra allowedOrigins survived the refresh merge intact!
+    const mergedRaw = JSON.parse((await store.get("slot:staging-sso-wall"))!) as {
+      headers?: Record<string, string>;
+      allowedOrigins?: string[];
+      cookies?: { value: string }[];
+    };
+    assert.equal(mergedRaw.headers?.["x-vercel-protection-bypass"], "keep-bypass-header-secret");
+    assert.deepEqual(mergedRaw.allowedOrigins, ["https://staging.example.com", "https://api.staging.example.com"]);
+    assert.equal(mergedRaw.cookies?.[0]?.value, "refreshed-runtime-cookie-888");
   });
 });

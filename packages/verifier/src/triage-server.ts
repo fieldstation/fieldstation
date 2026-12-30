@@ -711,6 +711,35 @@ function renderTriageHtml(
       ? `${lightboxCaptures.length} screenshot${lightboxCaptures.length === 1 ? "" : "s"} · ${withheldCount} hidden for privacy`
       : `${lightboxCaptures.length} screenshot${lightboxCaptures.length === 1 ? "" : "s"}`;
 
+  const assertionChecks = bundle.checks.filter((c) => c.id.startsWith("chk-assert-"));
+  const assertionsPassedCount = assertionChecks.filter((c) => c.outcome === "passed").length;
+  const assertionsHtml =
+    assertionChecks.length === 0
+      ? ""
+      : `<section class="section" aria-label="Deterministic assertions">
+          <h2>Deterministic Assertions (${assertionsPassedCount}/${assertionChecks.length} passed)</h2>
+          <ul class="limits-list">
+            ${assertionChecks
+              .map((c) => {
+                const resolved = resolvedNotes.checks.get(c.id);
+                const tone =
+                  c.outcome === "passed" ? "ok" : c.outcome === "failed" ? "danger" : "warn";
+                const label =
+                  c.outcome === "passed" ? "PASS" : c.outcome === "failed" ? "FAIL" : "UNKNOWN";
+                const mismatchBadge =
+                  resolved?.status === "mismatch"
+                    ? ' <span class="pill warn">note hash mismatch</span>'
+                    : "";
+                const desc =
+                  resolved?.status === "verified"
+                    ? `${escapeHtml(resolved.note.text)} — ${escapeHtml(resolved.note.reason)}`
+                    : `Assertion <code>${escapeHtml(c.id)}</code> (hash <code>${escapeHtml(c.text_hash.slice(0, 12))}</code>)${mismatchBadge}`;
+                return `<li><span class="pill ${tone}">${label}</span> ${desc}</li>`;
+              })
+              .join("\n")}
+          </ul>
+        </section>`;
+
   const checksAuditHtml =
     bundle.checks.length === 0
       ? ""
@@ -1279,6 +1308,8 @@ function renderTriageHtml(
   </header>
 
   ${limitsHtml}
+
+  ${assertionsHtml}
 
   <section class="section">
     <h2>Screenshots</h2>

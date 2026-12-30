@@ -810,6 +810,257 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     };
     assert.equal(interactiveOut.guarantees.passwords_hidden_count, 1);
     assert.equal(readFileSync(interactiveOut.bundlePath, "utf8").includes("captured-interactive-secret-1234"), false);
+
+    // 4. --refresh-on-expiry guards + preflight expired slot refresh + runtime same-origin sign-in wall retry (#41)
+    const noSlotRefresh = await runCli(["verify", "https://staging.example.com/dashboard", "--refresh-on-expiry"]);
+    assert.equal(noSlotRefresh.code, 2);
+    assert.match(noSlotRefresh.stderr, /--refresh-on-expiry requires --credential-slot/);
+
+    const bothFlags = await runCli([
+      "verify",
+      "https://staging.example.com/dashboard",
+      "--credential-slot",
+      "expired-sso",
+      "--interactive-login",
+      "--refresh-on-expiry",
+    ]);
+    assert.equal(bothFlags.code, 2);
+    assert.match(bothFlags.stderr, /Cannot combine --interactive-login with --refresh-on-expiry/);
+
+    const nonTtyVerifyRefresh = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "expired-sso",
+        "--refresh-on-expiry",
+      ],
+      { cwd: dir, verifyRuntime: { secretStore: store, stdin: new PassThrough() } satisfies VerifyRuntime },
+    );
+    assert.equal(nonTtyVerifyRefresh.code, 2);
+    assert.match(nonTtyVerifyRefresh.stderr, /requires an interactive TTY/);
+
+    // 4a. Preflight expired slot refresh -> visible login closes before headless verify launches
+    const refreshOrder: string[] = [];
+    const makeVerifyLoginTransport = (order: string[], cookieVal: string): CdpTransport => ({
+      async send(method) {
+        if (method === "Target.getTargets") {
+          return { targetInfos: [{ targetId: "p-1", type: "page", url: "https://staging.example.com/dashboard" }] };
+        }
+        if (method === "Target.attachToTarget") return { sessionId: "login-sid" };
+        if (method === "Network.getCookies") {
+          return {
+            cookies: [
+              {
+                name: "sso_sid",
+                value: cookieVal,
+                domain: "staging.example.com",
+                path: "/",
+                httpOnly: true,
+                secure: true,
+                expires: Math.floor(Date.parse("2026-12-23T18:00:00Z") / 1000),
+              },
+            ],
+          };
+        }
+        if (method === "Runtime.evaluate") {
+          return {
+            result: {
+              value: {
+                origin: "https://staging.example.com",
+                href: "https://staging.example.com/dashboard",
+                localStorage: {},
+                sessionStorage: {},
+              },
+            },
+          };
+        }
+        return {};
+      },
+      on() {},
+      async close() {
+        order.push("visible-closed");
+      },
+    });
+
+    const preflightRefreshVerify = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "expired-sso",
+        "--refresh-on-expiry",
+        "--restricted",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-refresh-preflight",
+          secretStore: store,
+          loginTransport: makeVerifyLoginTransport(refreshOrder, "refreshed-verify-cookie-111"),
+          waitForUserReady: async () => {},
+          onPrompt: () => {},
+          createTransport: async () => {
+            refreshOrder.push("headless-launched");
+            return new FakeTransport();
+          },
+          now: () => "2026-12-23T12:00:00Z",
+          sessionDriver: async ({ mcp }) => {
+            const shot = await mcp.handleRequest({ id: 1, method: "tools/call", params: { name: "screenshot", arguments: { label: "ok" } } });
+            const parsedShot = JSON.parse(((shot?.result as { content: { text: string }[] }).content[0]!).text) as { sha256: string };
+            await mcp.handleRequest({
+              id: 2,
+              method: "tools/call",
+              params: {
+                name: "report_check",
+                arguments: { id: "chk-refreshed", text: "Authed after refresh", source: "ticket", outcome: "passed", basis: "seen", evidence_hashes: [parsedShot.sha256], reason: "ok" },
+              },
+            });
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "ok", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(preflightRefreshVerify.code, 0, preflightRefreshVerify.stderr);
+    assert.deepEqual(refreshOrder, ["visible-closed", "headless-launched"]);
+    const preflightVerifyOut = JSON.parse(preflightRefreshVerify.stdout) as { sessionRefreshed: boolean; bundlePath: string };
+    assert.equal(preflightVerifyOut.sessionRefreshed, true);
+    assert.equal(readFileSync(preflightVerifyOut.bundlePath, "utf8").includes("refreshed-verify-cookie-111"), false);
+
+    // 4b. Runtime same-origin sign-in wall redirect -> refreshes once, retries cleanly, and succeeds
+    const runtimeRefreshOrder: string[] = [];
+    let verifyAttempt = 0;
+    const runtimeRefreshVerify = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "live-but-rejected",
+        "--refresh-on-expiry",
+        "--restricted",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-refresh-runtime",
+          secretStore: store,
+          createLoginTransport: async () => makeVerifyLoginTransport(runtimeRefreshOrder, "refreshed-verify-cookie-222"),
+          waitForUserReady: async () => {},
+          onPrompt: () => {},
+          createTransport: async () => {
+            verifyAttempt++;
+            runtimeRefreshOrder.push(`headless-${verifyAttempt}`);
+            if (verifyAttempt === 1) {
+              const wallListeners = new Map<string, ((p: Record<string, unknown>, s?: string) => void)[]>();
+              return {
+                async send(method, _params = {}, sessionId) {
+                  if (method === "Target.createBrowserContext") return { browserContextId: "ctx-1" };
+                  if (method === "Target.createTarget") return { targetId: "t-1" };
+                  if (method === "Target.attachToTarget") return { sessionId: "s-1" };
+                  if (method === "Page.navigate") {
+                    for (const fn of wallListeners.get("Network.responseReceived") ?? []) {
+                      fn({ requestId: "r-wall", frameId: "f-1", type: "Document", response: { url: "https://staging.example.com/login", status: 200 } }, sessionId);
+                    }
+                    return { frameId: "f-1" };
+                  }
+                  return {};
+                },
+                on(method, listener) {
+                  const list = wallListeners.get(method) ?? [];
+                  list.push(listener);
+                  wallListeners.set(method, list);
+                },
+                async close() {
+                  runtimeRefreshOrder.push("headless-1-closed");
+                },
+              } satisfies CdpTransport;
+            }
+            return new FakeTransport();
+          },
+          now: () => "2026-12-23T12:00:00Z",
+          sessionDriver: async ({ mcp }) => {
+            const shot = await mcp.handleRequest({ id: 1, method: "tools/call", params: { name: "screenshot", arguments: { label: "ok2" } } });
+            const parsedShot = JSON.parse(((shot?.result as { content: { text: string }[] }).content[0]!).text) as { sha256: string };
+            await mcp.handleRequest({
+              id: 2,
+              method: "tools/call",
+              params: {
+                name: "report_check",
+                arguments: { id: "chk-refreshed-2", text: "Authed after wall refresh", source: "ticket", outcome: "passed", basis: "seen", evidence_hashes: [parsedShot.sha256], reason: "ok" },
+              },
+            });
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "ok", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(runtimeRefreshVerify.code, 0, runtimeRefreshVerify.stderr);
+    assert.deepEqual(runtimeRefreshOrder, ["headless-1", "headless-1-closed", "visible-closed", "headless-2"]);
+    const runtimeVerifyOut = JSON.parse(runtimeRefreshVerify.stdout) as { sessionRefreshed: boolean };
+    assert.equal(runtimeVerifyOut.sessionRefreshed, true);
+
+    // 4c. Cancelled runtime refresh cleans up orphaned runDir (no empty directory left behind)
+    const cancelledVerify = await runCli(
+      [
+        "verify",
+        "https://staging.example.com/dashboard",
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "live-but-rejected",
+        "--refresh-on-expiry",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice" },
+        verifyRuntime: {
+          runId: "verify-refresh-cancelled",
+          secretStore: store,
+          createLoginTransport: async () => makeVerifyLoginTransport([], "unused"),
+          waitForUserReady: async () => {
+            throw new Error("Interactive login cancelled by user (SIGINT)");
+          },
+          onPrompt: () => {},
+          createTransport: async () => {
+            const wallListeners = new Map<string, ((p: Record<string, unknown>, s?: string) => void)[]>();
+            return {
+              async send(method, _params = {}, sessionId) {
+                if (method === "Target.createBrowserContext") return { browserContextId: "ctx-1" };
+                if (method === "Target.createTarget") return { targetId: "t-1" };
+                if (method === "Target.attachToTarget") return { sessionId: "s-1" };
+                if (method === "Page.navigate") {
+                  for (const fn of wallListeners.get("Network.responseReceived") ?? []) {
+                    fn({ requestId: "r-wall", frameId: "f-1", type: "Document", response: { url: "https://staging.example.com/login", status: 200 } }, sessionId);
+                  }
+                  return { frameId: "f-1" };
+                }
+                return {};
+              },
+              on(method, listener) {
+                const list = wallListeners.get(method) ?? [];
+                list.push(listener);
+                wallListeners.set(method, list);
+              },
+              async close() {},
+            } satisfies CdpTransport;
+          },
+          now: () => "2026-12-23T12:00:00Z",
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(cancelledVerify.code, 1);
+    assert.equal(existsSync(join(tenantDir, "runs", "verify-refresh-cancelled")), false, "cancelled refresh must not leave orphaned runDir");
   });
 
   test("executes declarative formLogin before agent connects and fails closed as blocked-or-not-assessed on failure (#31)", async () => {

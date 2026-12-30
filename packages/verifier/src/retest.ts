@@ -2,17 +2,20 @@
 //
 // Replays a prior verification run's `replay.json` actions through
 // `CredentialBlindHarness` without invoking any LLM agent, checks the served
-// build meta-tag against the new head SHA, applies pure core retest demotion
-// rules (same-build / unverified-build / incomplete), and seals a follow-up
-// `fieldstation-evidence/1` bundle linked via `run.follows`.
+// build meta-tag against the new head SHA, evaluates deterministic assertions
+// via pure `@fieldstationsh/core`, applies core retest demotion rules, and
+// seals a follow-up `fieldstation-evidence/1` bundle linked via `run.follows`.
 
 import { createHash } from "node:crypto";
 
 import {
   EVIDENCE_BUNDLE_SCHEMA,
   computeGuarantees,
+  evaluateRetestAssertions,
   evaluateRetestOutcome,
   sealEvidenceBundle,
+  type RetestAssertionResult,
+  type RetestAssertionsSummary,
   type RetestDemotion,
   type RetestOutcome,
   type VerificationEvidenceBundle,
@@ -46,6 +49,13 @@ function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+const EMPTY_ASSERTIONS: RetestAssertionsSummary = {
+  total: 0,
+  passed: 0,
+  failed: 0,
+  results: [],
+};
+
 export interface DeterministicRetestStepResult {
   readonly seq: number;
   readonly action: ReplayFrame["action"];
@@ -75,6 +85,14 @@ export interface DeterministicRetestOptions {
   readonly expectText?: readonly string[] | undefined;
   /** Optional deterministic visible-text assertions that must NOT appear during replay to claim `fixed`. */
   readonly forbidText?: readonly string[] | undefined;
+  /** Optional CSS selectors (no `[...]` attribute selectors) that must match a visible element. */
+  readonly expectSelector?: readonly string[] | undefined;
+  /** Optional CSS selectors (no `[...]` attribute selectors) that must NOT match any visible element. */
+  readonly forbidSelector?: readonly string[] | undefined;
+  /** Optional segment-boundary URL or path-prefix assertions matched against the final post-replay URL. */
+  readonly expectUrl?: readonly string[] | undefined;
+  /** Optional expected HTTP status code(s) matched against primary document navigation status. */
+  readonly expectStatus?: readonly number[] | undefined;
   readonly now?: (() => string) | undefined;
 }
 
@@ -83,11 +101,15 @@ export interface DeterministicRetestResult {
   readonly replay: ReplayManifest;
   readonly notes: RunNotesManifest;
   readonly steps: readonly DeterministicRetestStepResult[];
+  readonly assertions: RetestAssertionsSummary;
   readonly retestOutcome: RetestOutcome;
   readonly demotion: RetestDemotion | null;
   readonly captureCount: number;
   readonly withheldCaptureCount: number;
   readonly sessionRejected: boolean;
+  /** True when rejection was an expired/rejected interactive session (eligible for `--refresh-on-expiry`), false for formLogin config errors. */
+  readonly canRefreshSession: boolean;
+  readonly sessionRejectionReason: string | null;
   readonly sessionHint: string | null;
 }
 
@@ -239,11 +261,16 @@ export async function runDeterministicRetest(
     };
     const seenCaptureHashes: string[] = [];
     const observedSnapshotTexts: string[] = [];
+    const expectedStatusSet = new Set(options.expectStatus ?? []);
+    let lastRecordedNavStatus: number | null = null;
+    let statusFailureDuringNav = false;
     let hadFailure = false;
     let hadBlock = false;
     let hadWithheld = false;
     let screenshotAttempted = false;
     let sessionRejected = false;
+    let canRefreshSession = false;
+    let sessionRejectionReason: string | null = null;
     let sessionHint: string | null = null;
 
     await harness.start();
@@ -321,11 +348,21 @@ export async function runDeterministicRetest(
           const target = resolveReplayUrl(frame.url, overrideOrigin);
           const nav = await harness.navigate(target);
           navigatedOnce = true;
+          if (nav.status !== null) lastRecordedNavStatus = nav.status;
           if (options.access !== undefined) {
-            const rejection = detectSessionRejection(nav);
+            const explicitlyExpectingAuthStatus =
+              (nav.status === 401 || nav.status === 403) &&
+              expectedStatusSet.has(nav.status) &&
+              nav.finalOriginAllowed !== false &&
+              nav.redirectedToLoginWall !== true;
+            const rejection = explicitlyExpectingAuthStatus
+              ? { rejected: false, reason: null }
+              : detectSessionRejection(nav);
             if (rejection.rejected) {
               hadBlock = true;
               sessionRejected = true;
+              canRefreshSession = true;
+              sessionRejectionReason = rejection.reason;
               const hintOrigin = [...allowedOrigins][0] ?? normalizeOrigin(target);
               const slotArg = options.credentialSlot ?? "<slot>";
               sessionHint = `Re-run \`fst creds login ${slotArg} --origin ${hintOrigin}\` to capture a fresh session.`;
@@ -342,8 +379,11 @@ export async function runDeterministicRetest(
               break;
             }
           }
-          const statusBad = nav.status !== null && nav.status >= 400;
-          if (statusBad) hadFailure = true;
+          const statusBad = nav.status !== null && nav.status >= 400 && !expectedStatusSet.has(nav.status);
+          if (statusBad) {
+            hadFailure = true;
+            statusFailureDuringNav = true;
+          }
           steps.push({
             seq: frame.seq,
             action: "navigate",
@@ -479,49 +519,129 @@ export async function runDeterministicRetest(
     // Re-check build after the final action in case an interaction triggered a navigation/deploy.
     if (navigatedOnce && !hadFailure && !hadBlock) {
       await harness.checkBuild().catch(() => {});
+      // Fail closed if an interaction caused off-origin drift (prevents path-only --expect-url or --expect-status from passing on an unauthorized origin).
+      if (!harness.isCurrentOriginAllowed()) {
+        hadBlock = true;
+        const offOrigin = harness.currentUrl();
+        if (options.access !== undefined) {
+          sessionRejected = true;
+          canRefreshSession = true;
+          sessionRejectionReason = `Session rejected: drifted off-origin to ${offOrigin} after replay interaction`;
+          const hintOrigin = [...allowedOrigins][0] ?? "";
+          const slotArg = options.credentialSlot ?? "<slot>";
+          sessionHint = `Re-run \`fst creds login ${slotArg} --origin ${hintOrigin}\` to capture a fresh session.`;
+          pushLimit("lim-session-rejected", `${sessionRejectionReason}. ${sessionHint}`);
+        } else {
+          pushLimit(
+            "lim-retest-off-origin",
+            `Replay drifted to ${offOrigin}, outside allowlisted origins (${[...allowedOrigins].join(", ")})`,
+          );
+        }
+      }
     }
 
-    // Evaluate optional deterministic visible-text assertions against captured snapshots.
+    // Evaluate all configured deterministic assertions purely via `@fieldstationsh/core`.
     const expectTexts = (options.expectText ?? []).filter((t) => t.length > 0);
     const forbidTexts = (options.forbidText ?? []).filter((t) => t.length > 0);
-    const hasConfiguredAssertions = expectTexts.length > 0 || forbidTexts.length > 0;
+    const expectSelectors = (options.expectSelector ?? []).filter((s) => s.length > 0);
+    const forbidSelectors = (options.forbidSelector ?? []).filter((s) => s.length > 0);
+    const expectUrls = (options.expectUrl ?? []).filter((u) => u.length > 0);
+    const expectStatuses = options.expectStatus ?? [];
+    const hasConfiguredAssertions =
+      expectTexts.length > 0 ||
+      forbidTexts.length > 0 ||
+      expectSelectors.length > 0 ||
+      forbidSelectors.length > 0 ||
+      expectUrls.length > 0 ||
+      expectStatuses.length > 0;
+
+    let assertions: RetestAssertionsSummary = EMPTY_ASSERTIONS;
     let assertionsExecuted = false;
-    if (hasConfiguredAssertions && navigatedOnce && !hadFailure && !hadBlock) {
+    if (statusFailureDuringNav && !hadBlock && expectStatuses.length > 0) {
+      // Surface the failed --expect-status diagnostic even when navigation aborted on 4xx/5xx.
+      const rawStatusOnly = evaluateRetestAssertions({
+        expectStatus: expectStatuses,
+        observedTexts: [],
+        selectorVisibility: {},
+        finalUrl: null,
+        primaryStatus: lastRecordedNavStatus,
+      });
+      const redactForAssertion = (s: string) =>
+        sanitizeNoteText(s, { redactText: (t) => harness!.redactText(t), maxChars: 300 });
+      assertions = {
+        total: rawStatusOnly.total,
+        passed: rawStatusOnly.passed,
+        failed: rawStatusOnly.failed,
+        results: rawStatusOnly.results.map((r) => ({
+          kind: r.kind,
+          target: redactForAssertion(r.target),
+          passed: r.passed,
+          reason: redactForAssertion(r.reason),
+        })),
+      };
+      assertionsExecuted = assertions.total > 0;
+    } else if (hasConfiguredAssertions && navigatedOnce && !hadFailure && !hadBlock) {
       try {
-        if (observedSnapshotTexts.length === 0) {
+        if ((expectTexts.length > 0 || forbidTexts.length > 0) && observedSnapshotTexts.length === 0) {
           const finalSnap = await harness.snapshot();
           observedSnapshotTexts.push(finalSnap.text);
         }
-        assertionsExecuted = true;
-        const missingExpected = expectTexts.filter(
-          (needle) => !observedSnapshotTexts.some((pageText) => pageText.includes(needle)),
-        );
-        const foundForbidden = forbidTexts.filter((needle) =>
-          observedSnapshotTexts.some((pageText) => pageText.includes(needle)),
-        );
-        if (missingExpected.length > 0 || foundForbidden.length > 0) {
+        const selectorVisibility: Record<string, boolean> = {};
+        const uniqueSelectors = [...new Set([...expectSelectors, ...forbidSelectors])];
+        for (const sel of uniqueSelectors) {
+          selectorVisibility[sel] = await harness.hasVisibleSelector(sel);
+        }
+        const finalUrl = harness.currentUrl();
+        const primaryStatus = harness.lastNavigationStatus() ?? lastRecordedNavStatus;
+
+        const rawAssertions = evaluateRetestAssertions({
+          expectText: expectTexts,
+          forbidText: forbidTexts,
+          expectSelector: expectSelectors,
+          forbidSelector: forbidSelectors,
+          expectUrl: expectUrls,
+          expectStatus: expectStatuses,
+          observedTexts: observedSnapshotTexts,
+          selectorVisibility,
+          finalUrl: finalUrl !== "" && finalUrl !== "about:blank" ? finalUrl : null,
+          primaryStatus,
+        });
+        const redactForAssertion = (s: string) =>
+          sanitizeNoteText(s, { redactText: (t) => harness!.redactText(t), maxChars: 300 });
+        const sanitizedResults: RetestAssertionResult[] = rawAssertions.results.map((r) => ({
+          kind: r.kind,
+          target: redactForAssertion(r.target),
+          passed: r.passed,
+          reason: redactForAssertion(r.reason),
+        }));
+        assertions = {
+          total: rawAssertions.total,
+          passed: rawAssertions.passed,
+          failed: rawAssertions.failed,
+          results: sanitizedResults,
+        };
+        assertionsExecuted = assertions.total > 0;
+
+        if (assertions.failed > 0) {
           hadFailure = true;
-          const failureParts: string[] = [];
-          if (missingExpected.length > 0) {
-            failureParts.push(`missing expected text (${missingExpected.map((s) => JSON.stringify(s)).join(", ")})`);
-          }
-          if (foundForbidden.length > 0) {
-            failureParts.push(`found forbidden text (${foundForbidden.map((s) => JSON.stringify(s)).join(", ")})`);
-          }
+          const failureSummary = assertions.results
+            .filter((r) => !r.passed)
+            .map((r) => `${r.kind}: ${r.reason}`)
+            .join("; ");
           steps.push({
             seq: steps.length + 1,
             action: "snapshot",
             status: "failed",
-            detail: harness.redactText(`Assertion failed: ${failureParts.join("; ")}`),
+            detail: `Assertions failed (${assertions.passed}/${assertions.total} passed): ${failureSummary}`,
             captureSha256: null,
             withheldReason: null,
           });
-        } else {
+        } else if (assertions.total > 0) {
           steps.push({
             seq: steps.length + 1,
             action: "snapshot",
             status: "passed",
-            detail: `assertions passed (${expectTexts.length} expected, ${forbidTexts.length} forbidden)`,
+            detail: `assertions passed (${assertions.passed}/${assertions.total})`,
             captureSha256: null,
             withheldReason: null,
           });
@@ -568,6 +688,7 @@ export async function runDeterministicRetest(
       prHeadServed: buildSummary.pr_head_served,
       hasEvidence: seenCaptureHashes.length > 0,
       hasAssertions: !hasOpenPriorFindings || assertionsExecuted,
+      assertions,
     });
 
     if (evaluation.demotion !== null) {
@@ -576,7 +697,7 @@ export async function runDeterministicRetest(
         evaluation.demotion === "no-evidence" && hadWithheld
           ? "All retest screenshots were withheld due to secret display"
           : evaluation.demotion === "no-assertions"
-            ? "Deterministic replay captured fresh evidence on the new build, but has no automated assertions to confirm prior findings are fixed — inspect captures in `fst triage` or pass `--expect-text` / `--forbid-text`"
+            ? "Deterministic replay captured fresh evidence on the new build, but has no automated assertions to confirm prior findings are fixed — inspect captures in `fst triage` or pass `--expect-text`, `--forbid-text`, `--expect-selector`, `--forbid-selector`, `--expect-url`, or `--expect-status`"
             : `Retest demoted from fixed to inconclusive (${evaluation.demotion})`,
       );
     }
@@ -620,7 +741,33 @@ export async function runDeterministicRetest(
       ],
     }));
 
-    const replayCheckText = `Deterministic 0-token replay of ${options.priorBundle.run.id}`;
+    const replayCheckText = sanitizeNoteText(
+      `Deterministic 0-token replay of ${options.priorBundle.run.id}`,
+      { redactText: (t) => harness!.redactText(t), maxChars: 300 },
+    );
+    const assertionChecks = assertions.results.map((r, idx) => {
+      const id = `chk-assert-${idx + 1}`;
+      const text = sanitizeNoteText(`Assertion ${r.kind}: ${r.target}`, {
+        redactText: (t) => harness!.redactText(t),
+        maxChars: 300,
+      });
+      return {
+        bundleCheck: {
+          id,
+          text_hash: sha256Hex(text),
+          source: "ticket" as const,
+          outcome: r.passed ? ("passed" as const) : ("failed" as const),
+          basis: "seen" as const,
+          evidence_hashes: seenCaptureHashes,
+        },
+        noteCheck: {
+          id,
+          text,
+          reason: r.reason,
+        },
+      };
+    });
+
     const body: VerificationEvidenceBundleBody = {
       schema: EVIDENCE_BUNDLE_SCHEMA,
       exported_at: endedAt,
@@ -663,6 +810,7 @@ export async function runDeterministicRetest(
           basis: "seen",
           evidence_hashes: seenCaptureHashes,
         },
+        ...assertionChecks.map((a) => a.bundleCheck),
       ],
       limits,
       findings: carriedFindings,
@@ -692,14 +840,17 @@ export async function runDeterministicRetest(
         });
       }
     }
+    const assertionReasonPart =
+      assertions.total > 0 ? `; assertions: ${assertions.passed}/${assertions.total} passed` : "";
     const notes = buildRunNotes({
       runId: options.newRunId,
       checks: [
         {
           id: "chk-retest-replay",
           text: replayCheckText,
-          reason: `Replayed ${steps.length} step(s); outcome: ${evaluation.counted}`,
+          reason: `Replayed ${steps.length} step(s)${assertionReasonPart}; outcome: ${evaluation.counted}`,
         },
+        ...assertionChecks.map((a) => a.noteCheck),
       ],
       limits: limitNotes,
       findings: carriedFindingNotes,
@@ -711,11 +862,14 @@ export async function runDeterministicRetest(
       replay,
       notes,
       steps,
+      assertions,
       retestOutcome: evaluation.counted,
       demotion: evaluation.demotion,
       captureCount: allCaptures.length,
       withheldCaptureCount: allCaptures.length - nonWithheldCaptures.length,
       sessionRejected,
+      canRefreshSession,
+      sessionRejectionReason,
       sessionHint,
     };
   } finally {

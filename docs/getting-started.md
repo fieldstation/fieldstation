@@ -214,7 +214,7 @@ fst creds login staging-sso --origin https://staging.example.com --ttl 4h
 fst creds check staging-qa --origin https://staging.example.com
 ```
 
-> **Auth scope:** `fst creds` supports HTTP Basic Auth (`basicAuth`), custom request headers (`headers`), session cookies (`cookies`), interactive human SSO/MFA/Cloudflare session capture (`fst creds login` or `fst verify --interactive-login`), and declarative credential-blind HTML form sign-in (`profiles.<name>.formLogin` in `.fieldstation.json` paired with `formLogin` secrets in `fst creds set`).
+> **Auth scope:** `fst creds` supports HTTP Basic Auth (`basicAuth`), custom request headers (`headers`), session cookies (`cookies`), interactive human SSO/MFA/Cloudflare session capture (`fst creds login`, `fst verify --interactive-login`, or opt-in `--refresh-on-expiry` on interactive TTYs for `fst verify` / `fst retest`), and declarative credential-blind HTML form sign-in (`profiles.<name>.formLogin` in `.fieldstation.json` paired with `formLogin` secrets in `fst creds set`).
 
 ### Step 2: Verify the PR or preview URL
 
@@ -274,16 +274,21 @@ After pushing a fix commit, replay the recorded browser steps at 0 tokens:
 # Capture fresh screenshots on the new build SHA (0 tokens)
 fst retest <run-id> --head-sha <new-40-char-sha> --credential-slot staging-qa
 
-# Or supply deterministic text assertions to verify a fix automatically
+# Or supply deterministic assertions to verify a fix automatically (0 tokens)
 fst retest <run-id> \
   --head-sha <new-40-char-sha> \
   --credential-slot staging-qa \
+  --refresh-on-expiry \
   --expect-text "$90.00" \
   --forbid-text "$99.90" \
+  --expect-selector "#receipt-ready" \
+  --forbid-selector ".error-banner" \
+  --expect-url "/checkout/complete" \
+  --expect-status 200 \
   --ingest
 ```
 
-If the prior run had open findings and no `--expect-text` / `--forbid-text` assertions are provided, `fst retest` captures fresh screenshots on the new build and honestly reports `Inconclusive (steps replayed; no automated assertions to verify fix)` so you can inspect them in `fst triage <retest-run-id>` rather than guessing a pass.
+If the prior run had open findings and no deterministic assertions (`--expect-text`, `--forbid-text`, `--expect-selector`, `--forbid-selector`, `--expect-url`, `--expect-status`) are provided, `fst retest` captures fresh screenshots on the new build and honestly reports `Inconclusive (steps replayed; no automated assertions to verify fix)` so you can inspect them in `fst triage <retest-run-id>` rather than guessing a pass.
 
 ---
 

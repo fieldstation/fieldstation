@@ -14,6 +14,7 @@ export {
   CredentialBlindHarness,
   SHOWN_IN_FRAME_EXPR,
   assertAgentCdpMethodAllowed,
+  assertSafeDomSelector,
   detectSessionRejection,
   type AgentScreenshotResult,
   type AgentSnapshot,
