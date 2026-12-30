@@ -46,7 +46,7 @@ export const USAGE = [
   "Usage:",
   "  fst init [--with-workflow | --workflow-only] [--gitignore] [--yes] [--dry-run] [--force] [--workflow-ref <ref>] [--json]",
   "  fst doctor [--ci] [--config <file>] [--json]",
-  "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file>]... [--allowed-signers <file>] [--json | --full]",
+  "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file-or-dir>]... [--allowed-signers <file>] [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
   "  fst link <owner>/<repo>#<pr> --run-by person|agent --evidence <id> --obligation <id> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst judge <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --value human-confirmed-in-scope|needs-review|insufficient --scope <text> --reason <text> [--evidence <id>]... [--covers-whole-criterion] [--sign [--signing-key <key>]] [--allowed-signers <file>] [--bundle <file>] [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",

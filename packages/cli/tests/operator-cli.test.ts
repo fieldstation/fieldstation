@@ -5,7 +5,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
-import { apiRoot, noGovernedInputs, tokenUser, type Fetch, type GitHubResponse } from "@fieldstationsh/github";
+import {
+  EVIDENCE_BUNDLE_SCHEMA,
+  buildEvidenceSignaturePayload,
+  sealEvidenceBundle,
+  type TypedEntry,
+  type VerificationEvidenceBundleBody,
+} from "@fieldstationsh/core";
+import {
+  apiRoot,
+  noGovernedInputs,
+  readLedgerFile,
+  sha256Hex,
+  signPayloadWithSsh,
+  tokenUser,
+  writeDetachedSignatureFile,
+  type Fetch,
+  type GitHubResponse,
+} from "@fieldstationsh/github";
 
 import { runCli, type AgentBrief } from "../src/main.ts";
 
@@ -580,5 +597,339 @@ describe("unified .fieldstation.json + fst link/judge/accept-risk/retract CLI", 
     );
     assert.equal(signedAccept.code, 0, signedAccept.stderr);
     assert.match(signedAccept.stderr, /SSH attestation: unverified \(local, SHA256:/);
+  });
+
+  test("CI collect verifies signed bundle directory against allowed_signers to upgrade provenance to established while preserving human independence", async () => {
+    const repoDir = join(dir, "ci-signing-repo");
+    const tenantDir = join(dir, "ci-signing-tenant");
+    const keyDir = join(dir, "ci-signing-keys");
+    const bundlesDir = join(dir, "ci-signing-bundles");
+    const signedRunDir = join(bundlesDir, "verify-ci-001");
+    const unsignedRunDir = join(dir, "ci-unsigned-bundle");
+    const unauthorizedRunDir = join(dir, "ci-unauthorized-bundle");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(keyDir, { recursive: true });
+    mkdirSync(signedRunDir, { recursive: true });
+    mkdirSync(unsignedRunDir, { recursive: true });
+    mkdirSync(unauthorizedRunDir, { recursive: true });
+
+    const configPath = join(repoDir, ".fieldstation.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        version: "1",
+        policies: [
+          {
+            id: "payments-change",
+            risk: "high",
+            paths: ["src/payments/**"],
+            text: "Payment logic changes require independent human verification on head SHA.",
+          },
+        ],
+      }),
+    );
+
+    const governedPath = join(dir, "ci-governed.json");
+    writeFileSync(
+      governedPath,
+      JSON.stringify({
+        ...noGovernedInputs,
+        version: "1",
+        roster: [
+          { actor: AUTHOR.login, human: "yes", ai: "no", roles: ["reviewer"] },
+          { actor: REVIEWER.login, human: "yes", ai: "no", roles: ["reviewer"] },
+        ],
+        sufficiencyRules: [{ id: "sr-rev", role: "reviewer" }],
+        authorizationRules: [],
+      }),
+    );
+
+    const reviewerKey = join(keyDir, "reviewer_ed25519");
+    const unauthorizedKey = join(keyDir, "unauthorized_ed25519");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", reviewerKey], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", unauthorizedKey], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const allowedSignersPath = join(keyDir, "allowed_signers");
+    writeFileSync(allowedSignersPath, `bob-reviewer ${readFileSync(`${reviewerKey}.pub`, "utf8").trim()}\n`);
+
+    const makeBundle = (runId: string) => {
+      const body: VerificationEvidenceBundleBody = {
+        schema: EVIDENCE_BUNDLE_SCHEMA,
+        exported_at: "2026-12-17T09:50:00Z",
+        change: {
+          host: "github.com",
+          repo: "acme/shop",
+          pr: 5,
+          head_sha: HEAD_SHA,
+          checked_sha: HEAD_SHA,
+          build_state: "known",
+          pr_head_served: true,
+        },
+        run: {
+          id: runId,
+          kind: "review",
+          follows: null,
+          started_at: "2026-12-17T09:45:00Z",
+          ended_at: "2026-12-17T09:49:00Z",
+          end: "completed",
+          change_verified: true,
+        },
+        execution: {
+          executor_kind: "claude-code",
+          model: "claude-sonnet-4-6",
+          confinement: "container",
+          guarantees: {
+            confined: true,
+            fenced: false,
+            captures_by_fieldstation: 1,
+            passwords_hidden_count: 1,
+            own_agent: false,
+          },
+          initiated_by: {
+            actor_id: "act-reviewer-001",
+            github_login_hash: sha256Hex(REVIEWER.login),
+            is_pr_author: false,
+          },
+        },
+        risk_and_scope: {
+          depth: "deep",
+          tier: "high",
+          matched_areas: [{ name: "payments", risk: "high" }],
+          skipped_reason: null,
+        },
+        checks: [
+          {
+            id: "chk-pay-1",
+            text_hash: sha256Hex("Charge succeeds"),
+            source: "ticket",
+            outcome: "passed",
+            basis: "seen",
+            evidence_hashes: [sha256Hex("capture-1")],
+          },
+        ],
+        limits: [],
+        findings: [],
+        human_post: null,
+      };
+      return sealEvidenceBundle(body, sha256Hex, true);
+    };
+
+    const signedBundle = makeBundle("verify-ci-001");
+    writeFileSync(join(signedRunDir, "bundle.json"), JSON.stringify(signedBundle, null, 2));
+    const sigPayload = buildEvidenceSignaturePayload(
+      signedBundle,
+      "bob-reviewer",
+      "2026-12-17T09:51:00Z",
+    );
+    writeDetachedSignatureFile(
+      join(signedRunDir, "bundle.sig.json"),
+      signPayloadWithSsh(sigPayload, { signingKey: reviewerKey }),
+    );
+
+    const ciRuntime = (tokenHolder: typeof AUTHOR, now: string, seed: number) => ({
+      ...makeRuntime(tokenHolder, now, repoDir, seed),
+      env: {
+        GITHUB_TOKEN: "test-token",
+        GITHUB_ACTIONS: "true",
+        GITHUB_RUN_ID: "987654321",
+        GITHUB_REPOSITORY: "acme/shop",
+        GITHUB_SERVER_URL: "https://github.com",
+      },
+    });
+
+    const latestAssessment = (tDir: string, obligationId: string) => {
+      const ledgerPath = join(tDir, "ledgers", "github.com", "acme", "shop", "5.jsonl");
+      const ledger = readLedgerFile(ledgerPath);
+      assert.deepEqual(ledger.errors, []);
+      const assess = (ledger.entries as unknown as readonly TypedEntry[])
+        .filter((e): e is TypedEntry<"assessment"> => e.kind === "assessment" && e.obligation.id === obligationId)
+        .at(-1);
+      assert.ok(assess, `expected assessment for ${obligationId}`);
+      return { ledger, assess };
+    };
+
+    // 1. CI collect ingesting directory `--bundle <dir>` with `--governed` + `--allowed-signers`
+    const collected = await runCli(
+      [
+        "collect",
+        "acme/shop#5",
+        "--tenant",
+        tenantDir,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--allowed-signers",
+        allowedSignersPath,
+        "--bundle",
+        bundlesDir,
+        "--json",
+      ],
+      ciRuntime(REVIEWER, "2026-12-17T10:00:00Z", 900),
+    );
+    assert.equal(collected.code, 0, collected.stderr);
+
+    // Verify ledger recorded CI-verified attestation on the bundle item
+    const brief = JSON.parse(collected.stdout) as AgentBrief;
+    const obId = brief.required.obligations[0]!.id;
+    const { ledger } = latestAssessment(tenantDir, obId);
+    const collectedBundleEntry = (ledger.entries as unknown as readonly TypedEntry[]).find(
+      (e): e is TypedEntry<"evidence"> =>
+        e.kind === "evidence" && e.id === "bundle-verify-ci-001",
+    );
+    assert.ok(collectedBundleEntry, "expected collected evidence bundle entry");
+    assert.equal(collectedBundleEntry.attestation?.status, "verified");
+    assert.equal(collectedBundleEntry.attestation?.verifiedBy, "ci");
+    assert.equal(collectedBundleEntry.attestation?.principal, "bob-reviewer");
+
+    // Link the CI-verified bundle to the obligation and confirm provenance upgrades to `established`
+    // while `sufficiency` stays `unknown` (Hard Invariants #1 and #4)
+    const linked = await runCli(
+      [
+        "link",
+        "acme/shop#5",
+        "--tenant",
+        tenantDir,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--run-by",
+        "person",
+        "--evidence",
+        "bundle-verify-ci-001",
+        "--obligation",
+        obId,
+        "--json",
+      ],
+      ciRuntime(REVIEWER, "2026-12-17T10:05:00Z", 920),
+    );
+    assert.equal(linked.code, 0, linked.stderr);
+    const afterLinkAssess = latestAssessment(tenantDir, obId).assess;
+    assert.equal(afterLinkAssess.dimensions.provenance.value, "established");
+    assert.equal(afterLinkAssess.dimensions.sufficiency.value, "unknown");
+
+    // 2. Author-signed judgment in CI still fails independence (never `human-confirmed-in-scope`)
+    const authorCiJudge = await runCli(
+      [
+        "judge",
+        "acme/shop#5",
+        "--tenant",
+        tenantDir,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--run-by",
+        "person",
+        "--sign",
+        "--signing-key",
+        reviewerKey,
+        "--allowed-signers",
+        allowedSignersPath,
+        "--obligation",
+        obId,
+        "--value",
+        "human-confirmed-in-scope",
+        "--scope",
+        "Author signed own PR under CI context",
+        "--reason",
+        "Must still fail independence",
+        "--evidence",
+        "bundle-verify-ci-001",
+        "--covers-whole-criterion",
+        "--json",
+      ],
+      ciRuntime(AUTHOR, "2026-12-17T10:06:00Z", 940),
+    );
+    assert.equal(authorCiJudge.code, 0, authorCiJudge.stderr);
+    assert.match(authorCiJudge.stderr, /PR author.*does not count/i);
+    const afterAuthorAssess = latestAssessment(tenantDir, obId).assess;
+    assert.notEqual(afterAuthorAssess.dimensions.sufficiency.value, "human-confirmed-in-scope");
+
+    // 3. Unsigned bundle in CI stays `claimed` (never upgrades to `established`)
+    const unsignedTenant = join(dir, "ci-unsigned-tenant");
+    const unsignedBundle = makeBundle("verify-ci-unsigned");
+    writeFileSync(join(unsignedRunDir, "bundle.json"), JSON.stringify(unsignedBundle, null, 2));
+    const collectUnsigned = await runCli(
+      [
+        "collect",
+        "acme/shop#5",
+        "--tenant",
+        unsignedTenant,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--allowed-signers",
+        allowedSignersPath,
+        "--bundle",
+        unsignedRunDir,
+        "--json",
+      ],
+      ciRuntime(REVIEWER, "2026-12-17T10:10:00Z", 960),
+    );
+    assert.equal(collectUnsigned.code, 0, collectUnsigned.stderr);
+    const unsignedObId = (JSON.parse(collectUnsigned.stdout) as AgentBrief).required.obligations[0]!.id;
+    const linkedUnsigned = await runCli(
+      [
+        "link",
+        "acme/shop#5",
+        "--tenant",
+        unsignedTenant,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--run-by",
+        "person",
+        "--evidence",
+        "bundle-verify-ci-unsigned",
+        "--obligation",
+        unsignedObId,
+        "--json",
+      ],
+      ciRuntime(REVIEWER, "2026-12-17T10:11:00Z", 970),
+    );
+    assert.equal(linkedUnsigned.code, 0, linkedUnsigned.stderr);
+    assert.equal(latestAssessment(unsignedTenant, unsignedObId).assess.dimensions.provenance.value, "claimed");
+
+    // 4. Bundle signed by an unauthorized key fails closed under CI `--allowed-signers`
+    const unauthTenant = join(dir, "ci-unauth-tenant");
+    const unauthBundle = makeBundle("verify-ci-unauth");
+    writeFileSync(join(unauthorizedRunDir, "bundle.json"), JSON.stringify(unauthBundle, null, 2));
+    const unauthPayload = buildEvidenceSignaturePayload(
+      unauthBundle,
+      "mallory",
+      "2026-12-17T09:51:00Z",
+    );
+    writeDetachedSignatureFile(
+      join(unauthorizedRunDir, "bundle.sig.json"),
+      signPayloadWithSsh(unauthPayload, { signingKey: unauthorizedKey }),
+    );
+    const collectUnauth = await runCli(
+      [
+        "collect",
+        "acme/shop#5",
+        "--tenant",
+        unauthTenant,
+        "--config",
+        configPath,
+        "--governed",
+        governedPath,
+        "--allowed-signers",
+        allowedSignersPath,
+        "--bundle",
+        unauthorizedRunDir,
+        "--json",
+      ],
+      ciRuntime(REVIEWER, "2026-12-17T10:15:00Z", 980),
+    );
+    assert.equal(collectUnauth.code, 1);
+    assert.match(collectUnauth.stderr, /failed verification against allowed_signers/i);
   });
 });

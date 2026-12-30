@@ -19,6 +19,7 @@ import {
   readEvidenceBundleFile,
   readLedgerFile,
   readLocalRun,
+  resolveBundlePaths,
   sha256Hex,
   type Fetch,
   type GitHubResponse,
@@ -424,6 +425,53 @@ describe('evidence-bundle reading, local run handoff, and collect ingestion', ()
     );
     assert.equal(conflictRes.ledger.outcome, 'refused');
     assert.ok(conflictRes.problems.some((p) => /conflicting evidence bundles share run ID/i.test(p)));
+  });
+
+  test('resolveBundlePaths expands single files and bundle directories deterministically and rejects escapes or empty dirs', () => {
+    const bundleRoot = join(dir, 'bundle-dir-test');
+    const runB = join(bundleRoot, 'run-b');
+    const runA = join(bundleRoot, 'run-a');
+    mkdirSync(runB, { recursive: true });
+    mkdirSync(runA, { recursive: true });
+    const bundleA = join(runA, 'bundle.json');
+    const bundleB = join(runB, 'bundle.json');
+    writeFileSync(bundleA, JSON.stringify(sealEvidenceBundle(sampleBody({ run: { ...sampleBody().run, id: 'run-a' } }), sha256Hex, true)));
+    writeFileSync(bundleB, JSON.stringify(sealEvidenceBundle(sampleBody({ run: { ...sampleBody().run, id: 'run-b' } }), sha256Hex, true)));
+    // Sibling signature/notes/replay files must not be misread as bundles
+    writeFileSync(join(runA, 'bundle.sig.json'), '{}');
+    writeFileSync(join(runA, 'notes.json'), '{}');
+    writeFileSync(join(bundleRoot, 'replay.json'), '{}');
+
+    // Deterministic sorted expansion of `<dir>/<run-id>/bundle.json`
+    const expanded = resolveBundlePaths(['bundle-dir-test'], dir);
+    assert.equal(expanded.length, 2);
+    assert.ok(expanded[0]!.endsWith(join('run-a', 'bundle.json')));
+    assert.ok(expanded[1]!.endsWith(join('run-b', 'bundle.json')));
+
+    // Single file + direct `<dir>/bundle.json` deduplication
+    const directDir = join(dir, 'direct-bundle-dir');
+    mkdirSync(directDir, { recursive: true });
+    const directFile = join(directDir, 'bundle.json');
+    writeFileSync(directFile, JSON.stringify(sealEvidenceBundle(sampleBody(), sha256Hex, true)));
+    const deduped = resolveBundlePaths([directFile, directDir], dir);
+    assert.equal(deduped.length, 1);
+
+    // Empty directory fails closed
+    const emptyDir = join(dir, 'empty-bundle-dir');
+    mkdirSync(emptyDir, { recursive: true });
+    writeFileSync(join(emptyDir, 'notes.json'), '{}');
+    assert.throws(() => resolveBundlePaths([emptyDir], dir), /No bundle\.json files found/);
+
+    // Missing path fails closed
+    assert.throws(() => resolveBundlePaths([join(dir, 'does-not-exist')], dir), /Evidence bundle path not found/);
+
+    // Symlink escaping the bundle directory fails closed
+    const outsideFile = join(dir, 'outside-secret.json');
+    writeFileSync(outsideFile, '{}');
+    const escapeDir = join(dir, 'escape-bundle-dir');
+    mkdirSync(escapeDir, { recursive: true });
+    symlinkSync(outsideFile, join(escapeDir, 'bundle.json'));
+    assert.throws(() => resolveBundlePaths([escapeDir], dir), /escapes bundle directory/);
   });
 
   test('packages/github never imports @fieldstationsh/verifier (AGENTS.md DAG)', () => {

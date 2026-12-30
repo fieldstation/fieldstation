@@ -9,7 +9,7 @@
 // - Refuses to attach stale/changed/unserved runs as current head proof.
 
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
@@ -27,6 +27,7 @@ import type { TenantDir } from './tenant.ts';
 
 const RUN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const ALLOWED_CAPTURE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp']);
+const MAX_DISCOVERED_BUNDLES = 100;
 
 export interface VerifiedLocalCapture {
   readonly filePath: string;
@@ -99,6 +100,95 @@ export function readEvidenceBundleFile(filePath: string): VerificationEvidenceBu
     throw new Error(`${filePath}: invalid fieldstation-evidence/1 bundle:\n${errors.join('\n')}`);
   }
   return bundle;
+}
+
+/**
+ * Resolves `--bundle` inputs that may be either individual `bundle.json` files
+ * or directories containing `<dir>/bundle.json` and/or `<dir>/<run-id>/bundle.json`.
+ * Rejects missing paths, empty directories, and symlinks escaping the bundle root.
+ */
+export function resolveBundlePaths(inputs: readonly string[], cwd: string): readonly string[] {
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+
+  const addUnique = (realFilePath: string): void => {
+    if (seen.has(realFilePath)) return;
+    if (resolved.length >= MAX_DISCOVERED_BUNDLES) {
+      throw new Error(`Too many evidence bundles discovered (maximum ${MAX_DISCOVERED_BUNDLES})`);
+    }
+    seen.add(realFilePath);
+    resolved.push(realFilePath);
+  };
+
+  for (const raw of inputs) {
+    const abs = resolve(cwd, raw);
+    if (!existsSync(abs)) {
+      throw new Error(`Evidence bundle path not found: ${raw}`);
+    }
+    const st = statSync(abs);
+    if (st.isFile()) {
+      addUnique(realpathSync(abs));
+      continue;
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Evidence bundle path must be a file or directory: ${raw}`);
+    }
+
+    const rootReal = realpathSync(abs);
+    const assertInsideRoot = (candidatePath: string, label: string): string => {
+      const candidateReal = realpathSync(candidatePath);
+      const rel = relative(rootReal, candidateReal);
+      if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+        throw new Error(`${label} ${candidatePath} escapes bundle directory ${raw}`);
+      }
+      return candidateReal;
+    };
+
+    const foundInDir: string[] = [];
+    const directBundle = join(rootReal, 'bundle.json');
+    if (existsSync(directBundle)) {
+      const directReal = assertInsideRoot(directBundle, 'Evidence bundle');
+      if (statSync(directReal).isFile()) {
+        foundInDir.push(directReal);
+      }
+    }
+
+    const entries = readdirSync(rootReal, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      if (entry.name.startsWith('.')) continue;
+      const entryPath = join(rootReal, entry.name);
+      const entryLstat = lstatSync(entryPath);
+      if (entryLstat.isSymbolicLink()) {
+        const targetReal = assertInsideRoot(entryPath, 'Evidence bundle entry');
+        if (!statSync(targetReal).isDirectory()) continue;
+        const nestedBundle = join(targetReal, 'bundle.json');
+        if (existsSync(nestedBundle)) {
+          const nestedReal = assertInsideRoot(nestedBundle, 'Evidence bundle');
+          if (statSync(nestedReal).isFile()) foundInDir.push(nestedReal);
+        }
+        continue;
+      }
+      if (!entry.isDirectory()) continue;
+      const nestedBundle = join(entryPath, 'bundle.json');
+      if (existsSync(nestedBundle)) {
+        const nestedReal = assertInsideRoot(nestedBundle, 'Evidence bundle');
+        if (statSync(nestedReal).isFile()) foundInDir.push(nestedReal);
+      }
+    }
+
+    if (foundInDir.length === 0) {
+      throw new Error(
+        `No bundle.json files found in bundle directory: ${raw} (expected <dir>/bundle.json or <dir>/<run-id>/bundle.json)`,
+      );
+    }
+    for (const file of foundInDir) {
+      addUnique(file);
+    }
+  }
+
+  return resolved;
 }
 
 /** Verifies that a bundle belongs to the expected PR (`host`, `owner/repo`, `pr`). */

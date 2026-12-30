@@ -43,6 +43,7 @@ import {
   readIdentityMap,
   readLedgerFile,
   readLocalRun,
+  resolveBundlePaths,
   resolveGitHubToken,
   retract,
   sameChange,
@@ -553,8 +554,10 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
   const warn = (line: string) => errLines.push(line);
 
   let governedInput: string | Governance | undefined;
+  let bundlePaths: readonly string[];
   try {
     governedInput = resolveGovernanceInput(args.config, args.governed, cwd);
+    bundlePaths = resolveBundlePaths(args.bundles, cwd);
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
@@ -580,7 +583,6 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
 
   try {
     const deps: CollectDeps = runtime.collectDeps ?? { now: utcNow, random: randomHex12 };
-    const bundlePaths = args.bundles.map((b) => resolve(cwd, b));
     const rawAllowedSigners = args.allowedSigners ?? env[ALLOWED_SIGNERS_ENV_VAR]?.trim();
     const allowedSignersPath =
       rawAllowedSigners !== undefined && rawAllowedSigners.length > 0
