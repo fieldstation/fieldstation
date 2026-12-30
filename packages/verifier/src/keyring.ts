@@ -7,7 +7,18 @@
 // - Tests / ephemeral runs: `MemorySecretStore` or injectable `CommandRunner`.
 
 import { spawn } from "node:child_process";
-import { basename, isAbsolute } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, posix, relative, sep, win32 } from "node:path";
 import {
   countHiddenCredentials,
   normalizeOrigin,
@@ -23,8 +34,111 @@ const KEYRING_TIMEOUT_MS = 15_000;
 const HELPER_TIMEOUT_MS = 60_000;
 export const SECRET_HELPER_ENV_VAR = "FIELDSTATION_SECRET_HELPER" as const;
 export const SECRET_HELPER_SCHEMA = "fieldstation-secret-helper/1" as const;
-/** Hard payload cap keeping JSON well inside OS Keychain / libsecret limits. */
+/** Hard payload cap keeping JSON well inside OS Keychain / libsecret / DPAPI limits. */
 export const MAX_KEYRING_PAYLOAD_BYTES = 128 * 1024;
+const DPAPI_BLOB_HEADER = "fieldstation-dpapi/1";
+const MAX_DPAPI_FILE_BYTES = 512 * 1024;
+
+/**
+ * Constant PowerShell script using .NET DPAPI (`DataProtectionScope::CurrentUser`).
+ * Never interpolates keys, scopes, paths, or secrets into process `argv` — all inputs
+ * arrive as a single JSON payload over `stdin`, and only base64 output is written to `stdout`.
+ */
+const WINDOWS_DPAPI_PS_SCRIPT = [
+  "$ErrorActionPreference = 'Stop';",
+  "Add-Type -AssemblyName System.Security;",
+  "$raw = [Console]::In.ReadToEnd();",
+  "if ([string]::IsNullOrWhiteSpace($raw)) { throw 'Empty stdin payload' }",
+  "$req = $raw | ConvertFrom-Json;",
+  "[byte[]]$bytes = [Convert]::FromBase64String([string]$req.data);",
+  "[byte[]]$entropy = [Convert]::FromBase64String([string]$req.entropy);",
+  "$scope = [System.Security.Cryptography.DataProtectionScope]::CurrentUser;",
+  "if ($req.action -eq 'protect') { $out = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, $scope) }",
+  "elseif ($req.action -eq 'unprotect') { $out = [System.Security.Cryptography.ProtectedData]::Unprotect($bytes, $entropy, $scope) }",
+  "else { throw 'Unsupported DPAPI action' }",
+  "[Console]::Out.Write('ok:' + [Convert]::ToBase64String($out))",
+].join(" ");
+
+const WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/;
+
+function getEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  ...names: readonly string[]
+): string | undefined {
+  for (const name of names) {
+    const direct = env[name]?.trim();
+    if (direct !== undefined && direct.length > 0) return direct;
+  }
+  const wanted = new Set(names.map((n) => n.toLowerCase()));
+  for (const [k, v] of Object.entries(env)) {
+    if (!wanted.has(k.toLowerCase())) continue;
+    const trimmed = v?.trim();
+    if (trimmed !== undefined && trimmed.length > 0) return trimmed;
+  }
+  return undefined;
+}
+
+function isSafeAbsolutePathForPlatform(rawPath: string, platform: string): boolean {
+  if (rawPath.length === 0 || /[\x00-\x1f\x7f]/.test(rawPath)) return false;
+  if (platform === "win32") {
+    // Require a local drive-rooted path (e.g. C:\...), rejecting relative, drive-relative (\foo), and remote UNC (\\server\share) paths.
+    return WINDOWS_DRIVE_ROOT_RE.test(rawPath);
+  }
+  return posix.isAbsolute(rawPath);
+}
+
+function basenameForPlatform(rawPath: string, platform: string): string {
+  return platform === "win32" ? win32.basename(rawPath) : posix.basename(rawPath);
+}
+
+/** Validates `%LOCALAPPDATA%` on Windows (non-empty, drive-rooted, no control characters). */
+export function validateWindowsLocalAppData(
+  env: Readonly<Record<string, string | undefined>>,
+  platform = "win32",
+): string | null {
+  const raw = getEnvCaseInsensitive(env, "LOCALAPPDATA", "LocalAppData");
+  if (raw === undefined) return null;
+  const unquoted = raw.replace(/^"(.*)"$/, "$1");
+  return isSafeAbsolutePathForPlatform(unquoted, platform) ? unquoted : null;
+}
+
+/**
+ * Resolves an explicit absolute path to Windows PowerShell (`powershell.exe`) without ever
+ * falling back to a bare CWD-searchable `"powershell.exe"` relative binary name.
+ */
+export function resolveWindowsPowerShellExecutable(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  fileExists: (path: string) => boolean = existsSync,
+): string | null {
+  const sysRoot = getEnvCaseInsensitive(env, "SystemRoot", "SYSTEMROOT", "windir");
+  const candidates: string[] = [];
+  if (sysRoot !== undefined) {
+    const cleanRoot = sysRoot.replace(/^"(.*)"$/, "$1").replace(/[\\/]+$/, "");
+    if (WINDOWS_DRIVE_ROOT_RE.test(cleanRoot)) {
+      candidates.push(`${cleanRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`);
+    }
+  }
+  candidates.push("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+
+  const pathEnv = getEnvCaseInsensitive(env, "PATH", "Path");
+  if (pathEnv !== undefined) {
+    for (const rawDir of pathEnv.split(";")) {
+      const cleanDir = rawDir.trim().replace(/^"(.*)"$/, "$1").replace(/[\\/]+$/, "");
+      // Never search relative or CWD entries (`.`) on Windows.
+      if (!WINDOWS_DRIVE_ROOT_RE.test(cleanDir)) continue;
+      candidates.push(`${cleanDir}\\powershell.exe`);
+    }
+  }
+
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = candidate.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (fileExists(candidate)) return candidate;
+  }
+  return null;
+}
 
 export class SecretStoreError extends Error {
   readonly hint: string | undefined;
@@ -297,16 +411,19 @@ function redactHelperError(stderr: string, secretValue?: string): string {
   return redactor.redact(line);
 }
 
-/** Validates an external secret helper executable path (must be absolute, no control chars). */
+/** Validates an external secret helper executable path (must be absolute and local, no control chars). */
 export function validateHelperExecutablePath(
   rawPath: string,
   envVarName = SECRET_HELPER_ENV_VAR,
+  platform: string = process.platform,
 ): string {
   const trimmed = rawPath.trim();
-  if (trimmed === "" || /[\x00-\x1f\x7f]/.test(trimmed) || !isAbsolute(trimmed)) {
+  if (!isSafeAbsolutePathForPlatform(trimmed, platform)) {
+    const example =
+      platform === "win32" ? "C:\\tools\\fst-secret-helper.exe" : "/usr/local/bin/fst-secret-helper";
     throw new SecretStoreError(
-      `${envVarName} must be an absolute path to an executable helper (got ${JSON.stringify(rawPath)})`,
-      `Set ${envVarName} to an absolute executable path (for example /usr/local/bin/fst-secret-helper) or unset it to use the default OS keyring.`,
+      `${envVarName} must be an absolute path to a local executable helper (got ${JSON.stringify(rawPath)})`,
+      `Set ${envVarName} to an absolute executable path (for example ${example}) or unset it to use the default OS keyring.`,
     );
   }
   return trimmed;
@@ -328,6 +445,7 @@ export class CommandSecretStore implements SecretStore {
   readonly backend: string;
   readonly #scope: string;
   readonly #helperPath: string;
+  readonly #helperName: string;
   readonly #run: CommandRunner;
   readonly #timeoutMs: number;
 
@@ -335,15 +453,18 @@ export class CommandSecretStore implements SecretStore {
     scope: string,
     helperPath: string,
     options: {
+      readonly platform?: string;
       readonly runner?: CommandRunner;
       readonly timeoutMs?: number;
     } = {},
   ) {
+    const platform = options.platform ?? process.platform;
     this.#scope = scope;
-    this.#helperPath = validateHelperExecutablePath(helperPath, SECRET_HELPER_ENV_VAR);
+    this.#helperPath = validateHelperExecutablePath(helperPath, SECRET_HELPER_ENV_VAR, platform);
+    this.#helperName = basenameForPlatform(this.#helperPath, platform);
     this.#run = options.runner ?? defaultRunner;
     this.#timeoutMs = options.timeoutMs ?? HELPER_TIMEOUT_MS;
-    this.backend = `external helper (${basename(this.#helperPath)})`;
+    this.backend = `external helper (${this.#helperName})`;
   }
 
   async set(key: string, value: string): Promise<void> {
@@ -357,7 +478,7 @@ export class CommandSecretStore implements SecretStore {
     const { code, stderr } = await this.#exec(payload, value);
     if (code !== 0) {
       throw new SecretStoreError(
-        `Secret helper ${basename(this.#helperPath)} refused storing ${key} (${redactHelperError(stderr, value)})`,
+        `Secret helper ${this.#helperName} refused storing ${key} (${redactHelperError(stderr, value)})`,
         `Approve the user-presence prompt or verify ${SECRET_HELPER_ENV_VAR} supports action "set".`,
       );
     }
@@ -374,7 +495,7 @@ export class CommandSecretStore implements SecretStore {
     if (code === KEYCHAIN_NOT_FOUND) return null;
     if (code !== 0) {
       throw new SecretStoreError(
-        `Secret helper ${basename(this.#helperPath)} refused reading ${key} (${redactHelperError(stderr)})`,
+        `Secret helper ${this.#helperName} refused reading ${key} (${redactHelperError(stderr)})`,
         `Approve the user-presence prompt in your secret helper or verify ${SECRET_HELPER_ENV_VAR}.`,
       );
     }
@@ -399,7 +520,7 @@ export class CommandSecretStore implements SecretStore {
           return envObj.value;
         }
         throw new SecretStoreError(
-          `Secret helper ${basename(this.#helperPath)} returned a malformed ${SECRET_HELPER_SCHEMA} response for ${key}`,
+          `Secret helper ${this.#helperName} returned a malformed ${SECRET_HELPER_SCHEMA} response for ${key}`,
           `Return {"schema":"${SECRET_HELPER_SCHEMA}","found":true,"value":"..."} or {"schema":"${SECRET_HELPER_SCHEMA}","found":false}.`,
         );
       }
@@ -418,7 +539,7 @@ export class CommandSecretStore implements SecretStore {
     const { code, stderr } = await this.#exec(payload);
     if (code !== 0 && code !== KEYCHAIN_NOT_FOUND) {
       throw new SecretStoreError(
-        `Secret helper ${basename(this.#helperPath)} refused deleting ${key} (${redactHelperError(stderr)})`,
+        `Secret helper ${this.#helperName} refused deleting ${key} (${redactHelperError(stderr)})`,
         `Approve the user-presence prompt or verify ${SECRET_HELPER_ENV_VAR} supports action "delete".`,
       );
     }
@@ -432,15 +553,305 @@ export class CommandSecretStore implements SecretStore {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "ENOENT" || code === "EACCES") {
         throw new SecretStoreError(
-          `Secret helper ${basename(this.#helperPath)} could not be executed (${code})`,
+          `Secret helper ${this.#helperName} could not be executed (${code})`,
           `Ensure the executable configured in ${SECRET_HELPER_ENV_VAR} exists and is executable (chmod +x).`,
         );
       }
       const msg = err instanceof Error ? err.message : String(err);
       throw new SecretStoreError(
-        `Secret helper ${basename(this.#helperPath)} failed (${redactHelperError(msg, secretValue)})`,
+        `Secret helper ${this.#helperName} failed (${redactHelperError(msg, secretValue)})`,
         `Check ${SECRET_HELPER_ENV_VAR} and try again.`,
       );
+    }
+  }
+}
+
+/**
+ * Windows DPAPI (`DataProtectionScope::CurrentUser`) secret store.
+ *
+ * Uses .NET `[System.Security.Cryptography.ProtectedData]::Protect/Unprotect` via
+ * `powershell.exe -NoProfile -NonInteractive`, piping all plaintext, ciphertext, and
+ * per-scope/key entropy strictly over `stdin`/`stdout` (zero secrets on `argv`).
+ * Supports the full 128 KB `MAX_KEYRING_PAYLOAD_BYTES` limit (avoiding Windows
+ * Credential Manager's 2,560-byte `CRED_MAX_CREDENTIAL_BLOB_SIZE` cap).
+ */
+export class WindowsDpapiSecretStore implements SecretStore {
+  readonly backend = "Windows DPAPI (CurrentUser)";
+  readonly #scope: string;
+  readonly #localAppData: string | null;
+  readonly #baseDir: string | null;
+  readonly #powershellPath: string | null;
+  readonly #run: CommandRunner;
+  readonly #timeoutMs: number;
+  readonly #platform: string;
+
+  constructor(
+    scope: string,
+    options: {
+      readonly env?: Readonly<Record<string, string | undefined>>;
+      readonly baseDir?: string;
+      readonly powershellPath?: string;
+      readonly runner?: CommandRunner;
+      readonly timeoutMs?: number;
+      readonly fileExists?: (path: string) => boolean;
+      readonly platform?: string;
+    } = {},
+  ) {
+    this.#platform = options.platform ?? process.platform;
+    // Canonicalize Windows drive-letter casing so C:\repo and c:\repo derive the same scope/entropy.
+    this.#scope = WINDOWS_DRIVE_ROOT_RE.test(scope)
+      ? `${scope[0]!.toUpperCase()}${scope.slice(1)}`
+      : scope;
+    const env = options.env ?? process.env;
+    if (options.baseDir !== undefined && options.baseDir.trim().length > 0) {
+      const trimmedBase = options.baseDir.trim();
+      this.#localAppData = null;
+      this.#baseDir = isSafeAbsolutePathForPlatform(trimmedBase, this.#platform)
+        ? trimmedBase
+        : null;
+    } else {
+      const validLocalAppData = validateWindowsLocalAppData(env, this.#platform);
+      this.#localAppData = validLocalAppData;
+      this.#baseDir =
+        validLocalAppData !== null ? join(validLocalAppData, "Fieldstation", "keyring") : null;
+    }
+    if (options.powershellPath !== undefined && options.powershellPath.trim().length > 0) {
+      this.#powershellPath = options.powershellPath.trim();
+    } else {
+      this.#powershellPath = resolveWindowsPowerShellExecutable(env, options.fileExists ?? existsSync);
+    }
+    this.#run = options.runner ?? defaultRunner;
+    this.#timeoutMs = options.timeoutMs ?? KEYRING_TIMEOUT_MS;
+  }
+
+  #requireBaseDir(): string {
+    if (this.#baseDir === null) {
+      throw new SecretStoreError(
+        "LOCALAPPDATA environment variable is missing or not a valid local absolute path; cannot locate Windows DPAPI keyring directory",
+        "Ensure %LOCALAPPDATA% is set to a local drive path in your Windows session or configure FIELDSTATION_SECRET_HELPER.",
+      );
+    }
+    return this.#baseDir;
+  }
+
+  #requirePowerShell(): string {
+    if (this.#powershellPath === null) {
+      throw new SecretStoreError(
+        "Windows PowerShell executable (powershell.exe) was not found in SystemRoot or PATH",
+        "Ensure Windows PowerShell (C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe) is installed or configure FIELDSTATION_SECRET_HELPER.",
+      );
+    }
+    return this.#powershellPath;
+  }
+
+  #scopeHash(): string {
+    return createHash("sha256")
+      .update(`fieldstation-dpapi-scope-v1:${this.#scope}`, "utf8")
+      .digest("hex")
+      .slice(0, 32);
+  }
+
+  #slotHash(key: string): string {
+    return createHash("sha256")
+      .update(`fieldstation-dpapi-key-v1:${key}`, "utf8")
+      .digest("hex")
+      .slice(0, 32);
+  }
+
+  #entropyBase64(key: string): string {
+    return createHash("sha256")
+      .update(`fieldstation-dpapi-entropy-v1:${this.#scope}\0${key}`, "utf8")
+      .digest("base64");
+  }
+
+  #assertNoSymlinkEscape(baseDir: string, scopeDir: string, blobPath: string): void {
+    const checkNotSymlink = (p: string) => {
+      try {
+        if (lstatSync(p).isSymbolicLink()) {
+          throw new SecretStoreError(`Refusing symlink in Windows DPAPI keyring path (${basename(p)})`);
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+        throw err;
+      }
+    };
+    const appDir = dirname(baseDir);
+    if (this.#localAppData !== null) {
+      checkNotSymlink(this.#localAppData);
+      checkNotSymlink(appDir);
+    }
+    checkNotSymlink(baseDir);
+    checkNotSymlink(scopeDir);
+    checkNotSymlink(blobPath);
+
+    const assertInside = (root: string, child: string, label: string) => {
+      if (!existsSync(root) || !existsSync(child)) return;
+      const realRoot = realpathSync(root);
+      const realChild = realpathSync(child);
+      const rel = relative(realRoot, realChild);
+      if (rel === "" || rel.startsWith("..") || rel.includes(`${sep}..${sep}`) || isAbsolute(rel)) {
+        throw new SecretStoreError(`Windows DPAPI ${label} escapes keyring root`);
+      }
+    };
+    if (this.#localAppData !== null) {
+      assertInside(this.#localAppData, appDir, "app directory");
+      assertInside(this.#localAppData, baseDir, "keyring directory");
+    }
+    assertInside(baseDir, scopeDir, "scope directory");
+  }
+
+  async #invokeDpapi(
+    action: "protect" | "unprotect",
+    dataBase64: string,
+    key: string,
+    secretValue?: string,
+  ): Promise<string> {
+    const psBin = this.#requirePowerShell();
+    const psName = basenameForPlatform(psBin, "win32");
+    const payload = JSON.stringify({
+      action,
+      data: dataBase64,
+      entropy: this.#entropyBase64(key),
+    });
+    let res: CommandResult;
+    try {
+      res = await this.#run(
+        psBin,
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", WINDOWS_DPAPI_PS_SCRIPT],
+        { stdin: payload, timeoutMs: this.#timeoutMs },
+      );
+    } catch (err) {
+      if (err instanceof SecretStoreError) throw err;
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        throw new SecretStoreError(
+          `Windows PowerShell executable (${psName}) was not found`,
+          "Ensure Windows PowerShell (powershell.exe) is installed or configure FIELDSTATION_SECRET_HELPER.",
+        );
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new SecretStoreError(
+        `Windows DPAPI ${action} failed for ${key} (${redactHelperError(msg, secretValue)})`,
+        "Verify you are signed into the same Windows user account or re-save the slot with `fst creds set`.",
+      );
+    }
+    if (res.code !== 0) {
+      throw new SecretStoreError(
+        `Windows DPAPI ${action} refused ${key} (${redactHelperError(res.stderr, secretValue)})`,
+        action === "unprotect"
+          ? "The DPAPI blob may be corrupted or encrypted by a different Windows user; re-save with `fst creds set` or `fst creds login`."
+          : "Verify your Windows user profile DPAPI keys are accessible and try again.",
+      );
+    }
+    const rawOut = res.stdout.trim();
+    const out = rawOut.startsWith("ok:") ? rawOut.slice(3) : rawOut;
+    if (action === "protect" && out.length === 0) {
+      throw new SecretStoreError(
+        `Windows DPAPI ${action} returned empty ciphertext for ${key}`,
+      );
+    }
+    if (out.length > 0 && !/^[A-Za-z0-9+/]+=*$/.test(out)) {
+      throw new SecretStoreError(
+        `Windows DPAPI ${action} returned malformed base64 output for ${key}`,
+      );
+    }
+    if (action === "unprotect" && out.length === 0 && !rawOut.startsWith("ok:")) {
+      throw new SecretStoreError(
+        `Windows DPAPI ${action} returned empty output for ${key}`,
+      );
+    }
+    return out;
+  }
+
+  async set(key: string, value: string): Promise<void> {
+    const bytes = Buffer.byteLength(value, "utf8");
+    if (bytes > MAX_KEYRING_PAYLOAD_BYTES) {
+      throw new SecretStoreError(
+        `Keyring payload for ${key} exceeds the ${MAX_KEYRING_PAYLOAD_BYTES}-byte limit (${bytes} bytes)`,
+      );
+    }
+    const baseDir = this.#requireBaseDir();
+    const scopeDir = join(baseDir, this.#scopeHash());
+    const blobPath = join(scopeDir, `${this.#slotHash(key)}.dpapi`);
+    this.#assertNoSymlinkEscape(baseDir, scopeDir, blobPath);
+
+    const plaintextBase64 = Buffer.from(value, "utf8").toString("base64");
+    const protectedBase64 = await this.#invokeDpapi("protect", plaintextBase64, key, value);
+
+    mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    mkdirSync(scopeDir, { recursive: true, mode: 0o700 });
+    this.#assertNoSymlinkEscape(baseDir, scopeDir, blobPath);
+
+    const tmpPath = `${blobPath}.${randomBytes(6).toString("hex")}.tmp`;
+    try {
+      writeFileSync(tmpPath, `${DPAPI_BLOB_HEADER}\n${protectedBase64}\n`, {
+        encoding: "utf8",
+        mode: 0o600,
+        flag: "wx",
+      });
+      renameSync(tmpPath, blobPath);
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw new SecretStoreError(
+        `Could not write Windows DPAPI blob for ${key} (${redactHelperError(err instanceof Error ? err.message : String(err), value)})`,
+      );
+    }
+  }
+
+  async get(key: string): Promise<string | null> {
+    const baseDir = this.#requireBaseDir();
+    const scopeDir = join(baseDir, this.#scopeHash());
+    const blobPath = join(scopeDir, `${this.#slotHash(key)}.dpapi`);
+    this.#assertNoSymlinkEscape(baseDir, scopeDir, blobPath);
+
+    let stat;
+    try {
+      stat = lstatSync(blobPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      const code = (err as NodeJS.ErrnoException).code ?? "IO_ERROR";
+      throw new SecretStoreError(`Could not inspect Windows DPAPI blob for ${key} (${code})`);
+    }
+    if (!stat.isFile()) {
+      throw new SecretStoreError(`Windows DPAPI slot ${key} is not a regular file`);
+    }
+    if (stat.size > MAX_DPAPI_FILE_BYTES) {
+      throw new SecretStoreError(`Windows DPAPI slot ${key} exceeds maximum safe blob size`);
+    }
+
+    let raw: string;
+    try {
+      raw = readFileSync(blobPath, "utf8");
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code ?? "IO_ERROR";
+      throw new SecretStoreError(`Could not read Windows DPAPI blob for ${key} (${code})`);
+    }
+    const lines = raw.replace(/\r\n/g, "\n").split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
+    if (lines.length !== 2 || lines[0] !== DPAPI_BLOB_HEADER || !/^[A-Za-z0-9+/]+=*$/.test(lines[1]!)) {
+      throw new SecretStoreError(
+        `Windows DPAPI blob for ${key} is corrupted or has an unsupported format`,
+        "Delete and re-create the slot with `fst creds delete` and `fst creds set` / `fst creds login`.",
+      );
+    }
+
+    const plaintextBase64 = await this.#invokeDpapi("unprotect", lines[1]!, key);
+    return Buffer.from(plaintextBase64, "base64").toString("utf8");
+  }
+
+  async delete(key: string): Promise<void> {
+    const baseDir = this.#requireBaseDir();
+    const scopeDir = join(baseDir, this.#scopeHash());
+    const blobPath = join(scopeDir, `${this.#slotHash(key)}.dpapi`);
+    this.#assertNoSymlinkEscape(baseDir, scopeDir, blobPath);
+    try {
+      unlinkSync(blobPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      const code = (err as NodeJS.ErrnoException).code ?? "IO_ERROR";
+      throw new SecretStoreError(`Could not delete Windows DPAPI blob for ${key} (${code})`);
     }
   }
 }
@@ -458,7 +869,7 @@ class UnsupportedSecretStore implements SecretStore {
   #refuse(): never {
     throw new SecretStoreError(
       `Fieldstation has no OS keyring adapter for platform ${this.#platform}`,
-      "Secrets are kept only in macOS Keychain or Linux libsecret (never written to plaintext config).",
+      "Secrets are kept only in macOS Keychain, Linux libsecret, Windows DPAPI, or FIELDSTATION_SECRET_HELPER (never written to plaintext config).",
     );
   }
 
@@ -502,14 +913,15 @@ export function createSecretStore(
   } = {},
 ): SecretStore {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const helperPath = env[SECRET_HELPER_ENV_VAR];
   if (helperPath !== undefined && helperPath.trim().length > 0) {
     return new CommandSecretStore(scope, helperPath, {
+      platform,
       ...(options.runner !== undefined ? { runner: options.runner } : {}),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     });
   }
-  const platform = options.platform ?? process.platform;
   if (platform === "darwin") {
     return new KeychainSecretStore(scope, options.runner);
   }
@@ -517,6 +929,14 @@ export function createSecretStore(
     const customTool = env.FIELDSTATION_SECRET_TOOL?.trim();
     const tool = customTool && customTool.startsWith("/") ? customTool : "secret-tool";
     return new LibsecretStore(scope, tool, options.runner);
+  }
+  if (platform === "win32") {
+    return new WindowsDpapiSecretStore(scope, {
+      env,
+      platform,
+      ...(options.runner !== undefined ? { runner: options.runner } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    });
   }
   return new UnsupportedSecretStore(platform);
 }

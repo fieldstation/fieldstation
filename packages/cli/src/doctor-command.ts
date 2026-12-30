@@ -49,6 +49,7 @@ export type DoctorExec = (
   options?: {
     readonly stdin?: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly timeoutMs?: number;
   },
 ) => DoctorExecResult;
 
@@ -123,6 +124,7 @@ function defaultDoctorExec(
   options?: {
     readonly stdin?: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly timeoutMs?: number;
   },
 ): DoctorExecResult {
   try {
@@ -131,7 +133,7 @@ function defaultDoctorExec(
       input: options?.stdin,
       env: options?.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],
-      timeout: 5_000,
+      timeout: options?.timeoutMs ?? 5_000,
     });
     return { status: 0, stdout, stderr: "" };
   } catch (e) {

@@ -52,6 +52,7 @@ Place `.fieldstation.json` at the root of your repository (or scaffold one with 
   ],
   "claims": {
     "places": ["pr-body"],
+    "grammar": "claims-table-1",
     "checkboxes": []
   }
 }
@@ -95,7 +96,7 @@ You can customize the tag name per profile (`buildMetaTag`) or per command (`--b
 
 ## OS Keyring Credential Slots (`fst creds`)
 
-Staging credentials live only in macOS Keychain or Linux `libsecret` and are bound to explicit origin URLs:
+Staging credentials live only in macOS Keychain, Linux `libsecret`, or Windows DPAPI (`CurrentUser`) and are bound to explicit origin URLs:
 
 ```bash
 fst creds set staging-qa --origin https://staging.example.com <<'EOF'
@@ -167,7 +168,7 @@ Fieldstation speaks standard OpenSSH signing (`ssh-keygen -Y sign` / `-Y verify`
 
 ## PR Claims Table (`claims-table-1`)
 
-When `claims.places` includes `"pr-body"` in `.fieldstation.json` (or `--governed`), `fst collect` parses an optional structured `## Claims` table from the PR description and grades each claim against recorded evidence on the PR head SHA.
+When `claims.places` includes `"pr-body"` in `.fieldstation.json` (or `--governed`) — scaffolded automatically with `fst init --with-pr-template` — `fst collect` parses an optional structured `## Claims` table from the PR description and grades each claim against recorded evidence on the PR head SHA.
 
 ```markdown
 ## Claims

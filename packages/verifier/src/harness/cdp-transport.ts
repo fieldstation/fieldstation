@@ -52,29 +52,94 @@ const CHROMIUM_PATH_BINARIES: readonly string[] = [
   "google-chrome-stable",
 ];
 
+const WINDOWS_CHROMIUM_RELATIVE_PATHS: readonly string[] = [
+  "Google\\Chrome\\Application\\chrome.exe",
+  "Microsoft\\Edge\\Application\\msedge.exe",
+  "BraveSoftware\\Brave-Browser\\Application\\brave.exe",
+  "Chromium\\Application\\chrome.exe",
+];
+
+const WINDOWS_PATH_BINARIES: readonly string[] = [
+  "chrome.exe",
+  "msedge.exe",
+  "brave.exe",
+  "chromium.exe",
+];
+
+function getEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>>,
+  ...names: readonly string[]
+): string | undefined {
+  for (const name of names) {
+    const direct = env[name]?.trim();
+    if (direct !== undefined && direct.length > 0) return direct;
+  }
+  const wanted = new Set(names.map((n) => n.toLowerCase()));
+  for (const [k, v] of Object.entries(env)) {
+    if (!wanted.has(k.toLowerCase())) continue;
+    const trimmed = v?.trim();
+    if (trimmed !== undefined && trimmed.length > 0) return trimmed;
+  }
+  return undefined;
+}
+
 /** Locates a local Chrome/Chromium binary without triggering browser downloads. */
 export function findChromiumExecutable(
   override?: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  options: {
+    readonly platform?: string;
+    readonly fileExists?: (path: string) => boolean;
+  } = {},
 ): string | null {
+  const platform = options.platform ?? process.platform;
+  const checkExists = options.fileExists ?? existsSync;
   const candidates: (string | undefined)[] = [
-    override,
-    env.FIELDSTATION_CHROME_PATH,
-    env.CHROME_PATH,
-    ...CHROMIUM_CANDIDATES,
+    override?.trim(),
+    getEnvCaseInsensitive(env, "FIELDSTATION_CHROME_PATH"),
+    getEnvCaseInsensitive(env, "CHROME_PATH"),
   ];
-  const pathEnv = env.PATH;
-  if (typeof pathEnv === "string" && pathEnv.trim() !== "") {
-    for (const dir of pathEnv.split(delimiter)) {
-      const trimmedDir = dir.trim();
-      if (trimmedDir === "") continue;
-      for (const bin of CHROMIUM_PATH_BINARIES) {
-        candidates.push(join(trimmedDir, bin));
+
+  if (platform === "win32") {
+    const roots = [
+      getEnvCaseInsensitive(env, "ProgramFiles", "PROGRAMFILES"),
+      getEnvCaseInsensitive(env, "ProgramFiles(x86)", "PROGRAMFILES(X86)"),
+      getEnvCaseInsensitive(env, "LOCALAPPDATA", "LocalAppData"),
+    ];
+    for (const root of roots) {
+      if (root === undefined) continue;
+      const cleanRoot = root.replace(/^"(.*)"$/, "$1").replace(/[\\/]+$/, "");
+      if (cleanRoot.length === 0) continue;
+      for (const rel of WINDOWS_CHROMIUM_RELATIVE_PATHS) {
+        candidates.push(`${cleanRoot}\\${rel}`);
+      }
+    }
+    const pathEnv = getEnvCaseInsensitive(env, "PATH", "Path");
+    if (pathEnv !== undefined) {
+      for (const rawDir of pathEnv.split(";")) {
+        const trimmedDir = rawDir.trim().replace(/^"(.*)"$/, "$1").replace(/[\\/]+$/, "");
+        if (trimmedDir === "") continue;
+        for (const bin of WINDOWS_PATH_BINARIES) {
+          candidates.push(`${trimmedDir}\\${bin}`);
+        }
+      }
+    }
+  } else {
+    candidates.push(...CHROMIUM_CANDIDATES);
+    const pathEnv = env.PATH;
+    if (typeof pathEnv === "string" && pathEnv.trim() !== "") {
+      for (const dir of pathEnv.split(delimiter)) {
+        const trimmedDir = dir.trim();
+        if (trimmedDir === "") continue;
+        for (const bin of CHROMIUM_PATH_BINARIES) {
+          candidates.push(join(trimmedDir, bin));
+        }
       }
     }
   }
+
   for (const path of candidates) {
-    if (typeof path === "string" && path.trim() !== "" && existsSync(path)) {
+    if (typeof path === "string" && path.length > 0 && checkExists(path)) {
       return path;
     }
   }

@@ -46,7 +46,7 @@ export const USAGE = [
   "Fieldstation (fst) — Proof-before-review for every pull request",
   "",
   "Usage:",
-  "  fst init [--with-workflow | --workflow-only] [--gitignore] [--yes] [--dry-run] [--force] [--workflow-ref <ref>] [--json]",
+  "  fst init [--with-workflow | --workflow-only] [--with-pr-template] [--gitignore] [--yes] [--dry-run] [--force] [--workflow-ref <ref>] [--json]",
   "  fst doctor [--ci] [--config <file>] [--json]",
   "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file-or-dir>]... [--allowed-signers <file>] [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
