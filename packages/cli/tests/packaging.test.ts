@@ -256,7 +256,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.ok(repoConfig.policies.length >= 1);
   });
 
-  test("action.yml is headless CI-only, pins pnpm version, guards fork PRs, and avoids inputs shell interpolation", () => {
+  test("action.yml is headless CI-only, wires governed/signing/bundle/tenant inputs and full/ledger outputs, guards fork PRs, and avoids shell interpolation", () => {
     const actionPath = new URL("action.yml", repoRoot);
     assert.equal(existsSync(actionPath), true, "action.yml must exist at repo root");
     const content = readFileSync(actionPath, "utf8");
@@ -268,15 +268,42 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.match(content, /--ci/);
     assert.equal(content.includes("--run-by person"), false);
 
+    // Governed roster, allowed_signers, bundle, and tenant-dir inputs wired via env:
+    assert.match(content, /^\s*governed:/m);
+    assert.match(content, /^\s*allowed-signers:/m);
+    assert.match(content, /^\s*bundle:/m);
+    assert.match(content, /^\s*tenant-dir:/m);
+    assert.match(content, /INPUT_GOVERNED:\s*\$\{\{\s*inputs\.governed\s*\}\}/);
+    assert.match(content, /INPUT_ALLOWED_SIGNERS:\s*\$\{\{\s*inputs\.allowed-signers\s*\}\}/);
+    assert.match(content, /INPUT_BUNDLE:\s*\$\{\{\s*inputs\.bundle\s*\}\}/);
+    assert.match(content, /INPUT_TENANT_DIR:\s*\$\{\{\s*inputs\.tenant-dir\s*\}\}/);
+    assert.match(content, /--governed "\$\{INPUT_GOVERNED\}"/);
+    assert.match(content, /--allowed-signers "\$\{INPUT_ALLOWED_SIGNERS\}"/);
+    assert.match(content, /--bundle "\$\{INPUT_BUNDLE\}"/);
+
+    // Outputs include brief-path, json-brief-path, full-brief-path, and ledger-path
+    assert.match(content, /^\s*brief-path:/m);
+    assert.match(content, /^\s*json-brief-path:/m);
+    assert.match(content, /^\s*full-brief-path:/m);
+    assert.match(content, /^\s*ledger-path:/m);
+    assert.match(content, /steps\.collect\.outputs\.full-brief-path/);
+    assert.match(content, /steps\.collect\.outputs\.ledger-path/);
+    assert.match(content, /\^\[\s*1-9\]\[0-9\]\*\$/);
+    assert.match(content, /\[\[\s*-s\s+"\$\{FULL_BRIEF_MD\}"\s*\]\]/);
+    assert.match(content, /\[\[\s*-s\s+"\$\{BRIEF_JSON\}"\s*\]\]/);
+    assert.match(content, /COLLECT_STATUS.*-eq 0/);
+
     const runBlocks = content.split(/^\s*run:\s*\|/m).slice(1);
     assert.ok(runBlocks.length >= 2);
     for (const block of runBlocks) {
       const body = block.split(/^\s*-\s+name:/m)[0] ?? block;
       assert.equal(
-        /\$\{\{\s*inputs\./.test(body),
+        /\$\{\{/.test(body),
         false,
-        "action.yml run blocks must pass inputs via env: to prevent shell injection",
+        "action.yml run blocks must pass all GitHub expressions via env: to prevent shell injection",
       );
+      const bashCheck = spawnSync("bash", ["-n"], { input: body, encoding: "utf8" });
+      assert.equal(bashCheck.status, 0, bashCheck.stderr);
     }
   });
 

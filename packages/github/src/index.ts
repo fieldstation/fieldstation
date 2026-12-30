@@ -30,6 +30,7 @@ export {
   formatRunVerificationSection,
   readEvidenceBundleFile,
   readLocalRun,
+  resolveBundlePaths,
   type LocalVerificationRun,
   type VerifiedLocalCapture,
 } from './evidence-bundle.ts';

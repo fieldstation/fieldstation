@@ -43,6 +43,7 @@ import {
   readIdentityMap,
   readLedgerFile,
   readLocalRun,
+  resolveBundlePaths,
   resolveGitHubToken,
   retract,
   sameChange,
@@ -264,14 +265,22 @@ export function parseCollectCommand(argv: readonly string[]): CollectCommandArgs
     "--allowed-signers": "one",
   });
   if ("error" in parsed) return parsed;
+  const allowedSigners = parsed.one("--allowed-signers");
+  if (allowedSigners !== undefined && allowedSigners.trim().length === 0) {
+    return { error: "Flag --allowed-signers requires a non-empty file path" };
+  }
+  const bundles = parsed.many("--bundle");
+  if (bundles.some((b) => b.trim().length === 0)) {
+    return { error: "Flag --bundle requires a non-empty file or directory path" };
+  }
   return {
     change: parsed.change,
     tenantDir: parsed.one("--tenant"),
     tenantId: parsed.one("--tenant-id"),
     config: parsed.one("--config"),
     governed: parsed.one("--governed"),
-    bundles: parsed.many("--bundle"),
-    allowedSigners: parsed.one("--allowed-signers"),
+    bundles,
+    allowedSigners,
     tier: parsed.tier,
   };
 }
@@ -421,6 +430,9 @@ export function parseActionCommand(command: string, argv: readonly string[]): Ac
     if (allowedSigners !== undefined && !sign) {
       return { error: "--allowed-signers requires --sign" };
     }
+    if (allowedSigners !== undefined && allowedSigners.trim().length === 0) {
+      return { error: "Flag --allowed-signers requires a non-empty file path" };
+    }
     if (bundle !== undefined && !sign) {
       return { error: "--bundle requires --sign" };
     }
@@ -482,6 +494,9 @@ export function parseActionCommand(command: string, argv: readonly string[]): Ac
     }
     if (allowedSigners !== undefined && !sign) {
       return { error: "--allowed-signers requires --sign" };
+    }
+    if (allowedSigners !== undefined && allowedSigners.trim().length === 0) {
+      return { error: "Flag --allowed-signers requires a non-empty file path" };
     }
     if (bundle !== undefined && !sign) {
       return { error: "--bundle requires --sign" };
@@ -553,8 +568,10 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
   const warn = (line: string) => errLines.push(line);
 
   let governedInput: string | Governance | undefined;
+  let bundlePaths: readonly string[];
   try {
     governedInput = resolveGovernanceInput(args.config, args.governed, cwd);
+    bundlePaths = resolveBundlePaths(args.bundles, cwd);
   } catch (e) {
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   }
@@ -580,7 +597,6 @@ export async function runCollectCommand(args: CollectCommandArgs, runtime: CliRu
 
   try {
     const deps: CollectDeps = runtime.collectDeps ?? { now: utcNow, random: randomHex12 };
-    const bundlePaths = args.bundles.map((b) => resolve(cwd, b));
     const rawAllowedSigners = args.allowedSigners ?? env[ALLOWED_SIGNERS_ENV_VAR]?.trim();
     const allowedSignersPath =
       rawAllowedSigners !== undefined && rawAllowedSigners.length > 0

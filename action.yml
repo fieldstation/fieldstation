@@ -19,6 +19,22 @@ inputs:
     description: "Optional path to a trusted .fieldstation.json (always check out the trusted base branch ref, never untrusted fork PR code)."
     required: false
     default: ""
+  governed:
+    description: "Optional path to an out-of-band governed governance/roster JSON file (kept outside the public repo via Actions secret or private checkout; never read from untrusted fork PR code)."
+    required: false
+    default: ""
+  allowed-signers:
+    description: "Optional path to a governed OpenSSH allowed_signers file (non-PII principal slugs) for CI boundary verification of detached bundle.sig.json signatures."
+    required: false
+    default: ""
+  bundle:
+    description: "Optional path to a fieldstation-evidence/1 bundle.json file or a directory containing bundle.json file(s) (with optional sibling bundle.sig.json signatures)."
+    required: false
+    default: ""
+  tenant-dir:
+    description: "Optional caller-managed directory for the Fieldstation tenant ledger (defaults to a fresh ephemeral runner temp directory when omitted)."
+    required: false
+    default: ""
   publish:
     description: "Publish SHA-bound commit status, sanitized PR comment, and additive Markdown PR Artifact on same-repo PRs ('true' or 'false')."
     required: false
@@ -38,6 +54,12 @@ outputs:
   json-brief-path:
     description: "Path to the deterministic agent JSON brief (fieldstation-brief/1)."
     value: ${{ steps.collect.outputs.json-brief-path }}
+  full-brief-path:
+    description: "Path to the rendered full auditor/handoff Markdown record (--full)."
+    value: ${{ steps.collect.outputs.full-brief-path }}
+  ledger-path:
+    description: "Path to the PR's append-only hash-chained ledger JSONL file inside the tenant directory."
+    value: ${{ steps.collect.outputs.ledger-path }}
 
 runs:
   using: "composite"
@@ -69,8 +91,11 @@ runs:
         INPUT_PR_NUMBER: ${{ inputs.pr-number }}
         EVENT_PR_NUMBER: ${{ github.event.pull_request.number }}
         INPUT_TENANT_ID: ${{ inputs.tenant-id }}
-        REPO_OWNER: ${{ github.repository_owner }}
         INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_GOVERNED: ${{ inputs.governed }}
+        INPUT_ALLOWED_SIGNERS: ${{ inputs.allowed-signers }}
+        INPUT_BUNDLE: ${{ inputs.bundle }}
+        INPUT_TENANT_DIR: ${{ inputs.tenant-dir }}
       run: |
         set -euo pipefail
         PR_NUM="${INPUT_PR_NUMBER:-$EVENT_PR_NUMBER}"
@@ -78,20 +103,52 @@ runs:
           echo "pr-number input is required when not triggered by a pull_request event." >&2
           exit 2
         fi
-        TENANT_ID="${INPUT_TENANT_ID:-$REPO_OWNER}"
+        if [[ ! "${PR_NUM}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "Invalid pr-number: expected a positive integer." >&2
+          exit 2
+        fi
         WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/fieldstation-XXXXXX")"
-        TENANT_DIR="${WORK_DIR}/tenant"
+        TENANT_DIR_TRIMMED="$(node -e '
+          const raw = process.env.INPUT_TENANT_DIR ?? "";
+          if (/[\r\n\0]/.test(raw)) {
+            console.error("Invalid tenant-dir: must not contain newlines or NUL bytes.");
+            process.exit(2);
+          }
+          const trimmed = raw.trim();
+          if (trimmed.length > 0) {
+            process.stdout.write(require("node:path").resolve(trimmed));
+          }
+        ')"
+        if [[ -n "${TENANT_DIR_TRIMMED}" ]]; then
+          TENANT_DIR="${TENANT_DIR_TRIMMED}"
+        else
+          TENANT_DIR="${WORK_DIR}/tenant"
+        fi
         BRIEF_MD="${WORK_DIR}/brief.md"
         BRIEF_JSON="${WORK_DIR}/brief.json"
+        FULL_BRIEF_MD="${WORK_DIR}/full-brief.md"
+        LEDGER_FILE="${TENANT_DIR}/ledgers/github.com/${GITHUB_REPOSITORY}/${PR_NUM}.jsonl"
         if [[ -f "${ACTION_PATH}/packages/cli/dist/main.js" ]]; then
           CLI_CMD=(node "${ACTION_PATH}/packages/cli/dist/main.js")
         else
           CLI_CMD=(node --conditions=@fieldstationsh/source "${ACTION_PATH}/packages/cli/src/main.ts")
         fi
 
-        COLLECT_ARGS=(collect "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --tenant-id "${TENANT_ID}")
+        COLLECT_ARGS=(collect "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}")
+        if [[ -n "${INPUT_TENANT_ID}" ]]; then
+          COLLECT_ARGS+=(--tenant-id "${INPUT_TENANT_ID}")
+        fi
         if [[ -n "${INPUT_CONFIG}" ]]; then
           COLLECT_ARGS+=(--config "${INPUT_CONFIG}")
+        fi
+        if [[ -n "${INPUT_GOVERNED}" ]]; then
+          COLLECT_ARGS+=(--governed "${INPUT_GOVERNED}")
+        fi
+        if [[ -n "${INPUT_ALLOWED_SIGNERS}" ]]; then
+          COLLECT_ARGS+=(--allowed-signers "${INPUT_ALLOWED_SIGNERS}")
+        fi
+        if [[ -n "${INPUT_BUNDLE}" ]]; then
+          COLLECT_ARGS+=(--bundle "${INPUT_BUNDLE}")
         fi
 
         COLLECT_STATUS=0
@@ -100,14 +157,33 @@ runs:
           cat "${BRIEF_MD}" >> "${GITHUB_STEP_SUMMARY}"
         fi
 
-        if [[ -f "${TENANT_DIR}/tenant.json" ]]; then
-          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}" || true
+        if [[ "${COLLECT_STATUS}" -eq 0 && -f "${TENANT_DIR}/tenant.json" ]]; then
+          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}" || rm -f "${BRIEF_JSON}"
+          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --full > "${FULL_BRIEF_MD}" || rm -f "${FULL_BRIEF_MD}"
         fi
 
         echo "work-dir=${WORK_DIR}" >> "${GITHUB_OUTPUT}"
         echo "tenant-dir=${TENANT_DIR}" >> "${GITHUB_OUTPUT}"
-        echo "brief-path=${BRIEF_MD}" >> "${GITHUB_OUTPUT}"
-        echo "json-brief-path=${BRIEF_JSON}" >> "${GITHUB_OUTPUT}"
+        if [[ -s "${BRIEF_MD}" ]]; then
+          echo "brief-path=${BRIEF_MD}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "brief-path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [[ -s "${BRIEF_JSON}" ]]; then
+          echo "json-brief-path=${BRIEF_JSON}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "json-brief-path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [[ -s "${FULL_BRIEF_MD}" ]]; then
+          echo "full-brief-path=${FULL_BRIEF_MD}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "full-brief-path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [[ "${COLLECT_STATUS}" -eq 0 && -f "${LEDGER_FILE}" ]]; then
+          echo "ledger-path=${LEDGER_FILE}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "ledger-path=" >> "${GITHUB_OUTPUT}"
+        fi
         exit "${COLLECT_STATUS}"
 
     - name: Publish Fieldstation commit status and PR brief (same-repo PRs, CI-gated)

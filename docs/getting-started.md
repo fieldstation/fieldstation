@@ -71,6 +71,33 @@ fst brief owner/repo#42 --tenant .fieldstation --json
 fst brief owner/repo#42 --tenant .fieldstation --full
 ```
 
+#### Optional: CI Verification with Governed Rosters & Signed Bundles (`v0.4.0+`)
+
+To verify signed local `fieldstation-evidence/1` bundles against a governed `allowed_signers` list and external roster in GitHub Actions (upgrading CI-verified bundle provenance to `established` while keeping personal roster data out of git):
+
+```yaml
+      - name: Materialize governed roster and allowed_signers from secrets
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GOVERNED_JSON: ${{ secrets.FIELDSTATION_GOVERNED_JSON }}
+          ALLOWED_SIGNERS: ${{ secrets.FIELDSTATION_ALLOWED_SIGNERS }}
+        run: |
+          install -m 600 /dev/null "${RUNNER_TEMP}/governed.json"
+          printf '%s\n' "${GOVERNED_JSON}" > "${RUNNER_TEMP}/governed.json"
+          install -m 600 /dev/null "${RUNNER_TEMP}/allowed_signers"
+          printf '%s\n' "${ALLOWED_SIGNERS}" > "${RUNNER_TEMP}/allowed_signers"
+
+      - id: fst
+        uses: fieldstation/fieldstation@v0.4.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          governed: ${{ runner.temp }}/governed.json
+          allowed-signers: ${{ runner.temp }}/allowed_signers
+          bundle: ${{ runner.temp }}/evidence-bundles # single bundle.json or directory of run dirs
+```
+
+Always check out the trusted base branch (`ref: ${{ github.event.pull_request.base.ref }}`) and never load `governed` or `allowed_signers` from untrusted fork PR code. The action also exports `brief-path`, `json-brief-path`, `full-brief-path`, and `ledger-path` outputs for downstream steps.
+
 ---
 
 ## 3. Run Local Credential-Blind Verification (Optional)

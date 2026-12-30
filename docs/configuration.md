@@ -140,6 +140,26 @@ Fieldstation speaks standard OpenSSH signing (`ssh-keygen -Y sign` / `-Y verify`
 
 - **`FIELDSTATION_SIGNING_KEY`** (or `--signing-key <path-or-pubkey>`) — SSH public/private key file path or literal `key::ssh-ed25519 ...` string used by `fst judge --sign`, `fst accept-risk --sign`, and `fst triage --sign`. Falls back to `git config user.signingkey` when `gpg.format = ssh`.
 - **`FIELDSTATION_ALLOWED_SIGNERS`** (or `--allowed-signers <file>`) — governed OpenSSH `allowed_signers` file checked at the boundary by `fst collect --bundle` and `fst judge --sign` / `fst accept-risk --sign`. Use non-PII principal slugs (no emails or `@`-mentions) so verified ledger entries stay zero-PII. Detached signatures are stored as `0o600` JSON files (`bundle.sig.json` or `<tenant>/attestations/<id>.sig.json`).
+- **`fst collect --bundle <file-or-dir>`** accepts either an individual `bundle.json` file or a directory containing `<dir>/bundle.json` and/or `<dir>/<run-id>/bundle.json` (automatically picking up each bundle's sibling `bundle.sig.json` while rejecting symlinks that escape the bundle directory).
+
+---
+
+## GitHub Action (`action.yml`) Inputs & Outputs
+
+| Input | Default | Description |
+| --- | --- | --- |
+| `github-token` | *(required)* | GitHub token (`checks/actions/contents/issues: read`, plus `statuses/pull-requests: write` when publishing) |
+| `pr-number` | event PR number | Pull request number to collect and evaluate |
+| `tenant-id` | repo owner (or existing `tenant.json`) | Tenant ID recorded on first ledger creation |
+| `config` | auto-detected `.fieldstation.json` | Trusted base-branch `.fieldstation.json` path |
+| `governed` | `""` | Optional out-of-band governed governance/roster JSON file (pass via Actions secret or private checkout; never from untrusted fork PR code) |
+| `allowed-signers` | `""` | Optional governed OpenSSH `allowed_signers` file (non-PII principal slugs) for CI boundary signature verification |
+| `bundle` | `""` | Optional `fieldstation-evidence/1` `bundle.json` file or directory of run directories |
+| `tenant-dir` | ephemeral `${RUNNER_TEMP}` dir | Optional caller-managed directory for the Fieldstation tenant ledger |
+| `publish` | `"true"` | Publish commit status, PR comment, and additive Markdown PR Artifact on same-repo PRs |
+| `publish-artifact` | `"true"` | Attempt additive Markdown PR Artifact upload when publishing |
+
+**Outputs:** `brief-path` (human Markdown), `json-brief-path` (`fieldstation-brief/1`), `full-brief-path` (`--full` auditor Markdown), and `ledger-path` (PR append-only hash-chained ledger `.jsonl`).
 
 ---
 
