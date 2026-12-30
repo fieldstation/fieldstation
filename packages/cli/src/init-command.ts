@@ -59,6 +59,7 @@ const IGNORED_DIRS = new Set([
 export interface InitCommandArgs {
   readonly withWorkflow: boolean;
   readonly workflowOnly: boolean;
+  readonly withPrTemplate: boolean;
   readonly gitignore: boolean;
   readonly yes: boolean;
   readonly dryRun: boolean;
@@ -87,6 +88,11 @@ export interface InitJsonOutput {
     readonly version: string;
     readonly profiles: Readonly<Record<string, LocalVerifyProfile>>;
     readonly policies: readonly ConfigPolicy[];
+    readonly claims?: {
+      readonly places: readonly ("pr-body")[];
+      readonly checkboxes: readonly string[];
+      readonly grammar: "claims-table-1";
+    };
   } | null;
 }
 
@@ -106,6 +112,7 @@ function validateWorkflowRef(raw: string): string {
 export function parseInitCommand(argv: readonly string[]): InitCommandArgs | { readonly error: string } {
   let withWorkflow = false;
   let workflowOnly = false;
+  let withPrTemplate = false;
   let gitignore = false;
   let yes = false;
   let dryRun = false;
@@ -121,6 +128,9 @@ export function parseInitCommand(argv: readonly string[]): InitCommandArgs | { r
     } else if (arg === "--workflow-only") {
       if (workflowOnly) return { error: "Duplicate flag: --workflow-only" };
       workflowOnly = true;
+    } else if (arg === "--with-pr-template") {
+      if (withPrTemplate) return { error: "Duplicate flag: --with-pr-template" };
+      withPrTemplate = true;
     } else if (arg === "--gitignore") {
       if (gitignore) return { error: "Duplicate flag: --gitignore" };
       gitignore = true;
@@ -162,6 +172,7 @@ export function parseInitCommand(argv: readonly string[]): InitCommandArgs | { r
   return {
     withWorkflow,
     workflowOnly,
+    withPrTemplate,
     gitignore,
     yes,
     dryRun,
@@ -398,12 +409,17 @@ function detectLocalPreviewPort(cwd: string): number {
 
 export function buildStarterConfig(
   files: readonly string[],
-  options: { readonly cwd: string; readonly withWorkflow: boolean },
+  options: { readonly cwd: string; readonly withWorkflow: boolean; readonly withPrTemplate?: boolean },
 ): {
   readonly config: {
     readonly version: string;
     readonly profiles: Readonly<Record<string, LocalVerifyProfile>>;
     readonly policies: readonly ConfigPolicy[];
+    readonly claims?: {
+      readonly places: readonly ("pr-body")[];
+      readonly checkboxes: readonly string[];
+      readonly grammar: "claims-table-1";
+    };
   };
   readonly detectedCategories: readonly string[];
 } {
@@ -478,12 +494,47 @@ export function buildStarterConfig(
       },
     },
     policies,
+    ...(options.withPrTemplate === true
+      ? {
+          claims: {
+            places: ["pr-body" as const],
+            checkboxes: [] as const,
+            grammar: "claims-table-1" as const,
+          },
+        }
+      : {}),
   };
 
   // Validate against the canonical `.fieldstation.json` schema (enforces zero secrets & zero PII).
   parseFieldstationConfig(rawConfig);
 
   return { config: rawConfig, detectedCategories };
+}
+
+/**
+ * Generates a clean, zero-PII `.github/pull_request_template.md` containing a
+ * `claims-table-1`-compliant `## Claims` table parsed by `@fieldstationsh/core`.
+ */
+export function buildStarterPrTemplate(): string {
+  return [
+    "## Summary",
+    "",
+    "<!-- Describe what changed and why. Do not paste secrets, tokens, or personal emails. -->",
+    "",
+    "## Claims",
+    "",
+    "<!--",
+    "Fieldstation reads this table under the `claims-table-1` grammar.",
+    "- Outcome: `pass`, `fail`, or `not assessed`",
+    "- Revision: 7-40 hex commit SHA, `uncommitted`, `unknown`, or `-`",
+    "- Basis: `approved-trusted-check-result`, `artifact-with-claim`, `assertion-only`, `none`, or `other`",
+    "Claims never waive obligations or count as human approval; they are compared against recorded evidence.",
+    "-->",
+    "| Claim | Outcome | How shown | Revision | Basis |",
+    "| --- | --- | --- | --- | --- |",
+    "| Core behavior and edge cases verified | not assessed | Link to CI run, test output, or local verification | - | none |",
+    "",
+  ].join("\n");
 }
 
 /**
@@ -590,11 +641,16 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
 
   const writeConfig = !args.workflowOnly;
   const writeWorkflow = args.withWorkflow || args.workflowOnly;
+  const writePrTemplate = args.withPrTemplate;
   const configRelPath = ".fieldstation.json";
   const workflowRelPath = ".github/workflows/fieldstation.yml";
+  const prTemplateRelPath = ".github/pull_request_template.md";
+  const prTemplateUpperRelPath = ".github/PULL_REQUEST_TEMPLATE.md";
 
   let configTarget: { readonly exists: boolean; readonly absPath: string } | null = null;
   let workflowTarget: { readonly exists: boolean; readonly absPath: string } | null = null;
+  let prTemplateTarget: { readonly exists: boolean; readonly absPath: string } | null = null;
+  let prTemplateUpperTarget: { readonly exists: boolean; readonly absPath: string } | null = null;
   let gitignorePlan: InitPlannedFile | null = null;
 
   try {
@@ -603,6 +659,12 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
     }
     if (writeWorkflow) {
       workflowTarget = inspectRepoTarget(cwd, workflowRelPath);
+    }
+    if (writePrTemplate) {
+      prTemplateTarget = inspectRepoTarget(cwd, prTemplateRelPath);
+      if (!prTemplateTarget.exists) {
+        prTemplateUpperTarget = inspectRepoTarget(cwd, prTemplateUpperRelPath);
+      }
     }
     if (args.gitignore) {
       gitignorePlan = planGitignoreUpdate(cwd);
@@ -621,6 +683,13 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
   }
   if (workflowTarget?.exists && !args.force) {
     conflicts.push(workflowRelPath);
+  }
+  if (prTemplateTarget?.exists && !args.force) {
+    conflicts.push(prTemplateRelPath);
+  }
+  if (prTemplateUpperTarget?.exists) {
+    // Refuse creating a lowercase sibling alongside an existing uppercase PR template (prevents case-collisions on Linux -> macOS/Windows).
+    conflicts.push(prTemplateUpperRelPath);
   }
   if (conflicts.length > 0) {
     const tip =
@@ -644,6 +713,7 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
       const built = buildStarterConfig(files, {
         cwd,
         withWorkflow: writeWorkflow,
+        withPrTemplate: writePrTemplate,
       });
       config = built.config;
       detectedCategories = built.detectedCategories;
@@ -670,26 +740,42 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
     });
   }
 
+  if (writePrTemplate) {
+    planned.push({
+      path: prTemplateRelPath,
+      action: prTemplateTarget!.exists ? "overwrite" : "create",
+      content: buildStarterPrTemplate(),
+    });
+  }
+
   if (gitignorePlan !== null) {
     planned.push(gitignorePlan);
   }
 
   if (!args.dryRun) {
-    const realCwd = realpathSync(cwd);
-    for (const item of planned) {
-      if (item.action === "unchanged" || item.content === undefined) continue;
-      const checked = inspectRepoTarget(realCwd, item.path);
-      mkdirSync(dirname(checked.absPath), { recursive: true });
-      const realParent = realpathSync(dirname(checked.absPath));
-      const relParent = relative(realCwd, realParent);
-      if (relParent.startsWith("..")) {
-        return {
-          code: 1,
-          stdout: "",
-          stderr: `Refusing to write outside repository root: ${item.path}\n`,
-        };
+    try {
+      const realCwd = realpathSync(cwd);
+      for (const item of planned) {
+        if (item.action === "unchanged" || item.content === undefined) continue;
+        const checked = inspectRepoTarget(realCwd, item.path);
+        mkdirSync(dirname(checked.absPath), { recursive: true });
+        const realParent = realpathSync(dirname(checked.absPath));
+        const relParent = relative(realCwd, realParent);
+        if (relParent.startsWith("..")) {
+          return {
+            code: 1,
+            stdout: "",
+            stderr: `Refusing to write outside repository root: ${item.path}\n`,
+          };
+        }
+        writeFileSync(checked.absPath, item.content, "utf8");
       }
-      writeFileSync(checked.absPath, item.content, "utf8");
+    } catch (e) {
+      return {
+        code: 1,
+        stdout: "",
+        stderr: `Failed to write initialized files: ${e instanceof Error ? e.message : String(e)}\n`,
+      };
     }
   }
 
@@ -735,8 +821,17 @@ export function runInitCommand(args: InitCommandArgs, runtime: CliRuntime = {}):
       lines.push("  3. Run `fst init --workflow-only` to add `.github/workflows/fieldstation.yml` without overwriting `.fieldstation.json`.");
     }
   } else {
-    lines.push("  1. Commit `.github/workflows/fieldstation.yml` to your default branch.");
-    lines.push("  2. Run `fst doctor --ci` to verify CI prerequisites.");
+    const toCommit = [
+      ...(writeWorkflow ? ["`.github/workflows/fieldstation.yml`"] : []),
+      ...(writePrTemplate ? ["`.github/pull_request_template.md`"] : []),
+    ];
+    lines.push(`  1. Commit ${toCommit.join(" and ")} to your default branch.`);
+    if (writePrTemplate) {
+      lines.push("  2. Ensure `.fieldstation.json` includes `claims: { places: [\"pr-body\"], grammar: \"claims-table-1\", checkboxes: [] }`.");
+      lines.push("  3. Run `fst doctor --ci` to verify CI prerequisites.");
+    } else {
+      lines.push("  2. Run `fst doctor --ci` to verify CI prerequisites.");
+    }
   }
 
   return {

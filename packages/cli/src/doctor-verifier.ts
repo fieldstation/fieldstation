@@ -8,8 +8,10 @@ import { containsPersonalData, containsSecret } from "@fieldstationsh/github";
 import {
   createSecretStore,
   findChromiumExecutable,
+  resolveWindowsPowerShellExecutable,
   SECRET_HELPER_ENV_VAR,
   validateHelperExecutablePath,
+  validateWindowsLocalAppData,
 } from "@fieldstationsh/verifier";
 
 import type { DoctorCheck, DoctorExec, DoctorRuntime } from "./doctor-command.ts";
@@ -39,7 +41,10 @@ export function runVerifierDoctorChecks(options: {
   const chromiumPath =
     options.findChromium !== undefined
       ? options.findChromium(options.env)
-      : findChromiumExecutable(undefined, options.env);
+      : findChromiumExecutable(undefined, options.env, {
+          platform: options.platform,
+          fileExists: options.fileExists,
+        });
 
   if (chromiumPath !== null) {
     checks.push({
@@ -66,7 +71,7 @@ export function runVerifierDoctorChecks(options: {
   if (rawSecretHelper !== undefined && rawSecretHelper.trim().length > 0) {
     let helperPath: string | null = null;
     try {
-      helperPath = validateHelperExecutablePath(rawSecretHelper, SECRET_HELPER_ENV_VAR);
+      helperPath = validateHelperExecutablePath(rawSecretHelper, SECRET_HELPER_ENV_VAR, options.platform);
     } catch {
       helperPath = null;
     }
@@ -159,6 +164,61 @@ export function runVerifierDoctorChecks(options: {
           fix: "Install libsecret-tools (Debian/Ubuntu) or libsecret (Fedora)",
         });
       }
+    } else if (options.platform === "win32") {
+      const localAppData = validateWindowsLocalAppData(options.env, "win32");
+      const psBin = resolveWindowsPowerShellExecutable(options.env, options.fileExists);
+      if (localAppData === null) {
+        checks.push({
+          group: "verifier",
+          id: "keyring",
+          status: "warn",
+          required: false,
+          detail: `${store.backend} unavailable (LOCALAPPDATA is missing or not a local drive path)`,
+          fix: `Ensure %LOCALAPPDATA% is set to a local drive path in your Windows session or configure ${SECRET_HELPER_ENV_VAR}`,
+        });
+      } else if (psBin === null) {
+        checks.push({
+          group: "verifier",
+          id: "keyring",
+          status: "warn",
+          required: false,
+          detail: `${store.backend} unavailable (powershell.exe not found in SystemRoot or PATH)`,
+          fix: `Ensure Windows PowerShell (C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe) is installed, or configure ${SECRET_HELPER_ENV_VAR}`,
+        });
+      } else {
+        const probe = options.exec(
+          psBin,
+          [
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Security; [void][System.Security.Cryptography.ProtectedData]; [System.Security.Cryptography.DataProtectionScope]::CurrentUser",
+          ],
+          { env: options.env, timeoutMs: 15_000 },
+        );
+        if (
+          probe.errorCode === undefined &&
+          probe.status === 0 &&
+          probe.stdout.trim() === "CurrentUser"
+        ) {
+          checks.push({
+            group: "verifier",
+            id: "keyring",
+            status: "pass",
+            required: false,
+            detail: `${store.backend} available (${safePathForDisplay(psBin)})`,
+          });
+        } else {
+          checks.push({
+            group: "verifier",
+            id: "keyring",
+            status: "warn",
+            required: false,
+            detail: `${store.backend} unavailable (${safePathForDisplay(psBin)} could not load System.Security DPAPI)`,
+            fix: `Ensure Windows PowerShell with .NET System.Security is available, or configure ${SECRET_HELPER_ENV_VAR}`,
+          });
+        }
+      }
     } else {
       checks.push({
         group: "verifier",
@@ -166,7 +226,7 @@ export function runVerifierDoctorChecks(options: {
         status: "warn",
         required: false,
         detail: `OS keyring backend ${store.backend}`,
-        fix: `Local credential storage requires macOS Keychain, Linux libsecret, or ${SECRET_HELPER_ENV_VAR}`,
+        fix: `Local credential storage requires macOS Keychain, Linux libsecret, Windows DPAPI, or ${SECRET_HELPER_ENV_VAR}`,
       });
     }
   }

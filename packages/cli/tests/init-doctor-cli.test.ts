@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 
+import { readClaimsTable } from "@fieldstationsh/core";
 import { containsPersonalData, containsSecret, readFieldstationConfig } from "@fieldstationsh/github";
 
 import {
@@ -521,5 +522,129 @@ describe("fst doctor", () => {
     const ghAuthWarn = invalidParsed.checks.find((c) => c.id === "github-auth");
     assert.equal(ghAuthWarn?.status, "warn");
     assert.match(ghAuthWarn?.detail ?? "", /FIELDSTATION_GITHUB_TOKEN_HELPER is invalid/);
+  });
+
+  test("fst doctor detects Windows Chrome and Windows DPAPI (CurrentUser) keyring cleanly (#42)", async () => {
+    const repo = makeTempRepo("doctor-win32");
+    let probedPs = false;
+    const exec: DoctorExec = (cmd, args) => {
+      if (cmd === "git" && args[0] === "--version") return { status: 0, stdout: "git version 2.47.0\n", stderr: "" };
+      if (cmd === "git" && args[0] === "patch-id") return { status: 0, stdout: FAKE_PATCH_ID, stderr: "" };
+      if (cmd === "gh" && args[0] === "--version") return { status: 0, stdout: "gh version 2.63.0\n", stderr: "" };
+      if (cmd.toLowerCase().includes("powershell")) {
+        probedPs = true;
+        return { status: 0, stdout: "CurrentUser\n", stderr: "" };
+      }
+      return { status: 1, stdout: "", stderr: "", errorCode: "ENOENT" };
+    };
+
+    const winChrome = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+    const winPs = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    const okRes = await runCli(["doctor", "--json"], {
+      cwd: repo,
+      env: {
+        GITHUB_TOKEN: "tok",
+        LOCALAPPDATA: "C:\\Users\\alice\\AppData\\Local",
+        ProgramFiles: "C:\\Program Files",
+        SystemRoot: "C:\\Windows",
+      },
+      doctorRuntime: {
+        nodeVersion: "24.4.0",
+        platform: "win32",
+        exec,
+        fileExists: (p) => p === winChrome || p === winPs,
+      } satisfies DoctorRuntime,
+    });
+    assert.equal(okRes.code, 0, okRes.stderr);
+    assert.equal(probedPs, true);
+    const parsed = JSON.parse(okRes.stdout) as DoctorJsonOutput;
+    const chromiumCheck = parsed.checks.find((c) => c.id === "chromium");
+    assert.equal(chromiumCheck?.status, "pass");
+    assert.match(chromiumCheck?.detail ?? "", /chrome\.exe/);
+    const keyringCheck = parsed.checks.find((c) => c.id === "keyring");
+    assert.equal(keyringCheck?.status, "pass");
+    assert.match(keyringCheck?.detail ?? "", /Windows DPAPI \(CurrentUser\) available/);
+
+    // Missing LOCALAPPDATA warns cleanly without executing PowerShell
+    probedPs = false;
+    const missingEnvRes = await runCli(["doctor", "--json"], {
+      cwd: repo,
+      env: { GITHUB_TOKEN: "tok" },
+      doctorRuntime: {
+        nodeVersion: "24.4.0",
+        platform: "win32",
+        exec,
+        fileExists: () => false,
+      } satisfies DoctorRuntime,
+    });
+    assert.equal(missingEnvRes.code, 0);
+    assert.equal(probedPs, false);
+    const missingParsed = JSON.parse(missingEnvRes.stdout) as DoctorJsonOutput;
+    const missingKeyring = missingParsed.checks.find((c) => c.id === "keyring");
+    assert.equal(missingKeyring?.status, "warn");
+    assert.match(missingKeyring?.detail ?? "", /LOCALAPPDATA is missing or not a local drive path/);
+  });
+
+  test("fst init --with-pr-template scaffolds a zero-PII claims-table-1 PR template and enables pr-body claims (#42)", async () => {
+    const repo = makeTempRepo("init-pr-template");
+    const initRuntime: InitRuntime = {
+      listRepoFiles: () => ["src/auth/login.ts", "package.json"],
+    };
+
+    // 1. Dry-run plans both .fieldstation.json (with claims.places: ["pr-body"]) and .github/pull_request_template.md
+    const dryRes = await runCli(["init", "--yes", "--with-pr-template", "--dry-run", "--json"], {
+      cwd: repo,
+      initRuntime,
+    });
+    assert.equal(dryRes.code, 0, dryRes.stderr);
+    const dryOut = JSON.parse(dryRes.stdout) as InitJsonOutput;
+    assert.deepEqual(
+      dryOut.files.map((f) => f.path),
+      [".fieldstation.json", ".github/pull_request_template.md"],
+    );
+    assert.deepEqual(dryOut.config?.claims, {
+      places: ["pr-body"],
+      checkboxes: [],
+      grammar: "claims-table-1",
+    });
+    assert.equal(existsSync(join(repo, ".github/pull_request_template.md")), false);
+
+    // 2. Real write creates valid .fieldstation.json + claims-table-1 PR template with zero secrets/PII
+    const writeRes = await runCli(["init", "--yes", "--with-pr-template"], {
+      cwd: repo,
+      initRuntime,
+    });
+    assert.equal(writeRes.code, 0, writeRes.stderr);
+    const tplPath = join(repo, ".github/pull_request_template.md");
+    assert.equal(existsSync(tplPath), true);
+    const tplContent = readFileSync(tplPath, "utf8");
+    assert.equal(containsSecret(tplContent), false);
+    assert.equal(containsPersonalData(tplContent), false);
+
+    // Verify @fieldstationsh/core parses the scaffolded PR template cleanly under claims-table-1!
+    const tableRead = readClaimsTable(tplContent, "claims-table-1");
+    assert.equal(tableRead.kind, "read");
+    assert.equal(tableRead.rows.length, 1);
+    assert.equal(tableRead.rows[0]!.kind, "claim");
+
+    const parsedCfg = readFieldstationConfig(join(repo, ".fieldstation.json"));
+    assert.deepEqual(parsedCfg.claims?.places, ["pr-body"]);
+
+    // 3. Refuses to overwrite existing PR template without --force; overwrites with --force
+    writeFileSync(tplPath, "# Custom PR template\n", "utf8");
+    const conflictRes = await runCli(["init", "--yes", "--with-pr-template"], {
+      cwd: repo,
+      initRuntime,
+    });
+    assert.equal(conflictRes.code, 1);
+    assert.match(conflictRes.stderr, /\.github\/pull_request_template\.md/);
+    assert.equal(readFileSync(tplPath, "utf8"), "# Custom PR template\n");
+
+    const forceRes = await runCli(["init", "--yes", "--with-pr-template", "--force"], {
+      cwd: repo,
+      initRuntime,
+    });
+    assert.equal(forceRes.code, 0, forceRes.stderr);
+    assert.match(readFileSync(tplPath, "utf8"), /## Claims/);
   });
 });

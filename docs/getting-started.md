@@ -18,7 +18,7 @@ Start with Part 1 on every repository. Add Part 2 whenever a PR changes UI or hi
 - **GitHub access** via `GITHUB_TOKEN` or an authenticated `gh` CLI (`gh auth login`)
 - **Optional (for Local Verifier only):**
   - Local Google Chrome or Chromium (no Playwright download required)
-  - macOS Keychain (`/usr/bin/security`) or Linux `libsecret` (`secret-tool`)
+  - macOS Keychain (`/usr/bin/security`), Linux `libsecret` (`secret-tool`), or Windows DPAPI (`CurrentUser`, built-in PowerShell)
   - At least one coding agent CLI on `PATH` (`claude`, `codex`, `gemini`, or `--executor own-agent`)
   - Optional: Docker or Podman for `--container` confinement
   - Optional: `gh extension install github/gh-pr-artifact` for additive Markdown PR Artifacts
@@ -43,8 +43,8 @@ npx fieldstation --help
 From the root of your repository:
 
 ```bash
-# Scaffold .fieldstation.json, a fork-safe GitHub Actions workflow, and .gitignore entry
-fst init --yes --with-workflow --gitignore
+# Scaffold .fieldstation.json, fork-safe GitHub Actions workflow, claims-table-1 PR template, and .gitignore entry
+fst init --yes --with-workflow --with-pr-template --gitignore
 
 # Verify your local and CI prerequisites without modifying anything
 fst doctor --ci
@@ -52,7 +52,7 @@ fst doctor --ci
 
 `fst init` scans your repo for common high-risk directories (auth, billing/checkout, database migrations, CI/workflows) and writes starter policies to `.fieldstation.json` with zero secrets and zero personal data.
 
-Commit `.fieldstation.json`, `.github/workflows/fieldstation.yml`, and `.gitignore` to your default branch. On every pull request and review update, the workflow:
+Commit `.fieldstation.json`, `.github/workflows/fieldstation.yml`, `.github/pull_request_template.md`, and `.gitignore` to your default branch. On every pull request and review update, the workflow:
 
 1. Checks out the **trusted base branch** (`ref: ${{ github.event.pull_request.base.ref }}`) so untrusted fork PRs cannot rewrite `.fieldstation.json`.
 2. Runs Fieldstation's headless GitHub Action (`action.yml` — zero Chromium/Playwright dependencies).
