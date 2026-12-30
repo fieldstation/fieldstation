@@ -97,15 +97,15 @@ class FakeTransport implements CdpTransport {
   async close(): Promise<void> {}
 }
 
-function buildPrResponses(): Map<string, GitHubResponse> {
+function buildPrResponses(prNumber = 9, headSha = HEAD_SHA): Map<string, GitHubResponse> {
   return new Map<string, GitHubResponse>([
     [tokenUser, { status: 200, body: AUTHOR }],
     [
-      `${ROOT}/pulls/9`,
+      `${ROOT}/pulls/${prNumber}`,
       {
         status: 200,
         body: {
-          number: 9,
+          number: prNumber,
           state: "open",
           merged: false,
           merge_commit_sha: null,
@@ -113,7 +113,7 @@ function buildPrResponses(): Map<string, GitHubResponse> {
           merged_by: null,
           created_at: "2026-12-18T09:00:00Z",
           user: AUTHOR,
-          head: { sha: HEAD_SHA },
+          head: { sha: headSha },
           base: { sha: BASE_SHA },
           commits: 1,
           changed_files: 1,
@@ -121,30 +121,30 @@ function buildPrResponses(): Map<string, GitHubResponse> {
         },
       },
     ],
-    [page1("pulls/9/reviews"), { status: 200, body: [] }],
+    [page1(`pulls/${prNumber}/reviews`), { status: 200, body: [] }],
     [
-      page1("pulls/9/commits"),
+      page1(`pulls/${prNumber}/commits`),
       {
         status: 200,
         body: [
           {
-            sha: HEAD_SHA,
+            sha: headSha,
             commit: { message: "Fix checkout", committer: { date: "2026-12-18T09:10:00Z" }, tree: { sha: TREE_SHA } },
             parents: [{ sha: MERGE_BASE_SHA }],
           },
         ],
       },
     ],
-    [page1("pulls/9/files"), { status: 200, body: [{ filename: "src/checkout/pay.ts", previous_filename: null }] }],
-    [`${ROOT}/compare/${BASE_SHA}...${HEAD_SHA}?per_page=1`, { status: 200, body: { merge_base_commit: { sha: MERGE_BASE_SHA } } }],
-    [page1(`commits/${HEAD_SHA}/check-runs?filter=all`), { status: 200, body: { check_runs: [] } }],
-    [page1(`commits/${HEAD_SHA}/statuses`), { status: 200, body: [] }],
+    [page1(`pulls/${prNumber}/files`), { status: 200, body: [{ filename: "src/checkout/pay.ts", previous_filename: null }] }],
+    [`${ROOT}/compare/${BASE_SHA}...${headSha}?per_page=1`, { status: 200, body: { merge_base_commit: { sha: MERGE_BASE_SHA } } }],
+    [page1(`commits/${headSha}/check-runs?filter=all`), { status: 200, body: { check_runs: [] } }],
+    [page1(`commits/${headSha}/statuses`), { status: 200, body: [] }],
     [
-      `${ROOT}/commits/${HEAD_SHA}`,
+      `${ROOT}/commits/${headSha}`,
       {
         status: 200,
         body: {
-          sha: HEAD_SHA,
+          sha: headSha,
           commit: { committer: { date: "2026-12-18T09:10:00Z" }, tree: { sha: TREE_SHA } },
           parents: [{ sha: MERGE_BASE_SHA }],
           files: [{ filename: "src/checkout/pay.ts" }],
@@ -996,6 +996,247 @@ describe("fst verify CLI: lazy-loaded verifier, 3 tiers, secret refusal, and pub
     assert.equal(formReplayRaw.includes("SecretFormPassword!99"), false);
     assert.equal(formReplayRaw.includes("qa@staging.test"), false);
     assert.equal(formBundleRaw.includes("SecretFormPassword!99"), false);
+  });
+
+  test("fst verify --auto-url discovers SHA-bound preview URL, resists stale local ledger & unsafe origins, and enforces keyring origin binding (#40)", async () => {
+    const HEAD_SHA_40 = HEAD_SHA;
+    const STALE_SHA_40 = "0000000000000000000000000000000000000009";
+    const tenantDir = join(dir, "tenant-auto-url");
+    const cfgPath = join(dir, "auto-url-fieldstation.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        version: "1",
+        profiles: {
+          local: {
+            origin: "http://127.0.0.1:5173",
+          },
+          ipv6: {
+            origin: "http://[::1]:5173",
+          },
+          preview: {
+            origin: "https://staging.example.com",
+            allowedPreviewHosts: ["*.vercel.app"],
+            environment: "Preview",
+            formLogin: {
+              url: "/login",
+              usernameSelector: "#email",
+              passwordSelector: "#password",
+              submitSelector: "#submit",
+              postLoginUrl: "/dashboard",
+            },
+          },
+        },
+      }),
+    );
+
+    // Seed a real STALE local ledger entry for acme/shop#42 at STALE_SHA_40 via `fst collect`,
+    // simulating a developer who collected earlier and then pushed HEAD_SHA_40.
+    // `--auto-url` must still resolve the live PR head SHA from GitHub rather than using STALE_SHA_40.
+    const staleResponses = buildPrResponses(42, STALE_SHA_40);
+    let staleRand = 0;
+    const staleCollectRes = await runCli(["collect", "acme/shop#42", "--tenant", tenantDir], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "test-token" },
+      resolveToken: () => "test-token",
+      collectDeps: {
+        now: () => "2026-12-28T00:00:00Z",
+        random: () => String(++staleRand).padStart(12, "0"),
+        fetchFn: async (url) => {
+          const req = `GET ${url.slice(apiRoot.length)}`;
+          const r = staleResponses.get(req) ?? { status: 404, body: { message: "Not Found" } };
+          return { status: r.status ?? 500, headers: { get: () => null }, text: async () => JSON.stringify(r.body) };
+        },
+      },
+    });
+    assert.equal(staleCollectRes.code, 0, staleCollectRes.stderr);
+
+    // Negative CLI argument checks
+    const autoOnUrl = await runCli(["verify", "https://staging.example.com", "--auto-url"], { cwd: dir });
+    assert.equal(autoOnUrl.code, 2);
+    assert.match(autoOnUrl.stderr, /--auto-url requires a PR reference/);
+
+    const autoPlusUrl = await runCli(
+      ["verify", "acme/shop#42", "--auto-url", "--url", "https://staging.example.com"],
+      { cwd: dir },
+    );
+    assert.equal(autoPlusUrl.code, 2);
+    assert.match(autoPlusUrl.stderr, /Cannot combine --auto-url/);
+
+    const orphanEnv = await runCli(
+      ["verify", "acme/shop#42", "--url", "https://staging.example.com", "--environment", "Preview"],
+      { cwd: dir },
+    );
+    assert.equal(orphanEnv.code, 2);
+    assert.match(orphanEnv.stderr, /--environment requires --auto-url/);
+
+    const fakeGitHubFetch = async (url: string) => {
+      const path = url.replace("https://api.github.com", "");
+      const body =
+        path === "/repos/acme/shop/pulls/42"
+          ? { head: { sha: HEAD_SHA_40 } }
+          : path === `/repos/acme/shop/deployments?sha=${HEAD_SHA_40}&per_page=100`
+            ? [
+                { id: 500, sha: HEAD_SHA_40, environment: "Preview", created_at: "2026-12-29T09:59:00Z" },
+                { id: 501, sha: HEAD_SHA_40, environment: "Preview", created_at: "2026-12-29T10:00:00Z" },
+              ]
+            : path === "/repos/acme/shop/deployments/500/statuses?per_page=100"
+              ? [
+                  // Even if a deployment points at profile.origin or 127.0.0.1, neither is in allowedPreviewHosts
+                  { id: 900, state: "success", environment_url: "https://staging.example.com", created_at: "2026-12-29T09:59:30Z" },
+                ]
+              : path === "/repos/acme/shop/deployments/501/statuses?per_page=100"
+                ? [{ id: 901, state: "success", environment_url: "https://shop-pr-42.vercel.app", created_at: "2026-12-29T10:01:00Z" }]
+                : null;
+      return {
+        status: body !== null ? 200 : 404,
+        headers: { get: () => null },
+        text: async () => JSON.stringify(body ?? { message: "Not Found" }),
+      };
+    };
+
+    // Credential slot bound to a DIFFERENT origin fails closed against discovered preview origin
+    const store = new MemorySecretStore();
+    await saveAccessToKeyring(store, "wrong-slot", {
+      allowedOrigins: ["https://staging.example.com"],
+      headers: { "x-vercel-protection-bypass": "bypass-secret-value" },
+    });
+    const wrongOriginRes = await runCli(
+      [
+        "verify",
+        "acme/shop#42",
+        "--auto-url",
+        "--profile",
+        "preview",
+        "--config",
+        cfgPath,
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "wrong-slot",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice", GITHUB_TOKEN: "test-token" },
+        resolveToken: () => "test-token",
+        verifyRuntime: {
+          secretStore: store,
+          fetchFn: fakeGitHubFetch,
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(wrongOriginRes.code, 1);
+    assert.match(wrongOriginRes.stderr, /cannot be used for https:\/\/shop-pr-42\.vercel\.app/i);
+
+    // Unrestricted keyring slot (missing allowedOrigins) fails closed when --auto-url matched via wildcard
+    await store.set(
+      "slot:unrestricted-slot",
+      JSON.stringify({ headers: { "x-vercel-protection-bypass": "bypass-secret-value" } }),
+    );
+    const unrestrictedRes = await runCli(
+      [
+        "verify",
+        "acme/shop#42",
+        "--auto-url",
+        "--config",
+        cfgPath,
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "unrestricted-slot",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice", GITHUB_TOKEN: "test-token" },
+        resolveToken: () => "test-token",
+        verifyRuntime: {
+          secretStore: store,
+          fetchFn: fakeGitHubFetch,
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(unrestrictedRes.code, 1);
+    assert.match(unrestrictedRes.stderr, /no explicit allowedOrigins binding/i);
+
+    // Credential slot bound to the discovered preview origin succeeds end-to-end, warns about stale ledger & skipped formLogin, and verifies live head SHA!
+    await saveAccessToKeyring(store, "vercel-pr-42", {
+      allowedOrigins: ["https://shop-pr-42.vercel.app"],
+      headers: { "x-vercel-protection-bypass": "bypass-secret-value" },
+    });
+
+    const autoRes = await runCli(
+      [
+        "verify",
+        "acme/shop#42",
+        "--auto-url",
+        "--profile",
+        "preview",
+        "--config",
+        cfgPath,
+        "--tenant",
+        tenantDir,
+        "--credential-slot",
+        "vercel-pr-42",
+        "--restricted",
+        "--json",
+      ],
+      {
+        cwd: dir,
+        env: { USER: "alice", GITHUB_TOKEN: "test-token" },
+        resolveToken: () => "test-token",
+        verifyRuntime: {
+          runId: "verify-auto-url-01",
+          secretStore: store,
+          fetchFn: fakeGitHubFetch,
+          transport: new FakeTransport(),
+          now: () => "2026-12-29T10:05:00Z",
+          sessionDriver: async ({ mcp }) => {
+            const shot = await mcp.handleRequest({
+              id: 1,
+              method: "tools/call",
+              params: { name: "screenshot", arguments: { label: "preview" } },
+            });
+            const parsedShot = JSON.parse(
+              ((shot?.result as { content: { text: string }[] }).content[0]!).text,
+            ) as { sha256: string };
+            await mcp.handleRequest({
+              id: 2,
+              method: "tools/call",
+              params: {
+                name: "report_check",
+                arguments: {
+                  id: "chk-preview",
+                  text: "Preview loads on head SHA",
+                  source: "ticket",
+                  outcome: "passed",
+                  basis: "seen",
+                  evidence_hashes: [parsedShot.sha256],
+                  reason: "Saw preview page rendered on head SHA",
+                },
+              },
+            });
+            return { end: "completed", model: "claude-sonnet-4-6", summary: "ok", exitCode: 0 };
+          },
+        } satisfies VerifyRuntime,
+      },
+    );
+    assert.equal(autoRes.code, 0, autoRes.stderr);
+    assert.match(autoRes.stderr, /Local ledger head 0000000 differs from live PR head/);
+    assert.match(autoRes.stderr, /Auto-discovered preview URL \(deployment:Preview\): https:\/\/shop-pr-42\.vercel\.app/);
+    assert.match(autoRes.stderr, /Skipping profile "preview" formLogin/);
+    const autoOut = JSON.parse(autoRes.stdout) as {
+      bundlePath: string;
+      grade: { claim: string; revision: string };
+    };
+    const bundle = JSON.parse(readFileSync(autoOut.bundlePath, "utf8")) as {
+      change: { head_sha: string; checked_sha: string; pr_head_served: boolean };
+    };
+    assert.equal(bundle.change.head_sha, HEAD_SHA_40);
+    assert.equal(bundle.change.checked_sha, HEAD_SHA_40);
+    assert.equal(bundle.change.pr_head_served, true);
+    assert.equal(autoOut.grade.claim, "reported-pass", JSON.stringify(autoOut));
   });
 
   test("AGENTS.md DAG: only lazy-loaded local CLI commands import @fieldstationsh/verifier", () => {

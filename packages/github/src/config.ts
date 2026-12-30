@@ -48,12 +48,16 @@ export type FormLoginConfig = {
   readonly extraFieldSelectors?: Readonly<Record<string, string>>;
 };
 
-/** Optional non-secret local browser verification profile (URL origin, depth, meta tag, and optional formLogin). */
+/** Optional non-secret local browser verification profile (URL origin, depth, meta tag, formLogin, and preview auto-discovery). */
 export type LocalVerifyProfile = {
   readonly origin: string;
   readonly depth?: ReviewDepth;
   readonly buildMetaTag?: string;
   readonly formLogin?: FormLoginConfig;
+  /** Explicit hostname allowlist for `fst verify --auto-url` (exact host or `*.suffix.tld` with >=2 suffix labels). */
+  readonly allowedPreviewHosts?: readonly string[];
+  /** Optional default GitHub Deployment environment filter for `fst verify --auto-url`. */
+  readonly environment?: string;
 };
 
 /** Validated `.fieldstation.json` document (zero secrets, zero personal roster PII). */
@@ -129,7 +133,103 @@ const ALLOWED_TOP_KEYS = new Set([
 ]);
 
 const ALLOWED_POLICY_KEYS = new Set(['id', 'version', 'risk', 'paths', 'text', 'depth', 'guidance']);
-const ALLOWED_PROFILE_KEYS = new Set(['origin', 'depth', 'buildMetaTag', 'formLogin']);
+const ALLOWED_PROFILE_KEYS = new Set([
+  'origin',
+  'depth',
+  'buildMetaTag',
+  'formLogin',
+  'allowedPreviewHosts',
+  'environment',
+]);
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+const IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
+const MAX_ALLOWED_PREVIEW_HOSTS = 32;
+
+function isDisallowedPreviewIp(octets: readonly number[]): boolean {
+  const [a, b] = octets;
+  // Reject unspecified (0.0.0.0/8), loopback (127.0.0.0/8), and link-local/IMDS (169.254.0.0/16)
+  return a === 0 || a === 127 || (a === 169 && b === 254);
+}
+
+/**
+ * Validates and normalizes a single `allowedPreviewHosts` entry (exact hostname or
+ * single-prefix wildcard `*.<suffix>` where `<suffix>` has at least two DNS labels,
+ * e.g. `*.vercel.app`, `*.pages.dev`, `*.preview.example.com`).
+ * Rejects bare `*`, single-label wildcards like `*.com`, loopback/link-local hosts,
+ * schemes, paths, ports, and credentials.
+ */
+export function validatePreviewHostPattern(raw: string): string | null {
+  if (/[\x00-\x1f\x7f\s]/.test(raw)) return null;
+  const lower = raw.toLowerCase();
+  if (lower.length === 0 || lower.length > 253) return null;
+  if (
+    lower.includes('://') ||
+    lower.includes('/') ||
+    lower.includes(':') ||
+    lower.includes('@') ||
+    lower.includes('?') ||
+    lower.includes('#') ||
+    lower.endsWith('.')
+  ) {
+    return null;
+  }
+
+  if (lower.startsWith('*.')) {
+    const suffix = lower.slice(2);
+    if (suffix.includes('*')) return null;
+    const labels = suffix.split('.');
+    if (labels.length < 2) return null;
+    if (!labels.every((l) => DNS_LABEL_RE.test(l))) return null;
+    // Reject all-numeric TLD (prevents IP-like wildcard patterns such as `*.1.2`)
+    if (/^\d+$/.test(labels[labels.length - 1]!)) return null;
+    if (labels[labels.length - 1] === 'localhost') return null;
+    return `*.${suffix}`;
+  }
+
+  if (lower.includes('*')) return null;
+  if (lower === 'localhost' || lower.endsWith('.localhost')) return null;
+  if (IPV4_RE.test(lower)) {
+    const parts = lower.split('.');
+    if (!parts.every((p) => IPV4_OCTET_RE.test(p))) return null;
+    const octets = parts.map(Number);
+    if (!octets.every((n) => n >= 0 && n <= 255)) return null;
+    return isDisallowedPreviewIp(octets) ? null : lower;
+  }
+  const labels = lower.split('.');
+  if (labels.length < 2) return null;
+  if (!labels.every((l) => DNS_LABEL_RE.test(l))) return null;
+  if (/^\d+$/.test(labels[labels.length - 1]!)) return null;
+  return lower;
+}
+
+/** True when `hostname` matches any validated `allowedPreviewHosts` pattern. */
+export function matchesAllowedPreviewHost(
+  hostname: string,
+  patterns: readonly string[],
+): boolean {
+  const host = hostname.toLowerCase();
+  if (host.length === 0 || host.endsWith('.') || /[\x00-\x1f\x7f\s]/.test(host)) {
+    return false;
+  }
+  for (const rawPattern of patterns) {
+    const pattern = validatePreviewHostPattern(rawPattern);
+    if (pattern === null) continue;
+    if (pattern.startsWith('*.')) {
+      const suffix = pattern.slice(1); // e.g. `.vercel.app`
+      if (host.endsWith(suffix) && host.length > suffix.length) {
+        const prefix = host.slice(0, host.length - suffix.length);
+        const prefixLabels = prefix.split('.');
+        if (prefixLabels.every((l) => DNS_LABEL_RE.test(l))) {
+          return true;
+        }
+      }
+    } else if (host === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
 const ALLOWED_FORM_LOGIN_KEYS = new Set([
   'url',
   'usernameSelector',
@@ -478,12 +578,72 @@ export function parseFieldstationConfig(raw: unknown): FieldstationConfig {
             ? undefined
             : validateFormLoginConfig(p.formLogin, origin, `${at}.formLogin`, problems);
 
-        if (origin !== '' && depth !== null && buildMetaTag !== null && formLogin !== null) {
+        let allowedPreviewHosts: string[] | undefined | null = undefined;
+        if (p.allowedPreviewHosts !== undefined) {
+          if (
+            !Array.isArray(p.allowedPreviewHosts) ||
+            p.allowedPreviewHosts.length === 0 ||
+            p.allowedPreviewHosts.length > MAX_ALLOWED_PREVIEW_HOSTS
+          ) {
+            problems.push(
+              `${at}.allowedPreviewHosts: expected a non-empty array of 1..${MAX_ALLOWED_PREVIEW_HOSTS} host patterns`,
+            );
+            allowedPreviewHosts = null;
+          } else {
+            const parsedHosts: string[] = [];
+            let allValid = true;
+            p.allowedPreviewHosts.forEach((entry, idx) => {
+              if (typeof entry !== 'string') {
+                problems.push(`${at}.allowedPreviewHosts[${idx}]: expected a host pattern string`);
+                allValid = false;
+                return;
+              }
+              const normalized = validatePreviewHostPattern(entry);
+              if (normalized === null) {
+                const safeEntry =
+                  containsSecret(entry) || containsPersonalData(entry)
+                    ? '<redacted>'
+                    : JSON.stringify(entry.replace(/[\x00-\x1f\x7f]/g, ''));
+                problems.push(
+                  `${at}.allowedPreviewHosts[${idx}]: invalid host pattern ${safeEntry} (expected an exact non-loopback host or *.suffix.tld with at least two suffix labels)`,
+                );
+                allValid = false;
+                return;
+              }
+              if (!parsedHosts.includes(normalized)) parsedHosts.push(normalized);
+            });
+            allowedPreviewHosts = allValid ? parsedHosts : null;
+          }
+        }
+
+        const environment =
+          p.environment === undefined
+            ? undefined
+            : typeof p.environment === 'string' &&
+                p.environment.trim().length > 0 &&
+                p.environment.trim().length <= 100 &&
+                !/[\x00-\x1f\x7f]/.test(p.environment)
+              ? p.environment.trim()
+              : null;
+        if (environment === null) {
+          problems.push(`${at}.environment: expected a non-empty string (up to 100 chars, no control characters)`);
+        }
+
+        if (
+          origin !== '' &&
+          depth !== null &&
+          buildMetaTag !== null &&
+          formLogin !== null &&
+          allowedPreviewHosts !== null &&
+          environment !== null
+        ) {
           profiles[name] = {
             origin,
             ...(depth !== undefined ? { depth } : {}),
             ...(buildMetaTag !== undefined ? { buildMetaTag } : {}),
             ...(formLogin !== undefined ? { formLogin } : {}),
+            ...(allowedPreviewHosts !== undefined ? { allowedPreviewHosts } : {}),
+            ...(environment !== undefined ? { environment } : {}),
           };
         }
       }

@@ -27,6 +27,8 @@ Place `.fieldstation.json` at the root of your repository (or scaffold one with 
       "origin": "https://staging.example.com",
       "depth": "deep",
       "buildMetaTag": "fieldstation-build",
+      "allowedPreviewHosts": ["*.vercel.app", "*.pages.dev"],
+      "environment": "Preview",
       "formLogin": {
         "url": "/login",
         "usernameSelector": "input[name=\"email\"]",
@@ -61,7 +63,7 @@ Place `.fieldstation.json` at the root of your repository (or scaffold one with 
 | --- | --- | --- |
 | `version` | Yes | Schema version (`"1"`). |
 | `policies` | No (default `[]`) | Path-based risk & verification policies. Each entry has `id`, `risk` (`"low" \| "standard" \| "high"`), `paths` (glob array), `text`, and optional `version`, `depth` (`"quick" \| "standard" \| "deep" \| "break-glass"`), and `guidance`. |
-| `profiles` | No | Named local verification targets for `fst verify --profile <name>` / `fst retest --profile <name>`. Each profile has `origin` (`http(s)://...`, no credentials), optional `depth`, optional `buildMetaTag` (defaults to `"fieldstation-build"`), and optional non-secret `formLogin` (`url`, `usernameSelector`, `passwordSelector`, `submitSelector`, `postLoginUrl`/`postLoginSelector`, optional `totpSelector`, `extraFieldSelectors`). |
+| `profiles` | No | Named local verification targets for `fst verify --profile <name>` / `fst retest --profile <name>`. Each profile has `origin` (`http(s)://...`, no credentials), optional `depth`, optional `buildMetaTag` (defaults to `"fieldstation-build"`), optional `allowedPreviewHosts` (explicit non-loopback hostnames or `*.suffix.tld` patterns with ≥2 suffix labels for HTTPS-only `fst verify --auto-url`; pairing wildcard hosts with `--credential-slot` requires explicit `--origin` bindings on the keyring slot), optional `environment` (default GitHub Deployment environment filter for `--auto-url`), and optional non-secret `formLogin` (`url`, `usernameSelector`, `passwordSelector`, `submitSelector`, `postLoginUrl`/`postLoginSelector`, optional `totpSelector`, `extraFieldSelectors`). |
 | `claims` | No | Configures structured PR claims extraction (`claims-table-1`). Set `places` (e.g. `["pr-body"]`) and optional exact-match `checkboxes`. |
 | `sufficiencyRules`, `authorizationRules`, `trustRules`, `ciConfig`, `aiApps`, `automationApps`, `prompterSources` | No | Advanced governance rules compiled directly into `@fieldstationsh/core`'s `Governance` model. |
 
