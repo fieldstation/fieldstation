@@ -127,6 +127,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       "fst doctor",
       "fst collect",
       "fst brief",
+      "fst export",
       "fst link",
       "fst judge",
       "fst accept-risk",
@@ -220,7 +221,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       "verify-command.js",
     ]);
 
-    for (const ciFile of ["main.js", "commands.js", "brief-format.js", "output.js", "init-command.js", "doctor-command.js"]) {
+    for (const ciFile of ["main.js", "commands.js", "brief-format.js", "output.js", "init-command.js", "doctor-command.js", "export-command.js"]) {
       const content = readFileSync(new URL(ciFile, cliDistDir), "utf8");
       assert.equal(importVerifier.test(content), false, `compiled ${ciFile} must never import @fieldstationsh/verifier`);
     }
@@ -281,13 +282,15 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.match(content, /--allowed-signers "\$\{INPUT_ALLOWED_SIGNERS\}"/);
     assert.match(content, /--bundle "\$\{INPUT_BUNDLE\}"/);
 
-    // Outputs include brief-path, json-brief-path, full-brief-path, and ledger-path
+    // Outputs include brief-path, json-brief-path, full-brief-path, ledger-path, and tenant-dir
     assert.match(content, /^\s*brief-path:/m);
     assert.match(content, /^\s*json-brief-path:/m);
     assert.match(content, /^\s*full-brief-path:/m);
     assert.match(content, /^\s*ledger-path:/m);
+    assert.match(content, /^\s*tenant-dir:/m);
     assert.match(content, /steps\.collect\.outputs\.full-brief-path/);
     assert.match(content, /steps\.collect\.outputs\.ledger-path/);
+    assert.match(content, /steps\.collect\.outputs\.tenant-dir/);
     assert.match(content, /\^\[\s*1-9\]\[0-9\]\*\$/);
     assert.match(content, /\[\[\s*-s\s+"\$\{FULL_BRIEF_MD\}"\s*\]\]/);
     assert.match(content, /\[\[\s*-s\s+"\$\{BRIEF_JSON\}"\s*\]\]/);

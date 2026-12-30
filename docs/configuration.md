@@ -138,8 +138,8 @@ To require biometric / hardware user presence (for example Touch ID, 1Password C
 
 Fieldstation speaks standard OpenSSH signing (`ssh-keygen -Y sign` / `-Y verify`), working with YubiKey `ed25519-sk`, 1Password SSH Agent, macOS Secure Enclave (Secretive), and on-disk SSH keys via `SSH_AUTH_SOCK` or Git's `user.signingkey`:
 
-- **`FIELDSTATION_SIGNING_KEY`** (or `--signing-key <path-or-pubkey>`) — SSH public/private key file path or literal `key::ssh-ed25519 ...` string used by `fst judge --sign`, `fst accept-risk --sign`, and `fst triage --sign`. Falls back to `git config user.signingkey` when `gpg.format = ssh`.
-- **`FIELDSTATION_ALLOWED_SIGNERS`** (or `--allowed-signers <file>`) — governed OpenSSH `allowed_signers` file checked at the boundary by `fst collect --bundle` and `fst judge --sign` / `fst accept-risk --sign`. Use non-PII principal slugs (no emails or `@`-mentions) so verified ledger entries stay zero-PII. Detached signatures are stored as `0o600` JSON files (`bundle.sig.json` or `<tenant>/attestations/<id>.sig.json`).
+- **`FIELDSTATION_SIGNING_KEY`** (or `--signing-key <path-or-pubkey>`) — SSH public/private key file path or literal `key::ssh-ed25519 ...` string used by `fst judge --sign`, `fst accept-risk --sign`, `fst triage --sign`, and `fst export --sign`. Falls back to `git config user.signingkey` when `gpg.format = ssh`.
+- **`FIELDSTATION_ALLOWED_SIGNERS`** (or `--allowed-signers <file>`) — governed OpenSSH `allowed_signers` file checked at the boundary by `fst collect --bundle`, `fst judge --sign`, `fst accept-risk --sign`, and `fst export --verify` (failing closed if `manifest.sig.json` is missing). Use non-PII principal slugs (no emails or `@`-mentions) so verified ledger entries stay zero-PII. Detached signatures are stored as `0o600` JSON files (`bundle.sig.json`, `manifest.sig.json`, or `<tenant>/attestations/<id>.sig.json`).
 - **`fst collect --bundle <file-or-dir>`** accepts either an individual `bundle.json` file or a directory containing `<dir>/bundle.json` and/or `<dir>/<run-id>/bundle.json` (automatically picking up each bundle's sibling `bundle.sig.json` while rejecting symlinks that escape the bundle directory).
 
 ---
@@ -159,7 +159,7 @@ Fieldstation speaks standard OpenSSH signing (`ssh-keygen -Y sign` / `-Y verify`
 | `publish` | `"true"` | Publish commit status, PR comment, and additive Markdown PR Artifact on same-repo PRs |
 | `publish-artifact` | `"true"` | Attempt additive Markdown PR Artifact upload when publishing |
 
-**Outputs:** `brief-path` (human Markdown), `json-brief-path` (`fieldstation-brief/1`), `full-brief-path` (`--full` auditor Markdown), and `ledger-path` (PR append-only hash-chained ledger `.jsonl`).
+**Outputs:** `brief-path` (human Markdown), `json-brief-path` (`fieldstation-brief/1`), `full-brief-path` (`--full` auditor Markdown), `ledger-path` (PR append-only hash-chained ledger `.jsonl`), and `tenant-dir` (resolved tenant directory path for durable artifact persistence or `fst export`).
 
 ---
 

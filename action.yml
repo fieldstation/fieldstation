@@ -60,6 +60,9 @@ outputs:
   ledger-path:
     description: "Path to the PR's append-only hash-chained ledger JSONL file inside the tenant directory."
     value: ${{ steps.collect.outputs.ledger-path }}
+  tenant-dir:
+    description: "Path to the Fieldstation tenant directory used during this run (for durable artifact upload or fst export)."
+    value: ${{ steps.collect.outputs.tenant-dir }}
 
 runs:
   using: "composite"

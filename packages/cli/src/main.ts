@@ -15,6 +15,7 @@ import {
   type CliRuntime,
 } from "./commands.ts";
 import { parseDoctorCommand, runDoctorCommand } from "./doctor-command.ts";
+import { parseExportCommand, runExportCommand } from "./export-command.ts";
 import { parseInitCommand, runInitCommand } from "./init-command.ts";
 
 export { buildAgentBrief, formatLedgerOutput, AGENT_BRIEF_SCHEMA, DEFAULT_AGENT_BOUNDS } from "./brief-format.ts";
@@ -28,6 +29,7 @@ export {
   type DoctorJsonOutput,
   type DoctorRuntime,
 } from "./doctor-command.ts";
+export { AGENT_EXPORT_SCHEMA, AGENT_EXPORT_VERIFY_SCHEMA } from "./export-command.ts";
 export { AGENT_INIT_SCHEMA, type InitJsonOutput, type InitRuntime } from "./init-command.ts";
 export { parseOutputTier, sanitizeGitHubMentions, type OutputTier } from "./output.ts";
 
@@ -48,6 +50,8 @@ export const USAGE = [
   "  fst doctor [--ci] [--config <file>] [--json]",
   "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file-or-dir>]... [--allowed-signers <file>] [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
+  "  fst export <owner>/<repo>#<pr> --out <dir> [--tenant <dir>] [--sign [--signing-key <key>]] [--force] [--json]",
+  "  fst export --verify <dir> [--allowed-signers <file>] [--json]",
   "  fst link <owner>/<repo>#<pr> --run-by person|agent --evidence <id> --obligation <id> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst judge <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --value human-confirmed-in-scope|needs-review|insufficient --scope <text> --reason <text> [--evidence <id>]... [--covers-whole-criterion] [--sign [--signing-key <key>]] [--allowed-signers <file>] [--bundle <file>] [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst accept-risk <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --scope <text> --reason <text> [--sign [--signing-key <key>]] [--allowed-signers <file>] [--bundle <file>] [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
@@ -111,6 +115,14 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
       return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
     }
     return runBriefCommand(parsed, runtime);
+  }
+
+  if (command === "export") {
+    const parsed = parseExportCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runExportCommand(parsed, runtime);
   }
 
   if (command === "publish") {
