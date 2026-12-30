@@ -80,6 +80,7 @@ import {
   createSecretStore,
   detectSessionRejection,
   isContainerRuntimeKind,
+  isRefreshableSessionSlot,
   loadAccessFromKeyring,
   normalizeOrigin,
   probeContainerEnvironment,
@@ -88,6 +89,7 @@ import {
   runMcpStdioProxy,
   sanitizeNoteText,
   saveAccessToKeyring,
+  saveRefreshedSessionToKeyring,
   startMcpLoopbackBridge,
   startMcpUnixSocketBridge,
   validateContainerImageRef,
@@ -141,6 +143,7 @@ export interface VerifyCommandArgs {
   readonly buildMeta: string | undefined;
   readonly credentialSlot: string | undefined;
   readonly interactiveLogin: boolean;
+  readonly refreshOnExpiry: boolean;
   readonly ingest: boolean;
   readonly tier: OutputTier;
 }
@@ -265,6 +268,7 @@ export function parseVerifyCommand(
     "--build-meta": "one",
     "--credential-slot": "one",
     "--interactive-login": "switch",
+    "--refresh-on-expiry": "switch",
     "--ingest": "switch",
   };
 
@@ -407,6 +411,7 @@ export function parseVerifyCommand(
   }
 
   const interactiveLogin = has("--interactive-login");
+  const refreshOnExpiry = has("--refresh-on-expiry");
   const credentialSlot = one("--credential-slot");
   if (credentialSlot !== undefined) {
     try {
@@ -418,6 +423,16 @@ export function parseVerifyCommand(
   if (interactiveLogin && credentialSlot === undefined) {
     return {
       error: "--interactive-login requires --credential-slot <name> so captured session state is stored in your OS keyring",
+    };
+  }
+  if (refreshOnExpiry && credentialSlot === undefined) {
+    return {
+      error: "--refresh-on-expiry requires --credential-slot <name> so refreshed session state is stored in your OS keyring",
+    };
+  }
+  if (interactiveLogin && refreshOnExpiry) {
+    return {
+      error: "Cannot combine --interactive-login with --refresh-on-expiry; choose one",
     };
   }
 
@@ -446,6 +461,7 @@ export function parseVerifyCommand(
     buildMeta: one("--build-meta"),
     credentialSlot,
     interactiveLogin,
+    refreshOnExpiry,
     ingest: has("--ingest"),
     tier,
   };
@@ -1033,13 +1049,68 @@ export async function runVerifyCommand(
     };
   };
 
-  // 4. Optional interactive human login (`--interactive-login`) + OS keyring credential load
+  // 4. Optional interactive human login (`--interactive-login`), `--refresh-on-expiry` TTY preflight, & OS keyring load
+  const stdinStream = verifyRuntime.stdin ?? process.stdin;
+  const isTty = "isTTY" in stdinStream && (stdinStream as NodeJS.ReadStream).isTTY === true;
+  if (args.refreshOnExpiry && verifyRuntime.waitForUserReady === undefined && !isTty) {
+    return {
+      code: 2,
+      stdout: "",
+      stderr:
+        "--refresh-on-expiry requires an interactive TTY to confirm sign-in completion (or run `fst creds login` manually first).\n",
+    };
+  }
+  const waitForUserReady =
+    verifyRuntime.waitForUserReady ??
+    ((signal: AbortSignal) => waitForInteractiveLine(stdinStream, signal));
+
+  const runInteractiveSessionCapture = async (
+    store: SecretStore,
+    slot: string,
+    opts: { readonly reason?: string; readonly mergeExisting?: boolean } = {},
+  ): Promise<void> => {
+    const loginTransport =
+      verifyRuntime.loginTransport ??
+      (verifyRuntime.createLoginTransport !== undefined
+        ? await verifyRuntime.createLoginTransport()
+        : await ChromeCdpTransport.launch({ headless: false }));
+    let captureStarted = false;
+    try {
+      const prefix = opts.reason !== undefined ? `${opts.reason}\n` : "";
+      const promptMsg = `${prefix}Opened visible browser window for ${new Redactor().redactUrl(targetUrl)}. Complete SSO/MFA sign-in, then press Enter here to capture the session into slot \`${slot}\` (Ctrl+C to cancel)...\n`;
+      if (verifyRuntime.onPrompt !== undefined) {
+        verifyRuntime.onPrompt(promptMsg);
+      } else {
+        process.stderr.write(promptMsg);
+      }
+      captureStarted = true;
+      const captured = await captureInteractiveLoginSession({
+        transport: loginTransport,
+        allowedOrigins: [origin],
+        startUrl: targetUrl,
+        waitForUserReady,
+        now,
+      });
+      if (opts.mergeExisting === true) {
+        await saveRefreshedSessionToKeyring(store, slot, captured.access, origin);
+      } else {
+        await saveAccessToKeyring(store, slot, captured.access);
+      }
+    } catch (e) {
+      if (!captureStarted) {
+        await loginTransport.close().catch(() => {});
+      }
+      throw e;
+    }
+  };
+
   let access: AccessSettings | undefined;
+  let secretStoreRef: SecretStore | undefined;
+  let sessionRefreshed = false;
   if (args.credentialSlot !== undefined) {
     const store = verifyRuntime.secretStore ?? createSecretStore(tenantRoot, { env });
+    secretStoreRef = store;
     if (args.interactiveLogin) {
-      const stdinStream = verifyRuntime.stdin ?? process.stdin;
-      const isTty = "isTTY" in stdinStream && (stdinStream as NodeJS.ReadStream).isTTY === true;
       if (verifyRuntime.waitForUserReady === undefined && !isTty) {
         return {
           code: 2,
@@ -1048,44 +1119,21 @@ export async function runVerifyCommand(
             "--interactive-login requires an interactive TTY to confirm sign-in completion (or run `fst creds login` with --post-login-url first).\n",
         };
       }
-      const waitForUserReady =
-        verifyRuntime.waitForUserReady ??
-        ((signal: AbortSignal) => waitForInteractiveLine(stdinStream, signal));
-      let loginTransport: CdpTransport;
       try {
-        loginTransport =
-          verifyRuntime.loginTransport ??
-          (verifyRuntime.createLoginTransport !== undefined
-            ? await verifyRuntime.createLoginTransport()
-            : await ChromeCdpTransport.launch({ headless: false }));
-      } catch (e) {
-        return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
-      }
-      const promptMsg = `Opened visible browser window for ${new Redactor().redactUrl(targetUrl)}. Complete SSO/MFA sign-in, then press Enter here to capture the session into slot \`${args.credentialSlot}\` (Ctrl+C to cancel)...\n`;
-      if (verifyRuntime.onPrompt !== undefined) {
-        verifyRuntime.onPrompt(promptMsg);
-      } else {
-        process.stderr.write(promptMsg);
-      }
-      try {
-        const captured = await captureInteractiveLoginSession({
-          transport: loginTransport,
-          allowedOrigins: [origin],
-          startUrl: targetUrl,
-          waitForUserReady,
-          now,
-        });
-        await saveAccessToKeyring(store, args.credentialSlot, captured.access);
+        await runInteractiveSessionCapture(store, args.credentialSlot);
       } catch (e) {
         return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
       }
     }
 
-    try {
-      const loaded = await loadAccessFromKeyring(store, args.credentialSlot, origin, {
+    const loadKeyringAccess = () =>
+      loadAccessFromKeyring(store, args.credentialSlot!, origin, {
         now,
         ...(discoveredViaWildcard ? { requireExplicitOriginBinding: true } : {}),
       });
+
+    try {
+      const loaded = await loadKeyringAccess();
       if (loaded === null) {
         return {
           code: 1,
@@ -1095,7 +1143,27 @@ export async function runVerifyCommand(
       }
       access = loaded;
     } catch (e) {
-      if (e instanceof SessionExpiredError) {
+      if (e instanceof SessionExpiredError && args.refreshOnExpiry && !sessionRefreshed) {
+        sessionRefreshed = true;
+        try {
+          await runInteractiveSessionCapture(store, args.credentialSlot, {
+            reason: e.message,
+            mergeExisting: true,
+          });
+          const reloaded = await loadKeyringAccess();
+          if (reloaded === null) {
+            return {
+              code: 1,
+              stdout: "",
+              stderr: `Credential slot ${JSON.stringify(args.credentialSlot)} could not be loaded after interactive refresh\n`,
+            };
+          }
+          access = reloaded;
+          warn(`Refreshed expired session in slot ${JSON.stringify(args.credentialSlot)} for ${origin}.`);
+        } catch (refreshErr) {
+          return { code: 1, stdout: "", stderr: `${errMessage(refreshErr)}\n` };
+        }
+      } else if (e instanceof SessionExpiredError) {
         const hint =
           e.hint ?? `Re-run \`fst creds login ${args.credentialSlot} --origin ${origin}\` to capture a fresh session.`;
         const preflightRunId = verifyRuntime.runId ?? `verify-${randomHex12()}`;
@@ -1119,8 +1187,9 @@ export async function runVerifyCommand(
           },
           startedAt: now(),
         });
+      } else {
+        return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
       }
-      return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
     }
   }
 
@@ -1247,7 +1316,7 @@ export async function runVerifyCommand(
   }
 
   const startedAt = now();
-  const harness = new CredentialBlindHarness({
+  let activeHarness = new CredentialBlindHarness({
     runId,
     transport,
     allowedOrigins: [origin],
@@ -1274,12 +1343,13 @@ export async function runVerifyCommand(
 
   const tempCfgBase = mkdtempSync(join(tmpdir(), "fieldstation-mcp-cfg-"));
   let bridge: { close(): Promise<void> } | null = null;
+  let runPersisted = false;
 
   try {
-    await harness.start();
+    await activeHarness.start();
     if (shouldRunFormLogin && formLoginConfig !== undefined && access?.formLogin !== undefined) {
       try {
-        await harness.performFormLogin(
+        await activeHarness.performFormLogin(
           formLoginConfig,
           access.formLogin,
           verifyRuntime.formLoginTimeoutMs !== undefined
@@ -1291,40 +1361,87 @@ export async function runVerifyCommand(
         const reason =
           loginErr instanceof FormLoginError
             ? loginErr.message
-            : harness.redactText(errMessage(loginErr));
+            : activeHarness.redactText(errMessage(loginErr));
         const hint = `Verify formLogin selectors in .fieldstation.json and credentials in slot \`${slotArg}\` (\`fst creds set ${slotArg} --origin ${origin}\`).`;
+        runPersisted = true;
         return await sealBlockedSessionResult({
           existingRunId: runId,
           existingRunDir: runDir,
           limitId: "lim-form-login-failed",
           limitSummary: `Form sign-in failed: ${reason}. ${hint}`,
           sessionHint: hint,
-          buildSummary: harness.buildSummary(),
-          replayManifest: harness.replayManifest(),
-          hiddenCredentialCount: harness.hiddenCredentialCount,
+          buildSummary: activeHarness.buildSummary(),
+          replayManifest: activeHarness.replayManifest(),
+          hiddenCredentialCount: activeHarness.hiddenCredentialCount,
           startedAt,
         });
       }
     }
-    const initialNav = await harness.navigate(targetUrl);
+    let initialNav = await activeHarness.navigate(targetUrl);
     if (args.credentialSlot !== undefined) {
-      const rejection = detectSessionRejection(initialNav);
+      let rejection = detectSessionRejection(initialNav);
+      if (
+        rejection.rejected &&
+        args.refreshOnExpiry &&
+        !sessionRefreshed &&
+        !shouldRunFormLogin &&
+        secretStoreRef !== undefined &&
+        (await isRefreshableSessionSlot(secretStoreRef, args.credentialSlot, origin))
+      ) {
+        sessionRefreshed = true;
+        await activeHarness.close().catch(() => {});
+        await runInteractiveSessionCapture(secretStoreRef, args.credentialSlot, {
+          reason: rejection.reason ?? "Session was rejected by target origin",
+          mergeExisting: true,
+        });
+        const reloaded = await loadAccessFromKeyring(secretStoreRef, args.credentialSlot, origin, {
+          now,
+          ...(discoveredViaWildcard ? { requireExplicitOriginBinding: true } : {}),
+        });
+        if (reloaded === null) {
+          throw new Error(`Credential slot ${JSON.stringify(args.credentialSlot)} could not be loaded after interactive refresh`);
+        }
+        access = reloaded;
+        rmSync(capturesDir, { recursive: true, force: true });
+        mkdirSync(capturesDir, { mode: 0o700 });
+        const retryTransport =
+          verifyRuntime.createTransport !== undefined
+            ? await verifyRuntime.createTransport()
+            : await ChromeCdpTransport.launch();
+        activeHarness = new CredentialBlindHarness({
+          runId,
+          transport: retryTransport,
+          allowedOrigins: [origin],
+          access,
+          expectedHeadSha,
+          buildMetaTag,
+          capturesDir,
+          now,
+        });
+        await activeHarness.start();
+        initialNav = await activeHarness.navigate(targetUrl);
+        rejection = detectSessionRejection(initialNav);
+        if (!rejection.rejected) {
+          warn(`Refreshed rejected session in slot ${JSON.stringify(args.credentialSlot)} for ${origin} and retried cleanly.`);
+        }
+      }
       if (rejection.rejected) {
         const hint = `Re-run \`fst creds login ${args.credentialSlot} --origin ${origin}\` to capture a fresh session.`;
+        runPersisted = true;
         return await sealBlockedSessionResult({
           existingRunId: runId,
           existingRunDir: runDir,
           limitId: "lim-session-rejected",
           limitSummary: `${rejection.reason}. ${hint}`,
           sessionHint: hint,
-          buildSummary: harness.buildSummary(),
-          replayManifest: harness.replayManifest(),
-          hiddenCredentialCount: harness.hiddenCredentialCount,
+          buildSummary: activeHarness.buildSummary(),
+          replayManifest: activeHarness.replayManifest(),
+          hiddenCredentialCount: activeHarness.hiddenCredentialCount,
           startedAt,
         });
       }
     }
-    const mcp = new FieldstationMcpServer(harness);
+    const mcp = new FieldstationMcpServer(activeHarness);
 
     if (verifyRuntime.sessionDriver !== undefined) {
       const isFenced = args.restricted && (adapter?.supportsHostFencing ?? args.executor === "claude-code");
@@ -1335,7 +1452,7 @@ export async function runVerifyCommand(
           : isFenced && !ownAgent
             ? "agent-settings"
             : "none";
-      outcome = await verifyRuntime.sessionDriver({ mcp, harness, plan, prompt });
+      outcome = await verifyRuntime.sessionDriver({ mcp, harness: activeHarness, plan, prompt });
     } else if (args.container) {
       // Host-owned MCP bridge -> hardened Docker/Podman container.
       // Linux uses a 0o600 Unix socket file mount; macOS/VM runtimes use authenticated host loopback.
@@ -1470,7 +1587,7 @@ export async function runVerifyCommand(
       },
     });
 
-    const replayManifest = harness.replayManifest();
+    const replayManifest = activeHarness.replayManifest();
     const validationErrors = validateEvidenceBundle(bundle, sha256Hex);
     const secretProblems: string[] = [];
     scanObjectForSecretsAndPii(bundle, "bundle", secretProblems);
@@ -1496,6 +1613,7 @@ export async function runVerifyCommand(
       encoding: "utf8",
       mode: 0o600,
     });
+    runPersisted = true;
 
     // Optional ledger ingestion (`--ingest`) for PR targets (preserves `.fieldstation.json` governance!)
     let ingested = false;
@@ -1540,7 +1658,7 @@ export async function runVerifyCommand(
       }
     }
 
-    const captures = harness.captures();
+    const captures = activeHarness.captures();
     const withheldCount = captures.filter((c) => c.withheldReason !== null).length;
     const exitCode = outcome.end === "completed" && !ingestHadProblems ? 0 : 1;
     if (outcome.end !== "completed") {
@@ -1564,6 +1682,7 @@ export async function runVerifyCommand(
         bundlePath,
         replayPath,
         ingested,
+        ...(sessionRefreshed ? { sessionRefreshed: true } : {}),
         grade: gradeEvidenceBundle(bundle),
         change: bundle.change,
         run: bundle.run,
@@ -1587,7 +1706,8 @@ export async function runVerifyCommand(
       const fullPayload = {
         bundle,
         grade: gradeEvidenceBundle(bundle),
-        replay: harness.replayManifest(),
+        replay: activeHarness.replayManifest(),
+        ...(sessionRefreshed ? { sessionRefreshed: true } : {}),
       };
       return {
         code: exitCode,
@@ -1602,10 +1722,13 @@ export async function runVerifyCommand(
       stderr: errLines.length > 0 ? `${errLines.join("\n")}\n` : "",
     };
   } catch (e) {
+    if (!runPersisted) {
+      rmSync(runDir, { recursive: true, force: true });
+    }
     return { code: 1, stdout: "", stderr: `${errMessage(e)}\n` };
   } finally {
     if (bridge !== null) await bridge.close().catch(() => {});
     rmSync(tempCfgBase, { recursive: true, force: true });
-    await harness.close().catch(() => {});
+    await activeHarness.close().catch(() => {});
   }
 }

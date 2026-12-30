@@ -201,9 +201,9 @@ export interface CredentialBlindHarnessOptions {
 }
 
 /** Rejects CSS attribute-value selectors to prevent blind DOM/token oracle exfiltration. */
-function assertSafeAgentSelector(selector: string): void {
-  if (selector.trim() === "") {
-    throw new Error("Selector must be a non-empty string");
+export function assertSafeDomSelector(selector: string): void {
+  if (selector.trim() === "" || /[\x00-\x1f\x7f]/.test(selector)) {
+    throw new Error("Selector must be a non-empty string without control characters");
   }
   if (selector.includes("[") || selector.includes("]")) {
     throw new Error(
@@ -810,7 +810,7 @@ export class CredentialBlindHarness implements BrowserDriver {
   async click(selector: string): Promise<{ readonly ok: true; readonly url: string }> {
     this.#assertReady();
     this.#assertOriginAllowed(this.#currentUrl);
-    assertSafeAgentSelector(selector);
+    assertSafeDomSelector(selector);
     const sel = JSON.stringify(selector);
     const ok = await this.#evalValue<boolean>(
       `(() => {
@@ -841,7 +841,7 @@ export class CredentialBlindHarness implements BrowserDriver {
   async type(selector: string, text: string): Promise<{ readonly ok: true; readonly url: string }> {
     this.#assertReady();
     this.#assertOriginAllowed(this.#currentUrl);
-    assertSafeAgentSelector(selector);
+    assertSafeDomSelector(selector);
     const sel = JSON.stringify(selector);
     const targetInfo = await this.#evalValue<{ ok: boolean; isPassword: boolean } | boolean>(
       `(() => {
@@ -1003,6 +1003,82 @@ export class CredentialBlindHarness implements BrowserDriver {
 
   replayManifest(): ReplayManifest {
     return this.#replay.manifest();
+  }
+
+  /**
+   * Evaluates whether at least one DOM element matching `selector` exists and is
+   * visually rendered (excludes hidden/meta/script/style/link elements and zero-rect
+   * or `display:none`/`visibility:hidden`/`opacity:0` nodes). Enforces the same
+   * credential-blind selector fence as `click`/`type` (no `[...]` attribute selectors).
+   */
+  async hasVisibleSelector(selector: string): Promise<boolean> {
+    this.#assertReady();
+    this.#assertOriginAllowed(this.#currentUrl);
+    assertSafeDomSelector(selector);
+    const sel = JSON.stringify(selector);
+    const evaluated = await this.#evalValue<{ valid?: unknown; visible?: unknown } | boolean>(
+      `(() => {
+        let els;
+        try {
+          els = Array.from(document.querySelectorAll(${sel}));
+        } catch {
+          return { valid: false, visible: false };
+        }
+        const visible = els.some((el) => {
+          const tag = el.tagName?.toUpperCase?.() ?? "";
+          if (tag === "META" || tag === "SCRIPT" || tag === "STYLE" || tag === "LINK" || (tag === "INPUT" && el.type === "hidden")) return false;
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            if (cur.hidden === true) return false;
+            const style = typeof getComputedStyle === "function" ? getComputedStyle(cur) : null;
+            if (style && (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || parseFloat(style.opacity) === 0)) {
+              return false;
+            }
+          }
+          if (typeof el.getClientRects === "function") {
+            const rects = el.getClientRects();
+            if (rects.length === 0) return false;
+            return Array.from(rects).some((r) => r.width > 0 && r.height > 0);
+          }
+          return true;
+        });
+        return { valid: true, visible };
+      })()`,
+    );
+    if (typeof evaluated === "boolean") return evaluated;
+    if (typeof evaluated === "object" && evaluated !== null) {
+      if (evaluated.valid === false) {
+        throw new Error(this.#redactor.redact(`Invalid CSS selector: ${selector}`));
+      }
+      if (typeof evaluated.visible === "boolean") {
+        return evaluated.visible;
+      }
+    }
+    throw new Error(this.#redactor.redact(`Unable to evaluate selector visibility: ${selector}`));
+  }
+
+  /**
+   * Returns the current page URL with all session/credential tokens redacted.
+   * When the browser has drifted off-origin (e.g. third-party IdP), returns origin-only
+   * so third-party paths/query params never leak into assertions or local notes.
+   */
+  currentUrl(): string {
+    if (this.#currentUrl === "" || this.#currentUrl === "about:blank") return this.#currentUrl;
+    if (!this.#access.isAllowedOrigin(this.#currentUrl)) {
+      const offOrigin = normalizeOrigin(this.#currentUrl);
+      return offOrigin !== "null" ? offOrigin : "about:blank";
+    }
+    return this.#redactor.redactUrl(this.#currentUrl);
+  }
+
+  /** True when the current page URL belongs to `allowedOrigins` (or is `about:blank`). */
+  isCurrentOriginAllowed(): boolean {
+    if (this.#currentUrl === "" || this.#currentUrl === "about:blank") return true;
+    return this.#access.isAllowedOrigin(this.#currentUrl);
+  }
+
+  /** Returns the latest recorded primary document HTTP status code, or null if unknown. */
+  lastNavigationStatus(): number | null {
+    return this.#lastNavStatus;
   }
 
   redactText(text: string): string {
