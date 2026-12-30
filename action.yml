@@ -103,9 +103,24 @@ runs:
           echo "pr-number input is required when not triggered by a pull_request event." >&2
           exit 2
         fi
+        if [[ ! "${PR_NUM}" =~ ^[1-9][0-9]*$ ]]; then
+          echo "Invalid pr-number: expected a positive integer." >&2
+          exit 2
+        fi
         WORK_DIR="$(mktemp -d "${RUNNER_TEMP}/fieldstation-XXXXXX")"
-        if [[ -n "${INPUT_TENANT_DIR}" ]]; then
-          TENANT_DIR="$(node -e 'process.stdout.write(require("node:path").resolve(process.env.INPUT_TENANT_DIR))')"
+        TENANT_DIR_TRIMMED="$(node -e '
+          const raw = process.env.INPUT_TENANT_DIR ?? "";
+          if (/[\r\n\0]/.test(raw)) {
+            console.error("Invalid tenant-dir: must not contain newlines or NUL bytes.");
+            process.exit(2);
+          }
+          const trimmed = raw.trim();
+          if (trimmed.length > 0) {
+            process.stdout.write(require("node:path").resolve(trimmed));
+          }
+        ')"
+        if [[ -n "${TENANT_DIR_TRIMMED}" ]]; then
+          TENANT_DIR="${TENANT_DIR_TRIMMED}"
         else
           TENANT_DIR="${WORK_DIR}/tenant"
         fi
@@ -142,21 +157,29 @@ runs:
           cat "${BRIEF_MD}" >> "${GITHUB_STEP_SUMMARY}"
         fi
 
-        if [[ -f "${TENANT_DIR}/tenant.json" ]]; then
-          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}" || true
-          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --full > "${FULL_BRIEF_MD}" || true
+        if [[ "${COLLECT_STATUS}" -eq 0 && -f "${TENANT_DIR}/tenant.json" ]]; then
+          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --json > "${BRIEF_JSON}" || rm -f "${BRIEF_JSON}"
+          "${CLI_CMD[@]}" brief "${GITHUB_REPOSITORY}#${PR_NUM}" --tenant "${TENANT_DIR}" --full > "${FULL_BRIEF_MD}" || rm -f "${FULL_BRIEF_MD}"
         fi
 
         echo "work-dir=${WORK_DIR}" >> "${GITHUB_OUTPUT}"
         echo "tenant-dir=${TENANT_DIR}" >> "${GITHUB_OUTPUT}"
-        echo "brief-path=${BRIEF_MD}" >> "${GITHUB_OUTPUT}"
-        echo "json-brief-path=${BRIEF_JSON}" >> "${GITHUB_OUTPUT}"
-        if [[ -f "${FULL_BRIEF_MD}" ]]; then
+        if [[ -s "${BRIEF_MD}" ]]; then
+          echo "brief-path=${BRIEF_MD}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "brief-path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [[ -s "${BRIEF_JSON}" ]]; then
+          echo "json-brief-path=${BRIEF_JSON}" >> "${GITHUB_OUTPUT}"
+        else
+          echo "json-brief-path=" >> "${GITHUB_OUTPUT}"
+        fi
+        if [[ -s "${FULL_BRIEF_MD}" ]]; then
           echo "full-brief-path=${FULL_BRIEF_MD}" >> "${GITHUB_OUTPUT}"
         else
           echo "full-brief-path=" >> "${GITHUB_OUTPUT}"
         fi
-        if [[ -f "${LEDGER_FILE}" ]]; then
+        if [[ "${COLLECT_STATUS}" -eq 0 && -f "${LEDGER_FILE}" ]]; then
           echo "ledger-path=${LEDGER_FILE}" >> "${GITHUB_OUTPUT}"
         else
           echo "ledger-path=" >> "${GITHUB_OUTPUT}"

@@ -121,6 +121,9 @@ export function resolveBundlePaths(inputs: readonly string[], cwd: string): read
   };
 
   for (const raw of inputs) {
+    if (raw.trim().length === 0) {
+      throw new Error('Evidence bundle path must not be empty');
+    }
     const abs = resolve(cwd, raw);
     if (!existsSync(abs)) {
       throw new Error(`Evidence bundle path not found: ${raw}`);
@@ -136,7 +139,12 @@ export function resolveBundlePaths(inputs: readonly string[], cwd: string): read
 
     const rootReal = realpathSync(abs);
     const assertInsideRoot = (candidatePath: string, label: string): string => {
-      const candidateReal = realpathSync(candidatePath);
+      let candidateReal: string;
+      try {
+        candidateReal = realpathSync(candidatePath);
+      } catch {
+        throw new Error(`${label} ${candidatePath} is a broken symlink inside bundle directory ${raw}`);
+      }
       const rel = relative(rootReal, candidateReal);
       if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
         throw new Error(`${label} ${candidatePath} escapes bundle directory ${raw}`);
@@ -144,13 +152,21 @@ export function resolveBundlePaths(inputs: readonly string[], cwd: string): read
       return candidateReal;
     };
 
-    const foundInDir: string[] = [];
-    const directBundle = join(rootReal, 'bundle.json');
-    if (existsSync(directBundle)) {
-      const directReal = assertInsideRoot(directBundle, 'Evidence bundle');
-      if (statSync(directReal).isFile()) {
-        foundInDir.push(directReal);
+    const inspectBundleCandidate = (bundlePath: string): string | null => {
+      try {
+        lstatSync(bundlePath);
+      } catch {
+        return null;
       }
+      const real = assertInsideRoot(bundlePath, 'Evidence bundle');
+      return statSync(real).isFile() ? real : null;
+    };
+
+    let foundCount = 0;
+    const directReal = inspectBundleCandidate(join(rootReal, 'bundle.json'));
+    if (directReal !== null) {
+      addUnique(directReal);
+      foundCount++;
     }
 
     const entries = readdirSync(rootReal, { withFileTypes: true }).sort((a, b) =>
@@ -163,28 +179,25 @@ export function resolveBundlePaths(inputs: readonly string[], cwd: string): read
       if (entryLstat.isSymbolicLink()) {
         const targetReal = assertInsideRoot(entryPath, 'Evidence bundle entry');
         if (!statSync(targetReal).isDirectory()) continue;
-        const nestedBundle = join(targetReal, 'bundle.json');
-        if (existsSync(nestedBundle)) {
-          const nestedReal = assertInsideRoot(nestedBundle, 'Evidence bundle');
-          if (statSync(nestedReal).isFile()) foundInDir.push(nestedReal);
+        const nestedReal = inspectBundleCandidate(join(targetReal, 'bundle.json'));
+        if (nestedReal !== null) {
+          addUnique(nestedReal);
+          foundCount++;
         }
         continue;
       }
       if (!entry.isDirectory()) continue;
-      const nestedBundle = join(entryPath, 'bundle.json');
-      if (existsSync(nestedBundle)) {
-        const nestedReal = assertInsideRoot(nestedBundle, 'Evidence bundle');
-        if (statSync(nestedReal).isFile()) foundInDir.push(nestedReal);
+      const nestedReal = inspectBundleCandidate(join(entryPath, 'bundle.json'));
+      if (nestedReal !== null) {
+        addUnique(nestedReal);
+        foundCount++;
       }
     }
 
-    if (foundInDir.length === 0) {
+    if (foundCount === 0) {
       throw new Error(
         `No bundle.json files found in bundle directory: ${raw} (expected <dir>/bundle.json or <dir>/<run-id>/bundle.json)`,
       );
-    }
-    for (const file of foundInDir) {
-      addUnique(file);
     }
   }
 

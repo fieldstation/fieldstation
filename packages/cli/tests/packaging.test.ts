@@ -288,6 +288,10 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.match(content, /^\s*ledger-path:/m);
     assert.match(content, /steps\.collect\.outputs\.full-brief-path/);
     assert.match(content, /steps\.collect\.outputs\.ledger-path/);
+    assert.match(content, /\^\[\s*1-9\]\[0-9\]\*\$/);
+    assert.match(content, /\[\[\s*-s\s+"\$\{FULL_BRIEF_MD\}"\s*\]\]/);
+    assert.match(content, /\[\[\s*-s\s+"\$\{BRIEF_JSON\}"\s*\]\]/);
+    assert.match(content, /COLLECT_STATUS.*-eq 0/);
 
     const runBlocks = content.split(/^\s*run:\s*\|/m).slice(1);
     assert.ok(runBlocks.length >= 2);
@@ -298,6 +302,8 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         false,
         "action.yml run blocks must pass all GitHub expressions via env: to prevent shell injection",
       );
+      const bashCheck = spawnSync("bash", ["-n"], { input: body, encoding: "utf8" });
+      assert.equal(bashCheck.status, 0, bashCheck.stderr);
     }
   });
 

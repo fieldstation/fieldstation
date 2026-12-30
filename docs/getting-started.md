@@ -71,7 +71,7 @@ fst brief owner/repo#42 --tenant .fieldstation --json
 fst brief owner/repo#42 --tenant .fieldstation --full
 ```
 
-#### Optional: CI Verification with Governed Rosters & Signed Bundles
+#### Optional: CI Verification with Governed Rosters & Signed Bundles (`v0.4.0+`)
 
 To verify signed local `fieldstation-evidence/1` bundles against a governed `allowed_signers` list and external roster in GitHub Actions (upgrading CI-verified bundle provenance to `established` while keeping personal roster data out of git):
 
@@ -88,7 +88,7 @@ To verify signed local `fieldstation-evidence/1` bundles against a governed `all
           printf '%s\n' "${ALLOWED_SIGNERS}" > "${RUNNER_TEMP}/allowed_signers"
 
       - id: fst
-        uses: fieldstation/fieldstation@v0.3.0
+        uses: fieldstation/fieldstation@v0.4.0
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           governed: ${{ runner.temp }}/governed.json

@@ -931,5 +931,14 @@ describe("unified .fieldstation.json + fst link/judge/accept-risk/retract CLI", 
     );
     assert.equal(collectUnauth.code, 1);
     assert.match(collectUnauth.stderr, /failed verification against allowed_signers/i);
+
+    // 5. Empty-string --allowed-signers "" and --bundle "" fail closed at argument parsing
+    const emptyAllowed = await runCli(["collect", "acme/shop#5", "--allowed-signers", ""], ciRuntime(REVIEWER, "2026-12-17T10:16:00Z", 990));
+    assert.equal(emptyAllowed.code, 2);
+    assert.match(emptyAllowed.stderr, /--allowed-signers requires a non-empty/);
+
+    const emptyBundle = await runCli(["collect", "acme/shop#5", "--bundle", ""], ciRuntime(REVIEWER, "2026-12-17T10:17:00Z", 995));
+    assert.equal(emptyBundle.code, 2);
+    assert.match(emptyBundle.stderr, /--bundle requires a non-empty/);
   });
 });

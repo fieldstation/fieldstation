@@ -462,16 +462,33 @@ describe('evidence-bundle reading, local run handoff, and collect ingestion', ()
     writeFileSync(join(emptyDir, 'notes.json'), '{}');
     assert.throws(() => resolveBundlePaths([emptyDir], dir), /No bundle\.json files found/);
 
+    // Empty string fails closed (never scans cwd)
+    assert.throws(() => resolveBundlePaths([''], dir), /must not be empty/);
+
     // Missing path fails closed
     assert.throws(() => resolveBundlePaths([join(dir, 'does-not-exist')], dir), /Evidence bundle path not found/);
 
-    // Symlink escaping the bundle directory fails closed
+    // Broken symlink fails closed with a clear message
+    const brokenDir = join(dir, 'broken-symlink-dir');
+    mkdirSync(brokenDir, { recursive: true });
+    symlinkSync(join(dir, 'nonexistent-target.json'), join(brokenDir, 'bundle.json'));
+    assert.throws(() => resolveBundlePaths([brokenDir], dir), /broken symlink/);
+
+    // Symlink escaping the bundle directory fails closed (direct file and nested dir)
     const outsideFile = join(dir, 'outside-secret.json');
     writeFileSync(outsideFile, '{}');
     const escapeDir = join(dir, 'escape-bundle-dir');
     mkdirSync(escapeDir, { recursive: true });
     symlinkSync(outsideFile, join(escapeDir, 'bundle.json'));
     assert.throws(() => resolveBundlePaths([escapeDir], dir), /escapes bundle directory/);
+
+    const outsideSub = join(dir, 'outside-subdir');
+    mkdirSync(outsideSub, { recursive: true });
+    writeFileSync(join(outsideSub, 'bundle.json'), '{}');
+    const escapeSubDir = join(dir, 'escape-subdir-bundle');
+    mkdirSync(escapeSubDir, { recursive: true });
+    symlinkSync(outsideSub, join(escapeSubDir, 'run-escape'));
+    assert.throws(() => resolveBundlePaths([escapeSubDir], dir), /escapes bundle directory/);
   });
 
   test('packages/github never imports @fieldstationsh/verifier (AGENTS.md DAG)', () => {
