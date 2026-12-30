@@ -1,6 +1,6 @@
 {
   "name": "@fieldstationsh/cli",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Unified Fieldstation (fst) CLI for headless PR verification briefs and local credential-blind browser verification.",
   "keywords": [
     "fieldstation",

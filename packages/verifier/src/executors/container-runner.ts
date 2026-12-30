@@ -50,7 +50,7 @@ function readDefaultContainerImage(): string {
   } catch {
     // Fall back below.
   }
-  return "fieldstation/verifier-agent:v0.3.0";
+  return "fieldstation/verifier-agent:v0.4.0";
 }
 
 export const DEFAULT_CONTAINER_IMAGE: string = readDefaultContainerImage();

@@ -10,13 +10,13 @@
 # Example build (Claude Code):
 #   docker build -f docker/verifier-agent.Dockerfile \
 #     --build-arg INSTALL_CLAUDE=true \
-#     -t fieldstation/verifier-agent:v0.3.0 .
+#     -t fieldstation/verifier-agent:v0.4.0 .
 #
 # Example build (Codex + Gemini CLI):
 #   docker build -f docker/verifier-agent.Dockerfile \
 #     --build-arg INSTALL_CODEX=true \
 #     --build-arg INSTALL_GEMINI=true \
-#     -t fieldstation/verifier-agent:v0.3.0 .
+#     -t fieldstation/verifier-agent:v0.4.0 .
 #
 # Example run:
 #   fst verify owner/repo#42 --url https://staging.example.com \
@@ -24,7 +24,7 @@
 
 FROM node:24-slim
 
-ARG FIELDSTATION_VERSION=0.3.0
+ARG FIELDSTATION_VERSION=0.4.0
 ARG INSTALL_CLAUDE=false
 ARG INSTALL_CODEX=false
 ARG INSTALL_GEMINI=false

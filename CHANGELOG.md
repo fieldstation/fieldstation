@@ -4,6 +4,15 @@ All notable changes to Fieldstation (`fst`) are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (`0.x` minor releases may introduce schema or CLI adjustments before `1.0.0`).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **CI authority & governed verification in `action.yml` (#38):** Wired `governed`, `allowed-signers`, `bundle` (file or directory of run directories), and `tenant-dir` inputs alongside `full-brief-path`, `ledger-path`, and `tenant-dir` outputs into the composite GitHub Action, with hardened `PR_NUM` / `tenant-dir` validation and guarded output writing.
+- **SOC 2 CC8.1 audit-pack export & offline verification (`fst export` / `fst export --verify`, #39):** Exports a deterministic, zero-PII, zero-secret bundle (`manifest.json`, `ledger.jsonl`, `collection-log.jsonl`, `report.md`, `report.json`, and `attestation-predicate.json` for GitHub `actions/attest@v4` under `https://fieldstation.sh/attestations/audit-pack/v1`), with optional SSH detached signing (`--sign`), offline SHA-256 & ledger hash-chain verification, semantic report/predicate re-derivation, and `FIELDSTATION_ALLOWED_SIGNERS` fail-closed signature verification.
+- **SHA-bound preview URL auto-discovery (`fst verify --auto-url`, #40):** Resolves active HTTPS preview URLs bound to the exact 40-char live PR head commit from GitHub Deployments (`environment_url`), with an `allowedPreviewHosts`-gated fallback to head-SHA commit statuses and latest completed check runs (zero PR comment/body scraping), `--environment <name>` disambiguation, and mandatory explicit keyring origin binding for wildcard preview hosts.
+- **Richer deterministic 0-token `fst retest` assertions & `--refresh-on-expiry` (#41):** Added repeatable `--expect-selector`, `--forbid-selector`, `--expect-url` (segment-boundary matched in pure `@fieldstationsh/core`), and `--expect-status` (set-membership) assertions surfaced across human, `--json`, `--full`, `notes.json`, and a dedicated **Deterministic Assertions** section in `fst triage`, plus interactive-TTY-only single-retry `--refresh-on-expiry` session refresh on `fst verify` and `fst retest` that non-destructively merges refreshed cookies/storage onto existing keyring slot headers and origins.
+- **Windows DPAPI (`CurrentUser`) secret store & `fst init --with-pr-template` (#42):** Added zero-native-dependency `WindowsDpapiSecretStore` using .NET `ProtectedData` (`CurrentUser`) piped strictly over `stdin`/`stdout` (zero secrets on `argv`, full 128 KB payload support under `%LOCALAPPDATA%\Fieldstation\keyring`), Windows Chrome/Edge/Brave and DPAPI diagnostics in `fst doctor`, and `fst init --with-pr-template` scaffolding for a zero-PII `claims-table-1`-compliant `.github/pull_request_template.md`.
+
 ## [0.3.0] - 2026-12-28
 
 ### Added
