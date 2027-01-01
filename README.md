@@ -7,7 +7,7 @@ Fieldstation combines two complementary capabilities behind one CLI (`fst`) and 
 1. **Headless PR Referee & Brief (100% of PRs — CI or local CLI, zero browser dependencies):**
    Collects commits, checks, reviews, and governed path policies into an append-only, hash-chained ledger. Answers in one screen whether checks ran on the **exact head SHA**, whether an **independent human** (not the PR author or an AI bot) verified and approved, and reconciles squash/rebase merges via `git patch-id`.
 2. **Local Credential-Blind Behavioral Verifier (UI & high-risk PRs — optional, lazy-loaded locally only):**
-   Drives a local Chromium instance over zero-dependency raw CDP with per-origin `Fetch` auth/header injection, CDP-free cookie isolation, OS Keychain/`libsecret` credential storage, screenshot secret-withholding, build meta-tag verification, 0-token deterministic retests, and an ephemeral `localhost` human triage page — using your own coding agent (Claude Code `--restricted`, Codex, Gemini CLI, or any MCP-capable agent).
+   Drives a local Chromium instance over zero-dependency raw CDP with per-origin `Fetch` auth/header injection, CDP-free cookie isolation, OS Keychain / `libsecret` / Windows DPAPI credential storage, screenshot secret-withholding, build meta-tag verification, 0-token deterministic retests, and an ephemeral `localhost` human triage page — using your own coding agent (Claude Code `--restricted`, Codex, Gemini CLI, or any MCP-capable agent).
 
 ### Separation of Execution and Authority
 
@@ -99,7 +99,7 @@ fst brief owner/repo#42 --tenant .fieldstation --full
 
 ### 2. Local Credential-Blind Verification, Triage & Retest
 
-Credentials stay in your **OS Keychain** (macOS `security`) or **`libsecret`** (Linux `secret-tool`) — never in `.fieldstation.json`, never on CLI argv, and never exposed to the agent.
+Credentials stay in your **OS Keychain** (macOS `security`), **`libsecret`** (Linux `secret-tool`), or **Windows DPAPI** (`CurrentUser`) — never in `.fieldstation.json`, never on CLI argv, and never exposed to the agent.
 
 ```bash
 # 1. Store origin-bound staging credentials in OS keyring via stdin (never argv)
@@ -211,14 +211,14 @@ Brief, collection, verification, and retest commands support three output tiers 
 
 | Command | Mode | Output Tiers | Purpose |
 | --- | --- | --- | --- |
-| `fst init` | Local / Repo setup | default, `--json` | Scaffold `.fieldstation.json`, fork-safe GitHub Actions workflow (`--with-workflow`), and `.gitignore` |
+| `fst init` | Local / Repo setup | default, `--json` | Scaffold `.fieldstation.json`, fork-safe GitHub Actions workflow (`--with-workflow`), `claims-table-1` PR template (`--with-pr-template`), and `.gitignore` |
 | `fst doctor` | CI (`--ci`) / Local | default, `--json` | Non-destructive environment diagnostics (Core/CI + lazy-loaded Local Verifier checks) |
 | `fst collect <pr>` | CI / Local | default, `--json`, `--full` | Collect PR state (and optional `--bundle <file>`) into append-only ledger |
 | `fst brief <pr>` | CI / Local | default, `--json`, `--full` | Render 3-tier verification brief from local ledger |
 | `fst export <pr> --out <dir>` / `--verify <dir>` | CI / Local | default, `--json` | Export zero-PII SOC 2 CC8.1 audit pack (`actions/attest` ready) or verify offline |
 | `fst link \| judge \| accept-risk \| retract` | Local / Operator | default, `--json`, `--full` | Record explicit `--run-by person\|agent` judgments & links |
 | `fst publish <pr>` | Human-gated or `--ci` | default, `--json` | Publish commit status, single upserted PR comment, and additive Markdown PR Artifact |
-| `fst creds <set\|check\|delete\|login> <slot>` | Local only | default, `--json` | Manage origin-bound credentials or capture interactive SSO/MFA/Cloudflare sessions in OS Keychain / `libsecret` |
+| `fst creds <set\|check\|delete\|login> <slot>` | Local only | default, `--json` | Manage origin-bound credentials or capture interactive SSO/MFA/Cloudflare sessions in OS Keychain / `libsecret` / Windows DPAPI |
 | `fst verify <pr-or-url>` | Local only | default, `--json`, `--full` | Run credential-blind browser verification over raw CDP + MCP |
 | `fst retest <run-id>` | Local only | default, `--json`, `--full` | Replay recorded steps at 0 LLM tokens with same-build / unserved-head demotion |
 | `fst triage <run-id>` | Local only | default, `--json` | Open ephemeral `localhost` review UI for screenshots, finding decisions, and confirmation-gated GitHub publishing |

@@ -35,5 +35,10 @@
       "text": "GitHub Action and workflow changes must remain headless, fork-safe, and free of shell interpolation.",
       "guidance": "Confirm zero browser dependencies, --ci gating, and base-ref checkout safety."
     }
-  ]
+  ],
+  "claims": {
+    "places": ["pr-body"],
+    "checkboxes": [],
+    "grammar": "claims-table-1"
+  }
 }

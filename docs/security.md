@@ -23,7 +23,7 @@ Fieldstation is open-source (MIT), runs locally or inside your own GitHub Action
 
 ## Credential handling & OS keyring
 
-- Staging credentials (`basicAuth`, custom `headers`, `cookies`, `storage`, and `formLogin`) are stored only in macOS Keychain (`/usr/bin/security -i`), Linux `libsecret` (`secret-tool`), or a pluggable external user-presence helper configured via `FIELDSTATION_SECRET_HELPER` (e.g., Touch ID / biometric keychain wrapper or 1Password `op`), piped over `stdin` so values never appear in process `argv` or shell history.
+- Staging credentials (`basicAuth`, custom `headers`, `cookies`, `storage`, and `formLogin`) are stored only in macOS Keychain (`/usr/bin/security -i`), Linux `libsecret` (`secret-tool`), Windows DPAPI (`CurrentUser`, piped over PowerShell `stdin`/`stdout`), or a pluggable external user-presence helper configured via `FIELDSTATION_SECRET_HELPER` (e.g., Touch ID / biometric keychain wrapper or 1Password `op`), piped over `stdin` so values never appear in process `argv` or shell history.
 - Optional GitHub publish token retrieval can also be gated behind a user-presence helper via `FIELDSTATION_GITHUB_TOKEN_HELPER` (absolute path, `shell: false`, fails closed without falling back to ambient tokens).
 - Every credential slot is bound to explicit allowed origin(s). `fst verify` and `fst retest` verify every target origin against the slot's allowlist before launching Chrome or injecting credentials.
 - Inside Chrome, `AccessController` intercepts requests via CDP `Fetch` on every hop (including redirects and auto-attached OOPIFs): credentials are injected only on allowlisted origins, and `Cookie` headers are stripped on every cross-origin hop (preventing even same-host different-port RFC 6265 cookie leaks).
@@ -32,7 +32,7 @@ Fieldstation is open-source (MIT), runs locally or inside your own GitHub Action
 
 **What this does not cover:**
 - If your app renders real customer PII (names, addresses, account records) that does not match a configured credential or secret pattern, Fieldstation does not redact customer business data — test against staging/test data.
-- Local run directories (`.fieldstation/runs/`) are written with `0o700`/`0o600` permissions and rely on your OS disk encryption (FileVault on macOS, LUKS on Linux).
+- Local run directories (`.fieldstation/runs/`) are written with `0o700`/`0o600` permissions and rely on your OS disk encryption (FileVault on macOS, LUKS on Linux, BitLocker on Windows).
 
 ---
 
