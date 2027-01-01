@@ -5,6 +5,7 @@ on:
     branches:
       - main
   pull_request:
+    types: [opened, synchronize, reopened, closed]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -16,6 +17,7 @@ permissions:
 jobs:
   check:
     name: Typecheck & Tests
+    if: github.event_name != 'pull_request' || github.event.action != 'closed'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -40,13 +42,15 @@ jobs:
 
   fieldstation-brief:
     name: Fieldstation PR Referee & Brief
-    if: always() && github.event_name == 'pull_request'
+    if: always() && github.event_name == 'pull_request' && (github.event.action != 'closed' || github.event.pull_request.merged == true)
     needs: check
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      attestations: write
       checks: read
       contents: read
+      id-token: write
       issues: read
       pull-requests: write
       statuses: write
@@ -57,8 +61,66 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
+      - name: Restore prior PR tenant ledger (zero-PII files only)
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/fst-tenant/tenant.json
+            ${{ runner.temp }}/fst-tenant/collection-log.jsonl
+            ${{ runner.temp }}/fst-tenant/ledgers
+          key: fst-ledger-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fst-ledger-pr-${{ github.event.pull_request.number }}-
+
       - name: Run Fieldstation PR Referee & Brief (dogfooding action.yml)
+        id: fst
         uses: ./
         with:
           tenant-id: fieldstation
+          tenant-dir: ${{ runner.temp }}/fst-tenant
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Save updated PR tenant ledger (excludes identity-map.json)
+        if: github.event.pull_request.head.repo.full_name == github.repository && steps.fst.outputs.tenant-dir != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.fst.outputs.tenant-dir }}/tenant.json
+            ${{ steps.fst.outputs.tenant-dir }}/collection-log.jsonl
+            ${{ steps.fst.outputs.tenant-dir }}/ledgers
+          key: fst-ledger-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Export and offline-verify SOC 2 CC8.1 audit pack
+        if: steps.fst.outputs.tenant-dir != ''
+        shell: bash
+        env:
+          PR_NUM: ${{ github.event.pull_request.number }}
+          TENANT_DIR: ${{ steps.fst.outputs.tenant-dir }}
+          AUDIT_PACK_DIR: ${{ runner.temp }}/audit-pack
+        run: |
+          set -euo pipefail
+          if [[ -f "packages/cli/dist/main.js" ]]; then
+            CLI_CMD=(node packages/cli/dist/main.js)
+          else
+            CLI_CMD=(node --conditions=@fieldstationsh/source packages/cli/src/main.ts)
+          fi
+          "${CLI_CMD[@]}" export "${GITHUB_REPOSITORY}#${PR_NUM}" \
+            --tenant "${TENANT_DIR}" \
+            --out "${AUDIT_PACK_DIR}"
+          "${CLI_CMD[@]}" export --verify "${AUDIT_PACK_DIR}"
+
+      - name: Attest audit pack via GitHub Artifact Attestations (Sigstore/OIDC)
+        if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest@v4
+        with:
+          subject-path: ${{ runner.temp }}/audit-pack/manifest.json
+          predicate-type: https://fieldstation.sh/attestations/audit-pack/v1
+          predicate-path: ${{ runner.temp }}/audit-pack/attestation-predicate.json
+
+      - name: Upload zero-PII SOC 2 CC8.1 audit pack
+        if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-artifact@v4
+        with:
+          name: fieldstation-audit-pack-pr-${{ github.event.pull_request.number }}
+          path: ${{ runner.temp }}/audit-pack

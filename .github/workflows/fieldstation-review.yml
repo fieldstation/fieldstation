@@ -29,8 +29,32 @@ jobs:
           ref: ${{ github.event.pull_request.base.ref }}
           persist-credentials: false
 
+      - name: Restore prior PR tenant ledger (zero-PII files only)
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/fst-tenant/tenant.json
+            ${{ runner.temp }}/fst-tenant/collection-log.jsonl
+            ${{ runner.temp }}/fst-tenant/ledgers
+          key: fst-ledger-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fst-ledger-pr-${{ github.event.pull_request.number }}-
+
       - name: Run Fieldstation PR Referee & Brief (dogfooding action.yml)
+        id: fst
         uses: ./
         with:
           tenant-id: fieldstation
+          tenant-dir: ${{ runner.temp }}/fst-tenant
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Save updated PR tenant ledger (excludes identity-map.json)
+        if: github.event.pull_request.head.repo.full_name == github.repository && steps.fst.outputs.tenant-dir != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.fst.outputs.tenant-dir }}/tenant.json
+            ${{ steps.fst.outputs.tenant-dir }}/collection-log.jsonl
+            ${{ steps.fst.outputs.tenant-dir }}/ledgers
+          key: fst-ledger-pr-${{ github.event.pull_request.number }}-${{ github.run_id }}-${{ github.run_attempt }}
