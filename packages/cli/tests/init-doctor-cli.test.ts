@@ -173,7 +173,7 @@ describe("fst init", () => {
     writeFileSync(join(repo, "node_modules", "auth", "index.js"), "");
     mkdirSync(join(repo, "src", "billing"), { recursive: true });
     writeFileSync(join(repo, "src", "billing", "pay.ts"), "");
-    symlinkSync(join(repo, "src"), join(repo, "loop-link"));
+    symlinkSync(join(repo, "src"), join(repo, "loop-link"), process.platform === "win32" ? "junction" : undefined);
 
     const res = await runCli(["init", "--yes", "--json"], { cwd: repo });
     assert.equal(res.code, 0, res.stderr);
@@ -584,6 +584,23 @@ describe("fst doctor", () => {
     assert.equal(missingKeyring?.status, "warn");
     assert.match(missingKeyring?.detail ?? "", /LOCALAPPDATA is missing or not a local drive path/);
   });
+
+  test(
+    "fst doctor detects live Windows DPAPI keyring and local browser on win32",
+    { skip: process.platform !== "win32" },
+    async () => {
+      const repo = makeTempRepo("doctor-win-live");
+      const res = await runCli(["doctor", "--json"], { cwd: repo });
+      const parsed = JSON.parse(res.stdout) as DoctorJsonOutput;
+      assert.equal(parsed.schema, AGENT_DOCTOR_SCHEMA);
+      const keyring = parsed.checks.find((c) => c.id === "keyring");
+      assert.equal(keyring?.status, "pass", `expected live Windows DPAPI pass, got: ${JSON.stringify(keyring)}`);
+      assert.match(keyring?.detail ?? "", /Windows DPAPI \(CurrentUser\)/);
+      const chromium = parsed.checks.find((c) => c.id === "chromium");
+      assert.ok(chromium, "doctor must report chromium check on win32");
+      assert.equal(chromium.status === "pass" || chromium.status === "warn", true);
+    },
+  );
 
   test("fst init --with-pr-template scaffolds a zero-PII claims-table-1 PR template and enables pr-body claims (#42)", async () => {
     const repo = makeTempRepo("init-pr-template");

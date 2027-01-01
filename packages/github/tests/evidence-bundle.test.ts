@@ -487,7 +487,7 @@ describe('evidence-bundle reading, local run handoff, and collect ingestion', ()
     writeFileSync(join(outsideSub, 'bundle.json'), '{}');
     const escapeSubDir = join(dir, 'escape-subdir-bundle');
     mkdirSync(escapeSubDir, { recursive: true });
-    symlinkSync(outsideSub, join(escapeSubDir, 'run-escape'));
+    symlinkSync(outsideSub, join(escapeSubDir, 'run-escape'), process.platform === 'win32' ? 'junction' : undefined);
     assert.throws(() => resolveBundlePaths([escapeSubDir], dir), /escapes bundle directory/);
   });
 

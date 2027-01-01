@@ -252,7 +252,9 @@ describe("local-only redacted run notes (run-notes.ts)", () => {
       ],
     });
     const writtenPath = writeRunNotesAtomic(runDir, notes);
-    assert.equal(statSync(writtenPath).mode & 0o777, 0o600);
+    if (process.platform !== "win32") {
+      assert.equal(statSync(writtenPath).mode & 0o777, 0o600);
+    }
     const loaded = readOptionalRunNotes(runDir);
     assert.equal(loaded.warning, null);
     assert.deepEqual(loaded.notes, notes);

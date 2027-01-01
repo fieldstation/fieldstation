@@ -445,7 +445,10 @@ describe("hardened container runner (Docker / Podman)", () => {
     assert.equal(process.listenerCount("SIGTERM"), sigtermBefore, "SIGTERM listener count must not leak");
   });
 
-  test("0o600 Unix domain socket MCP bridge authenticates requests, handles JSON errors/notifications, rejects bad URLs, and cleans up on close", async () => {
+  test(
+    "0o600 Unix domain socket MCP bridge authenticates requests, handles JSON errors/notifications, rejects bad URLs, and cleans up on close",
+    { skip: process.platform === "win32" },
+    async () => {
     // Reject relative unix:// and non-loopback http:// URLs
     await assert.rejects(
       runMcpStdioProxy("unix://relative.sock", "tok", new PassThrough(), new PassThrough()),

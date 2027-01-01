@@ -303,12 +303,29 @@ describe("fst export: SOC 2 CC8.1 audit-pack export, actions/attest predicate, a
     assert.equal(expJson.signaturePath, null);
     assert.deepEqual(expJson.files.map((f) => f.path), [...AUDIT_PACK_FILES]);
 
-    // Zero-PII invariant: raw GitHub logins must NEVER appear in any exported file
+    // Zero-PII & cross-platform determinism invariants:
+    // - raw GitHub logins must NEVER appear in any exported file
+    // - every exported file must use LF-only line endings (byte-identical SHA-256 across POSIX & Windows)
     for (const file of [...AUDIT_PACK_FILES, "manifest.json"]) {
       const content = readFileSync(join(outDir, file), "utf8");
+      assert.equal(content.includes("\r"), false, `${file} must use LF-only line endings across POSIX and Windows`);
       assert.equal(content.includes(AUTHOR.login), false, `${file} must not leak author login PII`);
       assert.equal(content.includes(REVIEWER.login), false, `${file} must not leak reviewer login PII`);
     }
+
+    // Re-exporting at the identical timestamp produces byte-identical manifest & file SHA-256 digests
+    const outDirRepeat = join(dir, "audit-pack-repeat");
+    const exportedRepeat = await runCli(
+      ["export", "acme/shop#9", "--tenant", tenantDir, "--out", outDirRepeat, "--json"],
+      makeRuntime("2026-12-20T10:05:00Z", repoDir, 20),
+    );
+    assert.equal(exportedRepeat.code, 0, exportedRepeat.stderr);
+    const expRepeatJson = JSON.parse(exportedRepeat.stdout) as {
+      manifestSha256: string;
+      files: { path: string; sha256: string; bytes: number }[];
+    };
+    assert.equal(expRepeatJson.manifestSha256, expJson.manifestSha256);
+    assert.deepEqual(expRepeatJson.files, expJson.files);
 
     const predicate = JSON.parse(readFileSync(join(outDir, "attestation-predicate.json"), "utf8")) as {
       schema: string;

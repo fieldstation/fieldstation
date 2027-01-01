@@ -174,7 +174,9 @@ export function validateContainerImageRef(raw: string): string {
 }
 
 function assertMountPathSafe(hostPath: string, label: string): string {
-  if (hostPath === "" || hostPath.includes(":") || hostPath.includes("\0")) {
+  const withoutDrive =
+    process.platform === "win32" && /^[A-Za-z]:[\\/]/.test(hostPath) ? hostPath.slice(2) : hostPath;
+  if (hostPath === "" || withoutDrive.includes(":") || hostPath.includes("\0")) {
     throw new Error(`Refusing unsafe host mount path for ${label} (contains ':' or NUL)`);
   }
   return hostPath;

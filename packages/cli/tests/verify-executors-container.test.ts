@@ -254,7 +254,7 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
           secretStore: store,
           containerProbe: makeOkContainerProbe(),
           containerUser: "1000:1000",
-          containerBridgeMode: "unix-socket",
+          containerBridgeMode: process.platform === "win32" ? "host-loopback" : "unix-socket",
           now: () => "2026-12-18T12:10:00Z",
           processLauncher: async (inv) => {
             assert.equal(inv.command, "docker");
@@ -264,20 +264,33 @@ describe("fst verify with first-class Codex/Gemini CLI executors (#18) and --con
             assert.ok(inv.args.includes("--strict-mcp-config"), "--container must enforce adapter MCP fencing even without --restricted");
             observedMcpConfigPath = inv.mcpConfigPath;
 
-            // Socket FILE mounted at /run/fieldstation/sock/mcp.sock:rw (never parent dir!)
-            const sockMount = inv.args.find((a) => a.endsWith(":/run/fieldstation/sock/mcp.sock:rw"));
-            assert.ok(sockMount, "container must bind-mount the Unix socket file directly");
-            observedSocketPath = sockMount.slice(0, -":/run/fieldstation/sock/mcp.sock:rw".length);
             const mcpCfg = JSON.parse(readFileSync(inv.mcpConfigPath, "utf8")) as {
-              mcpServers: { fieldstation: { env: { FIELDSTATION_MCP_TOKEN: string } } };
+              mcpServers: { fieldstation: { env: { FIELDSTATION_MCP_URL: string; FIELDSTATION_MCP_TOKEN: string } } };
             };
             const token = mcpCfg.mcpServers.fieldstation.env.FIELDSTATION_MCP_TOKEN;
+            let proxyUrl: string;
+            if (process.platform === "win32") {
+              assert.ok(
+                mcpCfg.mcpServers.fieldstation.env.FIELDSTATION_MCP_URL.startsWith("http://host.docker.internal:"),
+                "Windows container runs must use authenticated host loopback bridge",
+              );
+              proxyUrl = mcpCfg.mcpServers.fieldstation.env.FIELDSTATION_MCP_URL.replace(
+                "http://host.docker.internal:",
+                "http://127.0.0.1:",
+              );
+            } else {
+              // Socket FILE mounted at /run/fieldstation/sock/mcp.sock:rw (never parent dir!)
+              const sockMount = inv.args.find((a) => a.endsWith(":/run/fieldstation/sock/mcp.sock:rw"));
+              assert.ok(sockMount, "container must bind-mount the Unix socket file directly");
+              observedSocketPath = sockMount.slice(0, -":/run/fieldstation/sock/mcp.sock:rw".length);
+              proxyUrl = `unix://${observedSocketPath}`;
+            }
 
             const pIn = new PassThrough();
             const pOut = new PassThrough();
             let out = "";
             pOut.setEncoding("utf8").on("data", (d: string) => (out += d));
-            const done = runMcpStdioProxy(`unix://${observedSocketPath}`, token, pIn, pOut);
+            const done = runMcpStdioProxy(proxyUrl, token, pIn, pOut);
             pIn.write(
               `${JSON.stringify({
                 jsonrpc: "2.0",
