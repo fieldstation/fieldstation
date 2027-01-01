@@ -246,6 +246,7 @@ describe("OS keyring secret stores (keyring.ts)", () => {
 
     // Plain-text stdout and exit 44 not-found are also supported
     const plainStore = new CommandSecretStore("acme", "/usr/local/bin/op-wrap", {
+      platform: "darwin",
       runner: async (_cmd, _args, opts) => {
         const req = JSON.parse(opts?.stdin ?? "{}") as { key: string };
         if (req.key === "missing") return { code: 44, stdout: "", stderr: "not found" };
@@ -257,6 +258,7 @@ describe("OS keyring secret stores (keyring.ts)", () => {
 
     // Non-zero stderr echoing nested JSON credentials or raw tokens must be redacted
     const leakyStore = new CommandSecretStore("acme", "/usr/local/bin/leaky-helper", {
+      platform: "darwin",
       runner: async () => ({
         code: 1,
         stdout: "",
@@ -284,6 +286,7 @@ describe("OS keyring secret stores (keyring.ts)", () => {
 
     // Malformed envelope fails closed without echoing stdout
     const badEnvelopeStore = new CommandSecretStore("acme", "/usr/local/bin/bad-env", {
+      platform: "darwin",
       runner: async () => ({
         code: 0,
         stdout: JSON.stringify({ schema: SECRET_HELPER_SCHEMA, found: true, value: 12345 }),
@@ -294,6 +297,7 @@ describe("OS keyring secret stores (keyring.ts)", () => {
 
     // ENOENT gives actionable hint
     const enoentStore = new CommandSecretStore("acme", "/usr/local/bin/missing-helper", {
+      platform: "darwin",
       runner: async () => {
         const e = new Error("spawn ENOENT") as NodeJS.ErrnoException;
         e.code = "ENOENT";
