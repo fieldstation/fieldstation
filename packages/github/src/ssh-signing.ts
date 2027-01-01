@@ -132,7 +132,25 @@ export interface SshVerifyOptions {
   readonly runSshKeygen?: SshKeygenRunner;
 }
 
-const OS_BASELINE_ENV_KEYS = ['SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT'] as const;
+const WIN32_OS_ENV_KEYS = [
+  'SystemRoot',
+  'SystemDrive',
+  'WINDIR',
+  'ComSpec',
+  'PATHEXT',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'USERNAME',
+  'USERDOMAIN',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'ProgramData',
+  'ALLUSERSPROFILE',
+  'OS',
+] as const;
 
 function resolveSubprocessEnv(
   env?: Readonly<Record<string, string | undefined>>,
@@ -145,7 +163,7 @@ function resolveSubprocessEnv(
     if (hostPath !== undefined) merged.PATH = hostPath;
   }
   if (process.platform === 'win32') {
-    for (const key of OS_BASELINE_ENV_KEYS) {
+    for (const key of WIN32_OS_ENV_KEYS) {
       const hasKey = Object.keys(merged).some((k) => k.toLowerCase() === key.toLowerCase() && merged[k] !== undefined);
       if (!hasKey && process.env[key] !== undefined) {
         merged[key] = process.env[key];
@@ -328,7 +346,8 @@ export function signPayloadWithSsh(
       throw new Error('`ssh-keygen` is not installed or not on PATH; install OpenSSH to use --sign.');
     }
     if (fpRes.status !== 0) {
-      throw new Error(`Could not read SSH signing key fingerprint (${fpRes.stderr.trim().split('\n')[0] || 'ssh-keygen failed'}).`);
+      const fallback = `ssh-keygen failed (status=${fpRes.status}${fpRes.errorCode ? `, code=${fpRes.errorCode}` : ''})`;
+      throw new Error(`Could not read SSH signing key fingerprint (${fpRes.stderr.trim().split('\n')[0] || fallback}).`);
     }
     const keyFingerprint = extractFingerprint(fpRes.stdout);
 
@@ -341,7 +360,8 @@ export function signPayloadWithSsh(
     }
     if (signRes.status !== 0) {
       const codeHint = signRes.errorCode === 'ETIMEDOUT' ? ' (timed out waiting for signer presence)' : '';
-      const detail = signRes.stderr.trim().split('\n')[0] || 'ssh-keygen signing failed';
+      const fallback = `ssh-keygen signing failed (status=${signRes.status}${signRes.errorCode ? `, code=${signRes.errorCode}` : ''})`;
+      const detail = signRes.stderr.trim().split('\n')[0] || fallback;
       throw new Error(`SSH signing failed${codeHint}: ${detail}`);
     }
 
