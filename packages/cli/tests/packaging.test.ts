@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { describe, test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const WIN32_SHELL = process.platform === "win32";
 
@@ -412,7 +412,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       assert.equal(/chromium|playwright/i.test(dockerfileCode), false, "agent container must not bundle Chromium");
 
       // 2. Install ONLY the unscoped `fieldstation` wrapper directly (transitively pulling @fieldstationsh/* via overrides)
-      const tgzSpec = (name: string) => pathToFileURL(tarballs.get(name)!).href;
+      const tgzSpec = (name: string) => `file:${relative(installDir, tarballs.get(name)!).replace(/\\/g, "/")}`;
       writeFileSync(
         join(installDir, "package.json"),
         JSON.stringify(

@@ -132,6 +132,29 @@ export interface SshVerifyOptions {
   readonly runSshKeygen?: SshKeygenRunner;
 }
 
+const OS_BASELINE_ENV_KEYS = ['SystemRoot', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT'] as const;
+
+function resolveSubprocessEnv(
+  env?: Readonly<Record<string, string | undefined>>,
+): NodeJS.ProcessEnv {
+  if (env === undefined) return process.env;
+  const merged: NodeJS.ProcessEnv = { ...env };
+  const hasPath = Object.keys(merged).some((k) => k.toLowerCase() === 'path' && merged[k] !== undefined);
+  if (!hasPath) {
+    const hostPath = process.env.PATH ?? process.env.Path;
+    if (hostPath !== undefined) merged.PATH = hostPath;
+  }
+  if (process.platform === 'win32') {
+    for (const key of OS_BASELINE_ENV_KEYS) {
+      const hasKey = Object.keys(merged).some((k) => k.toLowerCase() === key.toLowerCase() && merged[k] !== undefined);
+      if (!hasKey && process.env[key] !== undefined) {
+        merged[key] = process.env[key];
+      }
+    }
+  }
+  return merged;
+}
+
 export function defaultRunSshKeygen(
   args: readonly string[],
   options: { readonly stdin?: string; readonly env?: Readonly<Record<string, string | undefined>> } = {},
@@ -142,7 +165,7 @@ export function defaultRunSshKeygen(
       encoding: 'utf8',
       stdio: ['pipe', 'pipe', 'pipe'],
       timeout: SSH_KEYGEN_TIMEOUT_MS,
-      env: (options.env ?? process.env) as NodeJS.ProcessEnv,
+      env: resolveSubprocessEnv(options.env),
     });
     return { status: 0, stdout, stderr: '' };
   } catch (e) {
@@ -167,7 +190,7 @@ function defaultReadGitConfig(
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 5_000,
-      env: env as NodeJS.ProcessEnv,
+      env: resolveSubprocessEnv(env),
     }).trim();
     return out.length > 0 ? out : null;
   } catch {
