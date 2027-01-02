@@ -17,9 +17,13 @@ import {
   AUDIT_PACK_FILES,
   AUDIT_PACK_MANIFEST_SCHEMA,
   AUDIT_PACK_PREDICATE_TYPE,
+  AUDIT_WINDOW_PREDICATE_TYPE,
   sealAuditPackManifest,
+  sealAuditWindowManifest,
   type AuditPackManifest,
   type AuditPackManifestBody,
+  type AuditWindowManifest,
+  type AuditWindowManifestBody,
 } from "@fieldstationsh/core";
 import {
   ALLOWED_SIGNERS_ENV_VAR,
@@ -31,7 +35,13 @@ import {
   type GitHubResponse,
 } from "@fieldstationsh/github";
 
-import { AGENT_EXPORT_SCHEMA, AGENT_EXPORT_VERIFY_SCHEMA, runCli } from "../src/main.ts";
+import {
+  AGENT_EXPORT_SCHEMA,
+  AGENT_EXPORT_VERIFY_SCHEMA,
+  AGENT_EXPORT_WINDOW_SCHEMA,
+  AGENT_EXPORT_WINDOW_VERIFY_SCHEMA,
+  runCli,
+} from "../src/main.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "fieldstation-export-cli-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -47,22 +57,62 @@ const REVIEWER = { id: 202, login: "bob-reviewer", type: "User" };
 const ROOT = "GET /repos/acme/shop";
 const page1 = (p: string) => `${ROOT}/${p}${p.includes("?") ? "&" : "?"}per_page=100&page=1`;
 
-function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubResponse> {
+function makeResponses(
+  options: {
+    merged?: boolean;
+    repo?: string;
+    prNumber?: number;
+    mergedAt?: string;
+    includePostMergeCheck?: boolean;
+  } = {},
+): Map<string, GitHubResponse> {
   const merged = options.merged ?? false;
+  const repo = options.repo ?? "shop";
+  const prNumber = options.prNumber ?? 9;
+  const mergedAt = options.mergedAt ?? "2026-12-20T09:45:00Z";
+  const root = `GET /repos/acme/${repo}`;
+  const repoPage1 = (p: string) => `${root}/${p}${p.includes("?") ? "&" : "?"}per_page=100&page=1`;
+  const checkRuns: Record<string, unknown>[] = [
+    {
+      id: 5001,
+      name: "ci/unit (@acme/checkout)",
+      head_sha: HEAD_SHA,
+      status: "completed",
+      conclusion: "success",
+      completed_at: "2026-12-20T09:20:00Z",
+      html_url: `https://github.com/acme/${repo}/actions/runs/8001/job/5001`,
+      app: { slug: "github-actions" },
+      check_suite: { id: 9001 },
+    },
+  ];
+  if (options.includePostMergeCheck) {
+    // Post-merge check completed AFTER mergedAt (mirrors Fieldstation's own post-merge CI brief!)
+    checkRuns.push({
+      id: 5002,
+      name: "Fieldstation PR Referee & Brief",
+      head_sha: HEAD_SHA,
+      status: "completed",
+      conclusion: "success",
+      completed_at: "2026-12-20T09:50:00Z",
+      html_url: `https://github.com/acme/${repo}/actions/runs/8002/job/5002`,
+      app: { slug: "github-actions" },
+      check_suite: { id: 9002 },
+    });
+  }
   const map = new Map<string, GitHubResponse>([
     [tokenUser, { status: 200, body: REVIEWER }],
     [`GET /users/${AUTHOR.login}`, { status: 200, body: AUTHOR }],
     [`GET /users/${REVIEWER.login}`, { status: 200, body: REVIEWER }],
     [
-      `${ROOT}/pulls/9`,
+      `${root}/pulls/${prNumber}`,
       {
         status: 200,
         body: {
-          number: 9,
+          number: prNumber,
           state: merged ? "closed" : "open",
           merged,
           merge_commit_sha: merged ? LANDED_SHA : null,
-          merged_at: merged ? "2026-12-20T09:45:00Z" : null,
+          merged_at: merged ? mergedAt : null,
           merged_by: merged ? REVIEWER : null,
           created_at: "2026-12-20T09:00:00Z",
           user: AUTHOR,
@@ -75,7 +125,7 @@ function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubRe
       },
     ],
     [
-      page1("pulls/9/reviews"),
+      repoPage1(`pulls/${prNumber}/reviews`),
       {
         status: 200,
         body: [
@@ -90,7 +140,7 @@ function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubRe
       },
     ],
     [
-      page1("pulls/9/commits"),
+      repoPage1(`pulls/${prNumber}/commits`),
       {
         status: 200,
         body: [
@@ -108,33 +158,37 @@ function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubRe
       },
     ],
     // Include a scoped `@acme/checkout` path to prove zero false-positive PII refusal
-    [page1("pulls/9/files"), { status: 200, body: [{ filename: "packages/@acme/checkout/totals.ts", previous_filename: null }] }],
-    [`${ROOT}/compare/${BASE_SHA}...${HEAD_SHA}?per_page=1`, { status: 200, body: { merge_base_commit: { sha: MERGE_BASE_SHA } } }],
+    [repoPage1(`pulls/${prNumber}/files`), { status: 200, body: [{ filename: "packages/@acme/checkout/totals.ts", previous_filename: null }] }],
+    [`${root}/compare/${BASE_SHA}...${HEAD_SHA}?per_page=1`, { status: 200, body: { merge_base_commit: { sha: MERGE_BASE_SHA } } }],
     [
-      page1(`commits/${HEAD_SHA}/check-runs?filter=all`),
+      repoPage1(`commits/${HEAD_SHA}/check-runs?filter=all`),
       {
         status: 200,
-        body: {
-          check_runs: [
-            {
-              id: 5001,
-              name: "ci/unit (@acme/checkout)",
-              head_sha: HEAD_SHA,
-              status: "completed",
-              conclusion: "success",
-              completed_at: "2026-12-20T09:20:00Z",
-              html_url: "https://github.com/acme/shop/actions/runs/8001/job/5001",
-              app: { slug: "github-actions" },
-              check_suite: { id: 9001 },
-            },
-          ],
-        },
+        body: { check_runs: checkRuns },
       },
     ],
-    [`${ROOT}/actions/runs?check_suite_id=9001`, { status: 200, body: { workflow_runs: [{ event: "pull_request" }] } }],
-    [page1(`commits/${HEAD_SHA}/statuses`), { status: 200, body: [] }],
+    [`${root}/actions/runs?check_suite_id=9001`, { status: 200, body: { workflow_runs: [{ event: "pull_request" }] } }],
+    [`${root}/actions/runs?check_suite_id=9002`, { status: 200, body: { workflow_runs: [{ event: "pull_request" }] } }],
     [
-      `${ROOT}/commits/${HEAD_SHA}`,
+      repoPage1(`commits/${HEAD_SHA}/statuses`),
+      {
+        status: 200,
+        body: options.includePostMergeCheck
+          ? [
+              {
+                id: 6001,
+                context: "Fieldstation",
+                state: "pending",
+                description: "Needs review",
+                created_at: "2026-12-20T09:25:00Z",
+                updated_at: "2026-12-20T09:25:00Z",
+              },
+            ]
+          : [],
+      },
+    ],
+    [
+      `${root}/commits/${HEAD_SHA}`,
       {
         status: 200,
         body: {
@@ -150,7 +204,7 @@ function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubRe
       },
     ],
     [
-      `${ROOT}/commits/${MERGE_BASE_SHA}`,
+      `${root}/commits/${MERGE_BASE_SHA}`,
       {
         status: 200,
         body: {
@@ -163,12 +217,12 @@ function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubRe
     ],
   ]);
   if (merged) {
-    map.set(`${ROOT}/commits/${LANDED_SHA}`, {
+    map.set(`${root}/commits/${LANDED_SHA}`, {
       status: 200,
       body: {
         sha: LANDED_SHA,
         commit: {
-          committer: { date: "2026-12-20T09:45:00Z" },
+          committer: { date: mergedAt },
           tree: { sha: TREE_SHA },
           verification: { verified: true, reason: "valid" },
         },
@@ -176,8 +230,8 @@ function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubRe
         files: [{ filename: "packages/@acme/checkout/totals.ts" }],
       },
     });
-    map.set(page1(`commits/${LANDED_SHA}/check-runs?filter=all`), { status: 200, body: { check_runs: [] } });
-    map.set(page1(`commits/${LANDED_SHA}/statuses`), { status: 200, body: [] });
+    map.set(repoPage1(`commits/${LANDED_SHA}/check-runs?filter=all`), { status: 200, body: { check_runs: [] } });
+    map.set(repoPage1(`commits/${LANDED_SHA}/statuses`), { status: 200, body: [] });
     const sampleDiff = [
       "diff --git a/packages/@acme/checkout/totals.ts b/packages/@acme/checkout/totals.ts",
       "index 1111111..2222222 100644",
@@ -188,13 +242,24 @@ function makeResponses(options: { merged?: boolean } = {}): Map<string, GitHubRe
       "+export const total = 100;",
       "",
     ].join("\n");
-    map.set(`${ROOT}/compare/${MERGE_BASE_SHA}...${HEAD_SHA}`, { status: 200, body: sampleDiff });
-    map.set(`${ROOT}/compare/${BASE_SHA}...${LANDED_SHA}`, { status: 200, body: sampleDiff });
+    map.set(`${root}/compare/${MERGE_BASE_SHA}...${HEAD_SHA}`, { status: 200, body: sampleDiff });
+    map.set(`${root}/compare/${BASE_SHA}...${LANDED_SHA}`, { status: 200, body: sampleDiff });
   }
   return map;
 }
 
-function makeRuntime(now: string, cwd: string, seed = 1, options: { merged?: boolean } = {}) {
+function makeRuntime(
+  now: string,
+  cwd: string,
+  seed = 1,
+  options: {
+    merged?: boolean;
+    repo?: string;
+    prNumber?: number;
+    mergedAt?: string;
+    includePostMergeCheck?: boolean;
+  } = {},
+) {
   let n = seed;
   const responses = makeResponses(options);
   const fetchFn: Fetch = async (url) => {
@@ -545,16 +610,16 @@ describe("fst export: SOC 2 CC8.1 audit-pack export, actions/attest predicate, a
     assert.equal(escapeVerify.code, 1);
     assert.match(escapeVerify.stdout, /must not be a symlink/);
 
-    // 9. Merged PR export + signed offline verification (non-null landed_sha!)
+    // 9. Merged PR export + signed offline verification (including post-merge check & pending status ADR 0008 consistency!)
     const mergedCollect = await runCli(
       ["collect", "acme/shop#9", "--tenant", tenantDir, "--config", configPath, "--governed", governedPath, "--json"],
-      makeRuntime("2026-12-20T10:20:00Z", repoDir, 70, { merged: true }),
+      makeRuntime("2026-12-20T10:20:00Z", repoDir, 70, { merged: true, includePostMergeCheck: true }),
     );
     assert.equal(mergedCollect.code, 0, mergedCollect.stderr);
     const mergedDir = join(dir, "merged-pack");
     const mergedExport = await runCli(
       ["export", "acme/shop#9", "--tenant", tenantDir, "--out", mergedDir, "--sign", "--signing-key", auditorKey, "--json"],
-      makeRuntime("2026-12-20T10:21:00Z", repoDir, 80, { merged: true }),
+      makeRuntime("2026-12-20T10:21:00Z", repoDir, 80, { merged: true, includePostMergeCheck: true }),
     );
     assert.equal(mergedExport.code, 0, mergedExport.stderr);
     const mergedVerify = await runCli(
@@ -577,5 +642,278 @@ describe("fst export: SOC 2 CC8.1 audit-pack export, actions/attest predicate, a
     );
     assert.equal(truncatedExport.code, 1);
     assert.match(truncatedExport.stderr, /truncation or rollback/i);
+  });
+
+  test("exports and offline-verifies multi-PR / release-window SOC 2 CC8.1 audit packs (--all, --repo, --state, --since, --until, --sign) (#50)", async () => {
+    const winRoot = join(dir, "window-suite");
+    const repoDir = join(winRoot, "repo");
+    const tenantDir = join(winRoot, "tenant");
+    const keyDir = join(winRoot, "keys");
+    mkdirSync(repoDir, { recursive: true });
+    mkdirSync(keyDir, { recursive: true });
+
+    const configPath = join(repoDir, ".fieldstation.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify(
+        {
+          version: "1",
+          policies: [
+            {
+              id: "checkout-policy",
+              version: "1",
+              risk: "high",
+              paths: ["packages/@acme/checkout/**"],
+              depth: "deep",
+              text: "Checkout changes require verification on the PR head SHA.",
+              guidance: "Check totals and clamping.",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+    const governedPath = join(winRoot, "governed.json");
+    writeFileSync(governedPath, JSON.stringify(noGovernedInputs, null, 2));
+
+    // Seed 3 PRs across 2 repos and 2 date windows:
+    //   1. acme/shop#9  (open, recorded 2026-12-20T10:00:00Z)
+    //   2. acme/shop#10 (merged 2026-12-15T14:00:00Z, with post-merge check)
+    //   3. acme/api#3   (merged 2026-09-10T11:00:00Z, outside Q4)
+    assert.equal(
+      (
+        await runCli(
+          ["collect", "acme/shop#9", "--tenant", tenantDir, "--tenant-id", "acme", "--config", configPath, "--governed", governedPath, "--json"],
+          makeRuntime("2026-12-20T10:00:00Z", repoDir, 200, { repo: "shop", prNumber: 9, merged: false }),
+        )
+      ).code,
+      0,
+    );
+    assert.equal(
+      (
+        await runCli(
+          ["collect", "acme/shop#10", "--tenant", tenantDir, "--config", configPath, "--governed", governedPath, "--json"],
+          makeRuntime("2026-12-15T14:05:00Z", repoDir, 220, {
+            repo: "shop",
+            prNumber: 10,
+            merged: true,
+            mergedAt: "2026-12-15T14:00:00Z",
+            includePostMergeCheck: true,
+          }),
+        )
+      ).code,
+      0,
+    );
+    assert.equal(
+      (
+        await runCli(
+          ["collect", "acme/api#3", "--tenant", tenantDir, "--config", configPath, "--governed", governedPath, "--json"],
+          makeRuntime("2026-09-10T11:05:00Z", repoDir, 240, {
+            repo: "api",
+            prNumber: 3,
+            merged: true,
+            mergedAt: "2026-09-10T11:00:00Z",
+          }),
+        )
+      ).code,
+      0,
+    );
+
+    // 1. CLI validation rejects conflicting flags & inverted date bounds
+    assert.equal((await runCli(["export", "acme/shop#9", "--all", "--out", join(winRoot, "bad1")], { cwd: repoDir, env: {} })).code, 2);
+    assert.equal(
+      (await runCli(["export", "--all", "--since", "2026-12-31", "--until", "2026-10-01", "--out", join(winRoot, "bad2")], { cwd: repoDir, env: {} })).code,
+      2,
+    );
+    assert.equal((await runCli(["export", "--all", "--state", "closed", "--out", join(winRoot, "bad3")], { cwd: repoDir, env: {} })).code, 2);
+
+    // 2. Empty match fails closed without writing files
+    const emptyOut = join(winRoot, "empty-window");
+    const emptyRes = await runCli(
+      ["export", "--all", "--since", "2027-06-01", "--tenant", tenantDir, "--out", emptyOut],
+      makeRuntime("2026-12-31T23:00:00Z", repoDir, 260),
+    );
+    assert.equal(emptyRes.code, 1);
+    assert.match(emptyRes.stderr, /No matching PR ledgers/);
+    assert.equal(existsSync(emptyOut), false);
+
+    // 3. Full `--all` export across both repos + deterministic SHA-256 + zero PII + LF-only
+    const allOut = join(winRoot, "all-window");
+    const allRes = await runCli(
+      ["export", "--all", "--tenant", tenantDir, "--out", allOut, "--json"],
+      makeRuntime("2026-12-31T23:00:00Z", repoDir, 270),
+    );
+    assert.equal(allRes.code, 0, allRes.stderr);
+    const allJson = JSON.parse(allRes.stdout) as {
+      schema: string;
+      tenantId: string;
+      prCount: number;
+      predicateType: string;
+      manifestSha256: string;
+      rollup: { total_prs: number; merged_prs: number; open_prs: number };
+      prs: { pr: string; path: string; state: string }[];
+      files: { path: string; sha256: string; bytes: number }[];
+    };
+    assert.equal(allJson.schema, AGENT_EXPORT_WINDOW_SCHEMA);
+    assert.equal(allJson.tenantId, "acme");
+    assert.equal(allJson.prCount, 3);
+    assert.equal(allJson.predicateType, AUDIT_WINDOW_PREDICATE_TYPE);
+    assert.equal(allJson.rollup.total_prs, 3);
+    assert.equal(allJson.rollup.merged_prs, 2);
+    assert.equal(allJson.rollup.open_prs, 1);
+    assert.deepEqual(
+      allJson.prs.map((p) => p.pr),
+      ["acme/api#3", "acme/shop#9", "acme/shop#10"],
+    );
+
+    // Zero-PII & LF-only across all exported files
+    for (const f of [...allJson.files.map((x) => x.path), "manifest.json"]) {
+      const text = readFileSync(join(allOut, ...f.split("/")), "utf8");
+      assert.equal(text.includes("\r"), false, `${f} must use LF-only line endings`);
+      assert.equal(text.includes(AUTHOR.login), false, `${f} must not leak author login`);
+      assert.equal(text.includes(REVIEWER.login), false, `${f} must not leak reviewer login`);
+    }
+
+    // Repeat export at same timestamp yields byte-identical manifest SHA-256
+    const allOutRepeat = join(winRoot, "all-window-repeat");
+    const allRepeat = await runCli(
+      ["export", "--all", "--tenant", tenantDir, "--out", allOutRepeat, "--json"],
+      makeRuntime("2026-12-31T23:00:00Z", repoDir, 275),
+    );
+    assert.equal(allRepeat.code, 0, allRepeat.stderr);
+    assert.equal(
+      (JSON.parse(allRepeat.stdout) as { manifestSha256: string }).manifestSha256,
+      allJson.manifestSha256,
+    );
+
+    // Auto-detected offline verification passes with zero network calls
+    const allVerify = await runCli(["export", "--verify", allOut, "--json"], { cwd: repoDir, env: {} });
+    assert.equal(allVerify.code, 0, allVerify.stdout);
+    const allVerifyJson = JSON.parse(allVerify.stdout) as {
+      schema: string;
+      ok: boolean;
+      prCount: number;
+      checks: {
+        manifestValid: boolean;
+        filesIntact: boolean;
+        childPacksValid: boolean;
+        rollupConsistent: boolean;
+        zeroSecretsAndPii: boolean;
+      };
+    };
+    assert.equal(allVerifyJson.schema, AGENT_EXPORT_WINDOW_VERIFY_SCHEMA);
+    assert.equal(allVerifyJson.ok, true);
+    assert.equal(allVerifyJson.prCount, 3);
+    assert.deepEqual(allVerifyJson.checks, {
+      manifestValid: true,
+      filesIntact: true,
+      childPacksValid: true,
+      rollupConsistent: true,
+      zeroSecretsAndPii: true,
+    });
+
+    // 4. Filtered Q4 release window (`--repo acme/shop --state merged --since 2026-10-01 --until 2026-12-31`) + SSH `--sign`
+    const auditorKey = join(keyDir, "win_auditor_ed25519");
+    execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", auditorKey], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const allowedSigners = join(keyDir, "allowed_signers");
+    writeFileSync(allowedSigners, `q4-auditor ${readFileSync(`${auditorKey}.pub`, "utf8").trim()}\n`);
+
+    const q4Out = join(winRoot, "q4-shop-merged");
+    const q4Res = await runCli(
+      [
+        "export",
+        "--repo",
+        "acme/shop",
+        "--state",
+        "merged",
+        "--since",
+        "2026-10-01",
+        "--until",
+        "2026-12-31",
+        "--tenant",
+        tenantDir,
+        "--out",
+        q4Out,
+        "--sign",
+        "--signing-key",
+        auditorKey,
+        "--json",
+      ],
+      makeRuntime("2026-12-31T23:30:00Z", repoDir, 280),
+    );
+    assert.equal(q4Res.code, 0, q4Res.stderr);
+    const q4Json = JSON.parse(q4Res.stdout) as { prCount: number; prs: { pr: string }[]; signaturePath: string | null };
+    assert.equal(q4Json.prCount, 1);
+    assert.deepEqual(q4Json.prs.map((p) => p.pr), ["acme/shop#10"]);
+    assert.ok(q4Json.signaturePath !== null);
+
+    const q4Verify = await runCli(
+      ["export", "--verify", q4Out, "--allowed-signers", allowedSigners, "--json"],
+      { cwd: repoDir, env: {} },
+    );
+    assert.equal(q4Verify.code, 0, q4Verify.stdout);
+    const q4VerifyJson = JSON.parse(q4Verify.stdout) as {
+      ok: boolean;
+      signature: { status: string; principal: string };
+    };
+    assert.equal(q4VerifyJson.ok, true);
+    assert.equal(q4VerifyJson.signature.status, "verified");
+    assert.equal(q4VerifyJson.signature.principal, "q4-auditor");
+
+    // 5. Stripping `manifest.sig.json` while FIELDSTATION_ALLOWED_SIGNERS is set fails closed!
+    rmSync(join(q4Out, "manifest.sig.json"));
+    const strippedVerify = await runCli(["export", "--verify", q4Out, "--json"], {
+      cwd: repoDir,
+      env: { [ALLOWED_SIGNERS_ENV_VAR]: allowedSigners },
+    });
+    assert.equal(strippedVerify.code, 1);
+    assert.match(strippedVerify.stdout, /missing required detached SSH signature/);
+
+    // 6. Forged rollup in `attestation-predicate.json` (even with re-sealed manifest.json!) fails semantic re-derivation!
+    const forgedWin = join(winRoot, "forged-window");
+    assert.equal(
+      (await runCli(["export", "--all", "--tenant", tenantDir, "--out", forgedWin], makeRuntime("2026-12-31T23:00:00Z", repoDir, 290))).code,
+      0,
+    );
+    const predObj = JSON.parse(readFileSync(join(forgedWin, "attestation-predicate.json"), "utf8")) as Record<string, any>;
+    predObj.rollup.independent_human_approved_prs = 3;
+    const forgedPred = `${JSON.stringify(predObj, null, 2)}\n`;
+    writeFileSync(join(forgedWin, "attestation-predicate.json"), forgedPred);
+    const winManifest = JSON.parse(readFileSync(join(forgedWin, "manifest.json"), "utf8")) as AuditWindowManifest;
+    const resealedWinBody: AuditWindowManifestBody = {
+      schema: winManifest.schema,
+      exported_at: winManifest.exported_at,
+      predicate_type: winManifest.predicate_type,
+      tenant_id: winManifest.tenant_id,
+      scope: winManifest.scope,
+      pr_count: winManifest.pr_count,
+      prs: winManifest.prs,
+      files: winManifest.files.map((f) =>
+        f.path === "attestation-predicate.json"
+          ? { path: f.path, sha256: sha256Hex(forgedPred), bytes: Buffer.byteLength(forgedPred, "utf8") }
+          : f,
+      ),
+    };
+    writeFileSync(
+      join(forgedWin, "manifest.json"),
+      `${JSON.stringify(sealAuditWindowManifest(resealedWinBody, sha256Hex), null, 2)}\n`,
+    );
+    const forgedWinVerify = await runCli(["export", "--verify", forgedWin, "--json"], { cwd: repoDir, env: {} });
+    assert.equal(forgedWinVerify.code, 1);
+    assert.match(forgedWinVerify.stdout, /possible predicate forgery/i);
+
+    // 7. Extra unexpected file inside `prs/` fails directory hygiene!
+    const extraWin = join(winRoot, "extra-window");
+    assert.equal(
+      (await runCli(["export", "--all", "--tenant", tenantDir, "--out", extraWin], makeRuntime("2026-12-31T23:00:00Z", repoDir, 295))).code,
+      0,
+    );
+    writeFileSync(join(extraWin, "prs", "rogue.txt"), "injected\n");
+    const extraWinVerify = await runCli(["export", "--verify", extraWin], { cwd: repoDir, env: {} });
+    assert.equal(extraWinVerify.code, 1);
+    assert.match(extraWinVerify.stdout, /Unexpected extra file/);
   });
 });

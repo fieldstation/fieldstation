@@ -535,7 +535,7 @@ export function buildAuditPackPredicate(
           ? 'success'
           : ev.outcome === 'failure'
             ? 'failure'
-            : ev.run.source === 'status' && ev.outcome === 'other'
+            : ev.run.source === 'status' && ev.run.state === 'pending'
               ? 'pending'
               : 'other';
       latestByCheck.set(key, out);

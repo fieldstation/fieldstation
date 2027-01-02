@@ -34,6 +34,15 @@ export {
   type VerifyAuditPackResult,
 } from './audit-pack.ts';
 export {
+  derivePrWindowTimestamp,
+  detectAuditPackKind,
+  exportAuditWindowPack,
+  verifyAuditWindowPack,
+  type ExportAuditWindowPackOptions,
+  type ExportAuditWindowPackResult,
+  type VerifyAuditWindowPackResult,
+} from './audit-window.ts';
+export {
   collect,
   recordedBy,
   utcNow,
@@ -256,6 +265,7 @@ export {
 export {
   ledgerFile,
   ledgerPath,
+  listTenantLedgers,
   lockPath,
   lockTenant,
   openTenant,

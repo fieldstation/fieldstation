@@ -86,7 +86,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Save updated PR tenant ledger (excludes identity-map.json)
-        if: github.event.pull_request.head.repo.full_name == github.repository && steps.fst.outputs.tenant-dir != ''
+        if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && steps.fst.outputs.tenant-dir != ''
         uses: actions/cache/save@v4
         with:
           path: |
