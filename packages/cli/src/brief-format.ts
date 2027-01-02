@@ -8,6 +8,7 @@
 import {
   UNKNOWN_COMMIT_VERIFICATION,
   assertNever,
+  attemptKeyOf,
   auditorReport,
   handoffBrief,
   handoffReport,
@@ -432,7 +433,7 @@ function buildOpenAgentBrief(report: HandoffReport, brief: HandoffBrief, bounds:
   };
 }
 
-function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBounds>): AgentBrief {
+function buildMergedAgentBrief(report: AuditorReport, ledger: Ledger, bounds: Required<AgentBounds>): AgentBrief {
   const pr = `${report.change.owner}/${report.change.repo}#${report.change.number}`;
   const changed = report.answers.changed.status === "stated" ? report.answers.changed.facts : null;
   const head = changed?.mergedHead ?? null;
@@ -465,20 +466,34 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
   ];
   const cappedAttention = cap(allAttention, bounds.maxAttention);
 
-  // Checks on mergedHead, grouped by check identity (suite+name for check runs, context for statuses, else id)
+  // Exclude post-merge evidence and retracted items from at-merge CI gates (ADR 0008, consistent with audit-pack.ts).
+  const unresolvedFacts = report.answers.unresolved.status === "stated" ? report.answers.unresolved.facts : null;
+  const afterMergeIds = new Set<string>((unresolvedFacts?.afterMerge ?? []).map((i) => i.id));
+  const retractedIds = new Set<string>();
+  for (const e of ledger.entries as unknown as readonly TypedEntry[]) {
+    if (e.kind === "correction" && !afterMergeIds.has(e.id)) {
+      retractedIds.add(e.corrects.id);
+    }
+  }
+
+  // Checks on mergedHead, grouped via canonical `attemptKeyOf` (excluding post-merge, retracted, and evidence-bundle entries)
   const evFacts = report.answers.evidenceAtApproval.status === "stated" ? report.answers.evidenceAtApproval.facts : null;
   const checkMap = new Map<string, { name: string; source: string; latest: CheckOutcome; failed: boolean; attempts: number }>();
   if (evFacts !== null && head !== null) {
     for (const ev of evFacts.evidence) {
+      if (afterMergeIds.has(ev.id) || retractedIds.has(ev.id)) continue;
+      if (ev.run.source === "evidence-bundle") continue;
       const evSha = ranOnSha(ev.ranOn);
       if (evSha === null || evSha !== head) continue;
-      const key =
-        ev.run.source === "actions" || ev.run.source === "app-check-run"
-          ? `${ev.run.source}\0${ev.run.suite ?? ev.id}\0${ev.name}`
-          : ev.run.source === "status"
-            ? `status\0${ev.run.context}`
-            : `none\0${ev.id}`;
-      const outcome: CheckOutcome = ev.run.source === "status" && ev.run.state === "pending" ? "pending" : ev.outcome;
+      const key = attemptKeyOf({ name: ev.name, run: ev.run }) ?? `id:${ev.id}`;
+      const outcome: CheckOutcome =
+        ev.outcome === "success"
+          ? "success"
+          : ev.outcome === "failure"
+            ? "failure"
+            : ev.run.source === "status" && ev.run.state === "pending"
+              ? "pending"
+              : "other";
       const prev = checkMap.get(key);
       if (prev === undefined) {
         checkMap.set(key, { name: ev.name, source: ev.run.source, latest: outcome, failed: outcome === "failure", attempts: 1 });
@@ -500,7 +515,6 @@ function buildMergedAgentBrief(report: AuditorReport, bounds: Required<AgentBoun
   const cappedChecks = cap(allChecks, bounds.maxChecks);
 
   const reqStatus = report.answers.required.status;
-  const unresolvedFacts = report.answers.unresolved.status === "stated" ? report.answers.unresolved.facts : null;
   const allObligations: AgentObligation[] =
     reqStatus === "stated"
       ? report.answers.required.facts.obligations
@@ -632,7 +646,7 @@ export function buildAgentBrief(ledger: Ledger & { readonly errors?: readonly Le
     maxSupersededCommits: bounds?.maxSupersededCommits ?? DEFAULT_AGENT_BOUNDS.maxSupersededCommits,
   };
   if (isMerged(ledger)) {
-    return buildMergedAgentBrief(auditorReport(ledger), effective);
+    return buildMergedAgentBrief(auditorReport(ledger), ledger, effective);
   }
   const report = handoffReport(ledger);
   return buildOpenAgentBrief(report, handoffBrief(report), effective);
@@ -795,7 +809,7 @@ function renderHumanOpenBrief(report: HandoffReport, brief: HandoffBrief, names:
   return sanitizeGitHubMentions(out.join("\n") + "\n");
 }
 
-function renderHumanMergedBrief(report: AuditorReport, names: BriefNames): string {
+function renderHumanMergedBrief(report: AuditorReport, ledger: Ledger, names: BriefNames): string {
   const repo = `${report.change.owner}/${report.change.repo}#${report.change.number}`;
   const changed = report.answers.changed.status === "stated" ? report.answers.changed.facts : null;
   const headShort = changed === null ? "unknown" : code(shortSha(changed.mergedHead));
@@ -829,7 +843,7 @@ function renderHumanMergedBrief(report: AuditorReport, names: BriefNames): strin
     out.push(`- **Merged by:** ${formatActor(changed.mergedBy, names)} · ${formatSourceTime(changed.mergedAt)}`);
   }
   // Collapse check attempts to latest result per check (matching open brief & agent JSON).
-  const mergedBrief = buildMergedAgentBrief(report, DEFAULT_AGENT_BOUNDS);
+  const mergedBrief = buildMergedAgentBrief(report, ledger, DEFAULT_AGENT_BOUNDS);
   out.push(
     `- **Checks (${headShort}):** ${
       mergedBrief.ci.total === 0
@@ -905,7 +919,7 @@ export function formatLedgerOutput(
 
   // Default: `human` tier
   if (merged) {
-    return { kind: "auditor", tier: "human", text: renderHumanMergedBrief(auditorReport(ledger), names) };
+    return { kind: "auditor", tier: "human", text: renderHumanMergedBrief(auditorReport(ledger), ledger, names) };
   }
   const report = handoffReport(ledger);
   return { kind: "handoff", tier: "human", text: renderHumanOpenBrief(report, handoffBrief(report), names, logLine) };

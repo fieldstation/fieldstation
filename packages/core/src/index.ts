@@ -1,6 +1,7 @@
 export { assertNever } from './assert-never.ts';
 export * from './attestation/signature.ts';
 export * from './audit/audit-pack.ts';
+export * from './audit/audit-window.ts';
 export * from './evidence/bundle.ts';
 export * from './evidence/dimensions.ts';
 export * from './evidence/summary-label.ts';
@@ -12,6 +13,7 @@ export * from './input/collected.ts';
 export * from './input/validate.ts';
 export * from './ledger/ledger.ts';
 export type * from './ledger/entries.ts';
+export { attemptKeyOf, sameCheck } from './ledger/attempts.ts';
 export { buildLedger } from './ledger/build.ts';
 export { appendToLedger } from './ledger/append.ts';
 export { declaredRunBy } from './ledger/run-by.ts';

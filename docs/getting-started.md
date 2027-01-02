@@ -183,6 +183,25 @@ gh attestation verify ./audit-pack/manifest.json \
   --predicate-type https://fieldstation.sh/attestations/audit-pack/v1
 ```
 
+#### Optional: Multi-PR / Release-Window SOC 2 CC8.1 Audit Packs (`fst export --all`)
+
+Export a deterministic, zero-PII audit window covering multiple PRs across a release window or quarterly audit period (nesting each verified PR pack under `prs/<host>/<owner>/<repo>/<number>/` alongside `summary.json`, `summary.md`, `attestation-predicate.json`, and sealed `manifest.json`):
+
+```bash
+# Export all merged PRs for a repo in Q4 2026 (with optional SSH signing)
+fst export --repo owner/repo --state merged --since 2026-10-01 --until 2026-12-31 \
+  --tenant .fieldstation \
+  --out ./q4-audit-window [--sign]
+
+# Or export every PR tracked across the tenant directory
+fst export --all --tenant .fieldstation --out ./all-audit-window
+
+# Offline verification auto-detects single-PR and multi-PR window packs
+fst export --verify ./q4-audit-window [--allowed-signers ./allowed_signers]
+```
+
+Multi-PR windows emit `https://fieldstation.sh/attestations/audit-window/v1` predicates ready for `actions/attest@v4` (`subject-path: ./q4-audit-window/manifest.json`, `predicate-path: ./q4-audit-window/attestation-predicate.json`).
+
 ---
 
 ## 3. Run Local Credential-Blind Verification (Optional)

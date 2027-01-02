@@ -23,6 +23,7 @@ import {
   DETACHED_SSH_SIGNATURE_SCHEMA,
   SSH_ATTESTATION_SCHEME,
   SSH_AUDIT_PACK_NAMESPACE,
+  SSH_AUDIT_WINDOW_NAMESPACE,
   SSH_EVIDENCE_NAMESPACE,
   SSH_JUDGMENT_NAMESPACE,
   SSH_KEY_FINGERPRINT_RE,
@@ -33,6 +34,7 @@ import {
   type AttestationNamespace,
   type AttestationVerifier,
   type AuditPackSignaturePayload,
+  type AuditWindowSignaturePayload,
   type ChangeId,
   type DetachedSshSignature,
   type EvidenceSignaturePayload,
@@ -518,6 +520,46 @@ function isAuditPackPayload(raw: Record<string, unknown>): raw is Record<string,
   );
 }
 
+const AUDIT_WINDOW_PAYLOAD_KEYS = [
+  'schema',
+  'tenant_id',
+  'scope',
+  'pr_count',
+  'manifest_sha256',
+  'predicate_sha256',
+  'signed_at',
+] as const;
+const AUDIT_WINDOW_SCOPE_KEYS = ['repo', 'state', 'since', 'until'] as const;
+
+function isAuditWindowPayload(raw: Record<string, unknown>): raw is Record<string, unknown> & AuditWindowSignaturePayload {
+  if (!hasExactKeys(raw, AUDIT_WINDOW_PAYLOAD_KEYS)) return false;
+  const scope = raw.scope as Record<string, unknown> | null | undefined;
+  const validScope =
+    typeof scope === 'object' &&
+    scope !== null &&
+    !Array.isArray(scope) &&
+    hasExactKeys(scope, AUDIT_WINDOW_SCOPE_KEYS) &&
+    (scope.repo === null || (typeof scope.repo === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(scope.repo))) &&
+    (scope.state === 'all' || scope.state === 'open' || scope.state === 'merged') &&
+    (scope.since === null || (typeof scope.since === 'string' && utcSeconds(scope.since) !== null)) &&
+    (scope.until === null || (typeof scope.until === 'string' && utcSeconds(scope.until) !== null));
+  return (
+    raw.schema === SSH_AUDIT_WINDOW_NAMESPACE &&
+    typeof raw.tenant_id === 'string' &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(raw.tenant_id) &&
+    validScope &&
+    typeof raw.pr_count === 'number' &&
+    Number.isInteger(raw.pr_count) &&
+    raw.pr_count >= 1 &&
+    typeof raw.manifest_sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(raw.manifest_sha256) &&
+    typeof raw.predicate_sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(raw.predicate_sha256) &&
+    typeof raw.signed_at === 'string' &&
+    utcSeconds(raw.signed_at) !== null
+  );
+}
+
 /** Reads and structurally validates a detached `fieldstation-ssh-sig/1` file from disk. */
 export function readDetachedSignatureFile(filePath: string): DetachedSshSignature {
   let parsed: unknown;
@@ -562,6 +604,9 @@ export function readDetachedSignatureFile(filePath: string): DetachedSshSignatur
   if (o.namespace === SSH_AUDIT_PACK_NAMESPACE && !isAuditPackPayload(payloadObj)) {
     throw new Error(`${filePath}: malformed ${SSH_AUDIT_PACK_NAMESPACE} payload`);
   }
+  if (o.namespace === SSH_AUDIT_WINDOW_NAMESPACE && !isAuditWindowPayload(payloadObj)) {
+    throw new Error(`${filePath}: malformed ${SSH_AUDIT_WINDOW_NAMESPACE} payload`);
+  }
   const payload = payloadObj as unknown as SignablePayload;
   const computedDigest = sha256Hex(canonicalSignaturePayload(payload));
   if (computedDigest !== o.payload_sha256) {
@@ -591,7 +636,8 @@ export function verifyDetachedSshSignature(
 ): OperatorAttestation {
   const env = options.env ?? process.env;
   const run = options.runSshKeygen ?? defaultRunSshKeygen;
-  const invalidResult = (headSha = sig.payload.head_sha): OperatorAttestation => ({
+  const payloadHeadSha = 'head_sha' in sig.payload ? sig.payload.head_sha : options.expectedHeadSha;
+  const invalidResult = (headSha = payloadHeadSha): OperatorAttestation => ({
     scheme: SSH_ATTESTATION_SCHEME,
     namespace: options.expectedNamespace,
     status: 'invalid',
@@ -608,7 +654,7 @@ export function verifyDetachedSshSignature(
   if (
     sig.namespace !== options.expectedNamespace ||
     sig.payload.schema !== options.expectedNamespace ||
-    sig.payload.head_sha !== options.expectedHeadSha
+    ('head_sha' in sig.payload && sig.payload.head_sha !== options.expectedHeadSha)
   ) {
     return invalidResult(options.expectedHeadSha);
   }
@@ -689,7 +735,7 @@ export function verifyDetachedSshSignature(
         keyFingerprint: sig.key_fingerprint,
         principal,
         payloadSha256: sig.payload_sha256,
-        headSha: sig.payload.head_sha,
+        headSha: payloadHeadSha,
       };
     }
 

@@ -29,7 +29,12 @@ export {
   type DoctorJsonOutput,
   type DoctorRuntime,
 } from "./doctor-command.ts";
-export { AGENT_EXPORT_SCHEMA, AGENT_EXPORT_VERIFY_SCHEMA } from "./export-command.ts";
+export {
+  AGENT_EXPORT_SCHEMA,
+  AGENT_EXPORT_VERIFY_SCHEMA,
+  AGENT_EXPORT_WINDOW_SCHEMA,
+  AGENT_EXPORT_WINDOW_VERIFY_SCHEMA,
+} from "./export-command.ts";
 export { AGENT_INIT_SCHEMA, type InitJsonOutput, type InitRuntime } from "./init-command.ts";
 export { parseOutputTier, sanitizeGitHubMentions, type OutputTier } from "./output.ts";
 
@@ -51,6 +56,7 @@ export const USAGE = [
   "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file-or-dir>]... [--allowed-signers <file>] [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
   "  fst export <owner>/<repo>#<pr> --out <dir> [--tenant <dir>] [--sign [--signing-key <key>]] [--force] [--json]",
+  "  fst export --all [--repo <owner/repo>] [--state all|open|merged] [--since <date>] [--until <date>] --out <dir> [--tenant <dir>] [--sign [--signing-key <key>]] [--force] [--json]",
   "  fst export --verify <dir> [--allowed-signers <file>] [--json]",
   "  fst link <owner>/<repo>#<pr> --run-by person|agent --evidence <id> --obligation <id> [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",
   "  fst judge <owner>/<repo>#<pr> --run-by person|agent --obligation <id> --value human-confirmed-in-scope|needs-review|insufficient --scope <text> --reason <text> [--evidence <id>]... [--covers-whole-criterion] [--sign [--signing-key <key>]] [--allowed-signers <file>] [--bundle <file>] [--tenant <dir>] [--config <file>] [--governed <file>] [--json | --full]",

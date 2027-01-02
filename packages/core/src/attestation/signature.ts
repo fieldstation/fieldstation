@@ -14,6 +14,7 @@ import { utcSeconds } from '../time/utc.ts';
 export const SSH_JUDGMENT_NAMESPACE = 'fieldstation-judgment/1' as const;
 export const SSH_EVIDENCE_NAMESPACE = 'fieldstation-evidence/1' as const;
 export const SSH_AUDIT_PACK_NAMESPACE = 'fieldstation-audit-pack/1' as const;
+export const SSH_AUDIT_WINDOW_NAMESPACE = 'fieldstation-audit-window/1' as const;
 export const DETACHED_SSH_SIGNATURE_SCHEMA = 'fieldstation-ssh-sig/1' as const;
 export const SSH_ATTESTATION_SCHEME = 'ssh-keygen-v1' as const;
 
@@ -21,6 +22,7 @@ export const ATTESTATION_NAMESPACES = [
   SSH_JUDGMENT_NAMESPACE,
   SSH_EVIDENCE_NAMESPACE,
   SSH_AUDIT_PACK_NAMESPACE,
+  SSH_AUDIT_WINDOW_NAMESPACE,
 ] as const;
 export type AttestationNamespace = (typeof ATTESTATION_NAMESPACES)[number];
 
@@ -106,10 +108,30 @@ export interface AuditPackSignaturePayload {
   readonly signed_at: string;
 }
 
+/**
+ * Canonical JCS payload signed with `ssh-keygen -Y sign -n fieldstation-audit-window/1`
+ * for exported multi-PR / release-window SOC 2 CC8.1 audit packs (`fst export --all --sign`).
+ */
+export interface AuditWindowSignaturePayload {
+  readonly schema: typeof SSH_AUDIT_WINDOW_NAMESPACE;
+  readonly tenant_id: string;
+  readonly scope: {
+    readonly repo: string | null;
+    readonly state: 'all' | 'open' | 'merged';
+    readonly since: string | null;
+    readonly until: string | null;
+  };
+  readonly pr_count: number;
+  readonly manifest_sha256: string;
+  readonly predicate_sha256: string;
+  readonly signed_at: string;
+}
+
 export type SignablePayload =
   | JudgmentSignaturePayload
   | EvidenceSignaturePayload
-  | AuditPackSignaturePayload;
+  | AuditPackSignaturePayload
+  | AuditWindowSignaturePayload;
 
 /** Detached SSH signature envelope persisted alongside bundles (`bundle.sig.json`) or under `<tenant>/attestations/`. */
 export interface DetachedSshSignature {
@@ -271,6 +293,50 @@ export function buildAuditPackSignaturePayload(input: {
     landed_sha: input.landedSha,
     ledger_head_seq: input.ledgerHeadSeq,
     ledger_head_hash: input.ledgerHeadHash,
+    manifest_sha256: input.manifestSha256,
+    predicate_sha256: input.predicateSha256,
+    signed_at: input.signedAt,
+  };
+}
+
+export function buildAuditWindowSignaturePayload(input: {
+  readonly tenantId: string;
+  readonly scope: {
+    readonly repo: string | null;
+    readonly state: 'all' | 'open' | 'merged';
+    readonly since: string | null;
+    readonly until: string | null;
+  };
+  readonly prCount: number;
+  readonly manifestSha256: string;
+  readonly predicateSha256: string;
+  readonly signedAt: string;
+}): AuditWindowSignaturePayload {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(input.tenantId)) {
+    throw new Error(`Invalid tenantId for audit-window signing: ${JSON.stringify(input.tenantId)}`);
+  }
+  if (!Number.isInteger(input.prCount) || input.prCount < 1) {
+    throw new Error('prCount must be a positive integer');
+  }
+  if (!SHA_64_RE.test(input.manifestSha256)) {
+    throw new Error('manifestSha256 must be a 64-char lowercase hex SHA-256 digest');
+  }
+  if (!SHA_64_RE.test(input.predicateSha256)) {
+    throw new Error('predicateSha256 must be a 64-char lowercase hex SHA-256 digest');
+  }
+  if (utcSeconds(input.signedAt) === null) {
+    throw new Error(`signedAt must be a UTC ISO-8601 timestamp (got ${JSON.stringify(input.signedAt)})`);
+  }
+  return {
+    schema: SSH_AUDIT_WINDOW_NAMESPACE,
+    tenant_id: input.tenantId,
+    scope: {
+      repo: input.scope.repo,
+      state: input.scope.state,
+      since: input.scope.since,
+      until: input.scope.until,
+    },
+    pr_count: input.prCount,
     manifest_sha256: input.manifestSha256,
     predicate_sha256: input.predicateSha256,
     signed_at: input.signedAt,
