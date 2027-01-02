@@ -17,6 +17,7 @@ import {
 import { parseDoctorCommand, runDoctorCommand } from "./doctor-command.ts";
 import { parseExportCommand, runExportCommand } from "./export-command.ts";
 import { parseInitCommand, runInitCommand } from "./init-command.ts";
+import { parseStatusCommand, runStatusCommand } from "./status-command.ts";
 
 export { buildAgentBrief, formatLedgerOutput, AGENT_BRIEF_SCHEMA, DEFAULT_AGENT_BOUNDS } from "./brief-format.ts";
 export type { AgentBrief, AgentBounds, FormatOptions, FormattedOutput } from "./brief-format.ts";
@@ -36,6 +37,13 @@ export {
   AGENT_EXPORT_WINDOW_VERIFY_SCHEMA,
 } from "./export-command.ts";
 export { AGENT_INIT_SCHEMA, type InitJsonOutput, type InitRuntime } from "./init-command.ts";
+export {
+  AGENT_STATUS_SCHEMA,
+  type StatusFreshness,
+  type StatusJsonOutput,
+  type StatusPrEntry,
+  type StatusSummaryCounts,
+} from "./status-command.ts";
 export { parseOutputTier, sanitizeGitHubMentions, type OutputTier } from "./output.ts";
 
 function readCliVersion(): string {
@@ -55,6 +63,7 @@ export const USAGE = [
   "  fst doctor [--ci] [--config <file>] [--json]",
   "  fst collect <owner>/<repo>#<pr> [--tenant <dir>] [--tenant-id <id>] [--config <file>] [--governed <file>] [--bundle <file-or-dir>]... [--allowed-signers <file>] [--json | --full]",
   "  fst brief <owner>/<repo>#<pr> [--tenant <dir>] [--json | --full]",
+  "  fst status [--tenant <dir>] [--repo <owner/repo>] [--state all|open|merged] [--json | --full]",
   "  fst export <owner>/<repo>#<pr> --out <dir> [--tenant <dir>] [--sign [--signing-key <key>]] [--force] [--json]",
   "  fst export --all [--repo <owner/repo>] [--state all|open|merged] [--since <date>] [--until <date>] --out <dir> [--tenant <dir>] [--sign [--signing-key <key>]] [--force] [--json]",
   "  fst export --verify <dir> [--allowed-signers <file>] [--json]",
@@ -121,6 +130,14 @@ export async function runCli(argv: readonly string[], runtime: CliRuntime = {}):
       return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
     }
     return runBriefCommand(parsed, runtime);
+  }
+
+  if (command === "status") {
+    const parsed = parseStatusCommand(rest);
+    if ("error" in parsed) {
+      return { code: 2, stdout: "", stderr: `${parsed.error}\n\n${USAGE}\n` };
+    }
+    return runStatusCommand(parsed, runtime);
   }
 
   if (command === "export") {
