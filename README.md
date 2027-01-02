@@ -206,7 +206,7 @@ External governed rosters/rules can be merged out-of-band via `--governed <file>
 
 Brief, collection, verification, and retest commands support three output tiers (onboarding, diagnostics, export, and action commands `init`, `doctor`, `export`, `publish`, `creds`, and `triage` support human default and `--json`):
 - **Default (human):** ≤ 1 screen at a glance, `<details>` for raw hashes/timelines, backticked logins (zero `@`-mention spam).
-- **`--json` (agent):** Compact, bounded, deterministic structured JSON (`fieldstation-init/1`, `fieldstation-doctor/1`, `fieldstation-brief/1`, `fieldstation-export/1`, `fieldstation-export-verify/1`, `fieldstation-export-window/1`, `fieldstation-export-window-verify/1`, `fieldstation-verify/1`, `fieldstation-retest/1`, `fieldstation-triage/1`, `fieldstation-creds/1`).
+- **`--json` (agent):** Compact, bounded, deterministic structured JSON (`fieldstation-init/1`, `fieldstation-doctor/1`, `fieldstation-brief/1`, `fieldstation-status/1`, `fieldstation-export/1`, `fieldstation-export-verify/1`, `fieldstation-export-window/1`, `fieldstation-export-window-verify/1`, `fieldstation-verify/1`, `fieldstation-retest/1`, `fieldstation-triage/1`, `fieldstation-creds/1`).
 - **`--full` (auditor):** Complete hash-chained ledger report and replay metadata for SOC 2 CC8.1 archival.
 
 | Command | Mode | Output Tiers | Purpose |
@@ -215,6 +215,7 @@ Brief, collection, verification, and retest commands support three output tiers 
 | `fst doctor` | CI (`--ci`) / Local | default, `--json` | Non-destructive environment diagnostics (Core/CI + lazy-loaded Local Verifier checks) |
 | `fst collect <pr>` | CI / Local | default, `--json`, `--full` | Collect PR state (and optional `--bundle <file>`) into append-only ledger |
 | `fst brief <pr>` | CI / Local | default, `--json`, `--full` | Render 3-tier verification brief from local ledger |
+| `fst status` | CI / Local | default, `--json`, `--full` | Repo-wide ledger overview across tracked PRs (`--repo`, `--state`, freshness, obligations, export readiness) |
 | `fst export <pr \| --all> --out <dir>` / `--verify <dir>` | CI / Local | default, `--json` | Export single-PR or multi-PR release-window zero-PII SOC 2 CC8.1 audit pack (`--repo`, `--state`, `--since`, `--until`, `actions/attest` ready) or verify offline |
 | `fst link \| judge \| accept-risk \| retract` | Local / Operator | default, `--json`, `--full` | Record explicit `--run-by person\|agent` judgments & links |
 | `fst publish <pr>` | Human-gated or `--ci` | default, `--json` | Publish commit status, single upserted PR comment, and additive Markdown PR Artifact |
