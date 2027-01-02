@@ -16,9 +16,13 @@ permissions:
 
 jobs:
   check:
-    name: Typecheck & Tests
+    name: Typecheck & Tests (${{ matrix.os }})
     if: github.event_name != 'pull_request' || github.event.action != 'closed'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

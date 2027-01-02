@@ -114,7 +114,9 @@ describe("first-class executor compliance suite (claude-code, codex, gemini-cli)
           assert.equal(inv.ownAgent, false);
           assert.notEqual(opts.cwd, workDir, "restricted run must use isolated empty cwd");
           assert.equal(existsSync(inv.mcpConfigPath), true);
-          assert.equal(statSync(inv.mcpConfigPath).mode & 0o777, 0o600, "MCP config must be 0o600");
+          if (process.platform !== "win32") {
+            assert.equal(statSync(inv.mcpConfigPath).mode & 0o777, 0o600, "MCP config must be 0o600");
+          }
 
           for (const secretKey of [
             "GITHUB_TOKEN",
@@ -286,7 +288,9 @@ describe("CodexAdapter invocation and outcome parsing", () => {
     try {
       const copiedAuth = join(hostAuthInv.env.CODEX_HOME!, "auth.json");
       assert.equal(existsSync(copiedAuth), true, "host run without API key must copy auth.json into isolated CODEX_HOME");
-      assert.equal(statSync(copiedAuth).mode & 0o777, 0o600);
+      if (process.platform !== "win32") {
+        assert.equal(statSync(copiedAuth).mode & 0o777, 0o600);
+      }
       assert.equal(readFileSync(hostAuthInv.mcpConfigPath, "utf8").includes("mcp_servers.evil"), false);
     } finally {
       for (const p of hostAuthInv.cleanupPaths) rmSync(p, { recursive: true, force: true });
@@ -411,7 +415,9 @@ describe("GeminiCliAdapter invocation and outcome parsing", () => {
       // Isolated cwd also has 0o600 `.gemini/settings.json`
       assert.ok(inv.cwd);
       const cwdSettings = join(inv.cwd, ".gemini", "settings.json");
-      assert.equal(statSync(cwdSettings).mode & 0o777, 0o600);
+      if (process.platform !== "win32") {
+        assert.equal(statSync(cwdSettings).mode & 0o777, 0o600);
+      }
     } finally {
       for (const p of inv.cleanupPaths) rmSync(p, { recursive: true, force: true });
     }

@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, relative } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+
+const WIN32_SHELL = process.platform === "win32";
 
 import { apiRoot, parseFieldstationConfig, readFieldstationConfig, type Fetch, type GitHubResponse } from "@fieldstationsh/github";
 
@@ -243,7 +245,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.match(readme, /fst init/);
     assert.match(readme, /fst doctor/);
 
-    const match = /## Configuration \(`\.fieldstation\.json`\)[\s\S]*?```json\n([\s\S]*?)\n```/.exec(readme);
+    const match = /## Configuration \(`\.fieldstation\.json`\)[\s\S]*?```json\r?\n([\s\S]*?)\r?\n```/.exec(readme);
     assert.ok(match !== null, "README.md must contain a .fieldstation.json JSON code fence");
     const parsed = parseFieldstationConfig(JSON.parse(match[1]!));
     assert.equal(parsed.version, "1");
@@ -252,7 +254,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
 
     const repoConfigPath = new URL(".fieldstation.json", repoRoot);
     assert.equal(existsSync(repoConfigPath), true, ".fieldstation.json must exist at repo root");
-    const repoConfig = readFieldstationConfig(repoConfigPath.pathname);
+    const repoConfig = readFieldstationConfig(fileURLToPath(repoConfigPath));
     assert.equal(repoConfig.version, "1");
     assert.ok(repoConfig.policies.length >= 1);
   });
@@ -305,8 +307,10 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         false,
         "action.yml run blocks must pass all GitHub expressions via env: to prevent shell injection",
       );
-      const bashCheck = spawnSync("bash", ["-n"], { input: body, encoding: "utf8" });
-      assert.equal(bashCheck.status, 0, bashCheck.stderr);
+      if (process.platform !== "win32") {
+        const bashCheck = spawnSync("bash", ["-n"], { input: body, encoding: "utf8" });
+        assert.equal(bashCheck.status, 0, bashCheck.stderr);
+      }
     }
   });
 
@@ -315,7 +319,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
     assert.equal(existsSync(releasePath), true, ".github/workflows/release.yml must exist");
     const content = readFileSync(releasePath, "utf8");
 
-    assert.match(content, /tags:\s*\n\s*-\s*["']?v\*["']?/);
+    assert.match(content, /tags:\s*\r?\n\s*-\s*["']?v\*["']?/);
     assert.match(content, /build-and-test:/);
     assert.match(content, /publish:/);
     assert.match(content, /needs:\s*build-and-test/);
@@ -371,7 +375,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         const packRes = spawnSync(
           "pnpm",
           ["--filter", spec.name, "pack", "--pack-destination", packDir],
-          { cwd: repoRootPath, encoding: "utf8", env: hermeticNpmEnv },
+          { cwd: repoRootPath, encoding: "utf8", env: hermeticNpmEnv, shell: WIN32_SHELL },
         );
         assert.equal(packRes.status, 0, `pnpm pack failed for ${spec.name}: ${packRes.stderr}\n${packRes.stdout}`);
         const tgzName = packRes.stdout
@@ -408,7 +412,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       assert.equal(/chromium|playwright/i.test(dockerfileCode), false, "agent container must not bundle Chromium");
 
       // 2. Install ONLY the unscoped `fieldstation` wrapper directly (transitively pulling @fieldstationsh/* via overrides)
-      const tgzSpec = (name: string) => `file:${tarballs.get(name)!}`;
+      const tgzSpec = (name: string) => `file:${relative(installDir, tarballs.get(name)!).replace(/\\/g, "/")}`;
       writeFileSync(
         join(installDir, "package.json"),
         JSON.stringify(
@@ -433,21 +437,22 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       const installRes = spawnSync(
         "npm",
         ["install", "--offline", "--no-audit", "--no-fund", "--ignore-scripts"],
-        { cwd: installDir, encoding: "utf8", env: hermeticNpmEnv },
+        { cwd: installDir, encoding: "utf8", env: hermeticNpmEnv, shell: WIN32_SHELL },
       );
       assert.equal(installRes.status, 0, `npm install failed: ${installRes.stderr}\n${installRes.stdout}`);
 
       const binDir = join(installDir, "node_modules", ".bin");
-      const smokeExecEnv: Record<string, string | undefined> = {
-        ...hermeticNpmEnv,
-        PATH: `${binDir}:${process.env.PATH ?? ""}`,
-      };
+      const smokeExecEnv: Record<string, string | undefined> = { ...hermeticNpmEnv };
+      const existingPath = smokeExecEnv.PATH ?? smokeExecEnv.Path ?? "";
+      delete smokeExecEnv.Path;
+      smokeExecEnv.PATH = `${binDir}${delimiter}${existingPath}`;
 
       // 3. Execute `npx --no-install fieldstation --help` and `npx --no-install fst --help` from node_modules/
       const helpFieldstation = spawnSync("npx", ["--no-install", "fieldstation", "--help"], {
         cwd: installDir,
         encoding: "utf8",
         env: smokeExecEnv,
+        shell: WIN32_SHELL,
       });
       assert.equal(helpFieldstation.status, 0, helpFieldstation.stderr);
       assert.match(helpFieldstation.stdout, /Fieldstation \(fst\)/);
@@ -457,6 +462,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         cwd: installDir,
         encoding: "utf8",
         env: smokeExecEnv,
+        shell: WIN32_SHELL,
       });
       assert.equal(helpFst.status, 0, helpFst.stderr);
       assert.match(helpFst.stdout, /fst init/);
@@ -469,6 +475,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         cwd: installDir,
         encoding: "utf8",
         env: smokeExecEnv,
+        shell: WIN32_SHELL,
       });
       assert.equal(versionRes.status, 0, versionRes.stderr);
       assert.equal(versionRes.stdout.trim(), expectedVersion);
@@ -478,6 +485,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         cwd: installDir,
         encoding: "utf8",
         env: smokeExecEnv,
+        shell: WIN32_SHELL,
       });
       assert.equal(badCmdRes.status, 1);
       assert.match(badCmdRes.stderr, /Unknown command/);
@@ -486,7 +494,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       const initRes = spawnSync(
         join(binDir, "fieldstation"),
         ["init", "--yes", "--with-workflow", "--gitignore", "--json"],
-        { cwd: workRepo, encoding: "utf8", env: smokeExecEnv },
+        { cwd: workRepo, encoding: "utf8", env: smokeExecEnv, shell: WIN32_SHELL },
       );
       assert.equal(initRes.status, 0, initRes.stderr);
       const initJson = JSON.parse(initRes.stdout) as { schema: string; detectedCategories: string[] };
@@ -498,6 +506,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         cwd: workRepo,
         encoding: "utf8",
         env: smokeExecEnv,
+        shell: WIN32_SHELL,
       });
       assert.equal(doctorRes.status, 0, doctorRes.stderr);
       const doctorJson = JSON.parse(doctorRes.stdout) as { schema: string; mode: string; ok: boolean };
@@ -510,7 +519,7 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
       const briefRes = spawnSync(
         join(binDir, "fst"),
         ["brief", "acme/shop#1", "--tenant", seededTenant, "--json"],
-        { cwd: installDir, encoding: "utf8", env: smokeExecEnv },
+        { cwd: installDir, encoding: "utf8", env: smokeExecEnv, shell: WIN32_SHELL },
       );
       assert.equal(briefRes.status, 0, briefRes.stderr);
       const briefJson = JSON.parse(briefRes.stdout) as { schema: string; pr: string; state: string };
@@ -524,12 +533,13 @@ describe("v0.2 packaging, compiled dist/ build, CLI bin entrypoints, and GitHub 
         cwd: workRepo,
         encoding: "utf8",
         env: smokeExecEnv,
+        shell: WIN32_SHELL,
       });
       assert.equal(doctorNoVerifier.status, 0, doctorNoVerifier.stderr);
       const briefNoVerifier = spawnSync(
         join(binDir, "fst"),
         ["brief", "acme/shop#1", "--tenant", seededTenant, "--json"],
-        { cwd: installDir, encoding: "utf8", env: smokeExecEnv },
+        { cwd: installDir, encoding: "utf8", env: smokeExecEnv, shell: WIN32_SHELL },
       );
       assert.equal(briefNoVerifier.status, 0, briefNoVerifier.stderr);
     } finally {

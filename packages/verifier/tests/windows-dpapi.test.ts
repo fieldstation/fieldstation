@@ -194,7 +194,7 @@ describe("Windows DPAPI (CurrentUser) secret store and Chromium detection (#42)"
     const escapeTarget = join(dir, "escape-target");
     mkdirSync(fakeLocalAppData, { recursive: true });
     mkdirSync(join(escapeTarget, "keyring"), { recursive: true });
-    symlinkSync(escapeTarget, join(fakeLocalAppData, "Fieldstation"));
+    symlinkSync(escapeTarget, join(fakeLocalAppData, "Fieldstation"), process.platform === "win32" ? "junction" : undefined);
     const escapeStore = new WindowsDpapiSecretStore("scope-a", {
       env: { LOCALAPPDATA: fakeLocalAppData },
       powershellPath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
@@ -261,4 +261,58 @@ describe("Windows DPAPI (CurrentUser) secret store and Chromium detection (#42)"
     );
     assert.equal(quotedPathWin, "C:\\Custom Browser\\bin\\brave.exe");
   });
+
+  test(
+    "live Windows DPAPI (CurrentUser) round-trip via real PowerShell ProtectedData (win32 only)",
+    { skip: process.platform !== "win32" },
+    async () => {
+      const liveBaseDir = join(dir, "dpapi-live-win32");
+      const store = new WindowsDpapiSecretStore("C:\\fieldstation-live-dpapi-test", {
+        baseDir: liveBaseDir,
+      });
+      assert.equal(store.backend, "Windows DPAPI (CurrentUser)");
+
+      // 0-byte empty string round-trips cleanly
+      await store.set("slot:empty", "");
+      assert.equal(await store.get("slot:empty"), "");
+      await store.delete("slot:empty");
+      assert.equal(await store.get("slot:empty"), null);
+
+      // Realistic staging access payload round-trips cleanly and stays opaque on disk
+      const liveSecret = "LiveWinDpapiSecret_2027_01_01_XYZ";
+      await saveAccessToKeyring(store, "live-staging", {
+        allowedOrigins: ["https://staging.example.com"],
+        headers: { "x-preview-token": liveSecret },
+      });
+      const scopeDirs = readdirSync(liveBaseDir);
+      assert.equal(scopeDirs.length, 1);
+      const scopePath = join(liveBaseDir, scopeDirs[0]!);
+      const blobFiles = readdirSync(scopePath);
+      assert.equal(blobFiles.length, 1);
+      const cipherText = readFileSync(join(scopePath, blobFiles[0]!), "utf8");
+      assert.ok(cipherText.startsWith("fieldstation-dpapi/1\n"));
+      assert.equal(cipherText.includes(liveSecret), false, "ciphertext on disk must not expose plaintext");
+
+      const loaded = await loadAccessFromKeyring(store, "live-staging", "https://staging.example.com");
+      assert.equal(loaded?.headers?.["x-preview-token"], liveSecret);
+
+      // Large 64 KB payload (far above Windows CredMan's 2,560-byte cap) round-trips cleanly
+      const largePayload = "k".repeat(65_536);
+      await store.set("slot:large-live", largePayload);
+      assert.equal(await store.get("slot:large-live"), largePayload);
+
+      // Cross-slot ciphertext swap fails per-key DPAPI entropy authentication
+      await store.set("slot:other-live", "other-secret");
+      const otherBlobName = readdirSync(scopePath).find((f) => f !== blobFiles[0]! && f.endsWith(".dpapi"));
+      assert.ok(otherBlobName);
+      writeFileSync(join(scopePath, otherBlobName!), cipherText, "utf8");
+      await assert.rejects(() => store.get("slot:other-live"), SecretStoreError);
+
+      // Clean deletion removes on-disk ciphertext
+      await store.delete("slot:live-staging");
+      assert.equal(await store.get("slot:live-staging"), null);
+      await store.delete("slot:large-live");
+      await store.delete("slot:other-live");
+    },
+  );
 });

@@ -144,7 +144,9 @@ describe('the file on disk', () => {
     writeIdentityMap(path, valid);
     assert.deepEqual(readIdentityMap(path), valid);
     assert.deepEqual(Object.keys((JSON.parse(readFileSync(path, 'utf8')) as IdentityMap).entries), ['github.com:501', 'trailer:email:a@x.example']);
-    assert.equal(statSync(path).mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      assert.equal(statSync(path).mode & 0o777, 0o600);
+    }
   });
 
   test('malformed maps are refused on read and never written', () => {
